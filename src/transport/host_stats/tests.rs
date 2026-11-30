@@ -1,7 +1,10 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use super::*;
 use crate::transport::disks::{Group, Late};
@@ -148,9 +151,15 @@ done
     }
 }
 
+/// How long [`run_script`] waits for the script and its background jobs.
+const SCRIPT_DEADLINE: Duration = Duration::from_secs(60);
+
 /// `script` under this machine's `sh` for `ticks` ticks, its `/proc/`
-/// replaced by `proc`, with `bin` first on `PATH`; waits for the
-/// background jobs too, since they hold its output open.
+/// replaced by `proc`, with `bin` first on `PATH`. It waits for the
+/// background jobs too, since they hold its output open, but only up to
+/// [`SCRIPT_DEADLINE`]: past it the script's process group is killed and
+/// the test fails, so a hung mount on this machine cannot stall
+/// `cargo test`.
 fn run_script(script: &str, proc: Option<&str>, bin: Option<&Path>, ticks: usize) -> String {
     let rounds: Vec<String> = (0..ticks).map(|n| n.to_string()).collect();
     let mut script = script.replace("while :; do", &format!("for _ in {}; do", rounds.join(" ")));
@@ -165,6 +174,7 @@ fn run_script(script: &str, proc: Option<&str>, bin: Option<&Path>, ticks: usize
     let mut sh = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .process_group(0)
         .spawn()
         .expect("sh");
     sh.stdin
@@ -172,9 +182,23 @@ fn run_script(script: &str, proc: Option<&str>, bin: Option<&Path>, ticks: usize
         .unwrap()
         .write_all(script.as_bytes())
         .unwrap();
-    let output = sh.wait_with_output().expect("sh exits");
-    assert!(output.status.success());
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    let mut stdout = sh.stdout.take().unwrap();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = stdout.read_to_end(&mut output);
+        let _ = done.send(output);
+    });
+    let Ok(output) = finished.recv_timeout(SCRIPT_DEADLINE) else {
+        // SAFETY: plain kill(2); the negative pid names the group we made.
+        unsafe {
+            libc::kill(-(sh.id() as libc::pid_t), libc::SIGKILL);
+        }
+        let _ = sh.wait();
+        panic!("the script ran past {SCRIPT_DEADLINE:?}: a hung mount?");
+    };
+    assert!(sh.wait().expect("sh exits").success());
+    String::from_utf8_lossy(&output).into_owned()
 }
 
 fn samples(output: &str) -> Vec<Sample> {
