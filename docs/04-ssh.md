@@ -198,7 +198,8 @@ host segment restarts the shown tab's script with the new flags.
   point mounted over keeps only its last mount, and a device mounted at
   several points (bind mounts, btrfs subvolumes) counts once, at its
   shortest mount point that `df` listed. Use % is `df`'s: used over used
-  plus available, rounded up. Every dataset of a ZFS pool reports the
+  plus available, rounded up; a negative available (the reserved blocks
+  in use) counts as none, so that filesystem reads full. Every dataset of a ZFS pool reports the
   pool's free space as its own, so a pool's datasets (the `zfs` mounts
   whose device starts with the pool's name) are reckoned together: their
   used space summed and the pool's free space counted once, the largest

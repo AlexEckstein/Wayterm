@@ -47,6 +47,16 @@ fn df_lines_keep_spaces_in_the_mount_point() {
     assert_eq!(parse_df("/dev/sdb1 1 1 1 50%"), None);
 }
 
+/// GNU `df` prints a negative available once the reserved blocks are in
+/// use: the filesystem stays listed, full.
+#[test]
+fn a_negative_available_reads_as_full() {
+    let (_, full) = parse_df("/dev/sda1 1000000 990000 -10000 102% /").expect("a line");
+    assert_eq!(full.available, 0);
+    assert_eq!(full.percent(), 100);
+    assert_eq!(parse_df("/dev/sda1 -1000000 990000 0 100% /"), None);
+}
+
 #[test]
 fn percent_is_dfs_rounded_up_without_reserved_blocks() {
     assert_eq!(usage(50, 45, 0).percent(), 100);

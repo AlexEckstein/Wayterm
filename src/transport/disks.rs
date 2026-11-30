@@ -222,7 +222,9 @@ pub fn parse_mount(line: &str) -> Option<Mount> {
 }
 
 /// A `df -P -k` line: device, size, used, available, capacity, then the
-/// mount point, which may hold spaces. The header is not one.
+/// mount point, which may hold spaces. The header is not one. GNU `df`
+/// prints a negative available when the reserved blocks are in use; that
+/// filesystem has no room left.
 pub fn parse_df(line: &str) -> Option<(String, Usage)> {
     let mut rest = line.trim();
     let mut fields = Vec::with_capacity(5);
@@ -235,7 +237,7 @@ pub fn parse_df(line: &str) -> Option<(String, Usage)> {
     let usage = Usage {
         size: kib(fields[1])?,
         used: kib(fields[2])?,
-        available: kib(fields[3])?,
+        available: fields[3].parse::<i64>().ok()?.max(0) as u64 * 1024,
     };
     (!rest.is_empty()).then(|| (rest.to_string(), usage))
 }
