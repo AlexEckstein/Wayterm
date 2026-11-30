@@ -4,7 +4,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -15,6 +15,7 @@ use wayterm::sftp::{SftpClient, SftpCommand, ShellCwdProbe, commands::DirEntry};
 use wayterm::transport::auth::{AuthConfig, AuthMethodKind, AuthOutcome, authenticate_chain};
 use wayterm::transport::connection::{AuthMethod, SshConnection};
 use wayterm::transport::credentials::CredentialManager;
+use wayterm::transport::host_stats::{self, Sample, Wanted};
 use wayterm::transport::ssh::SSHTransport;
 use wayterm::transport::types::{Transport, TransportEvent, TransportState};
 
@@ -591,4 +592,103 @@ async fn shell_cwd_probe_gives_up_on_a_missing_tmux_session() {
     let connection = connect_any(&f).await;
     let probe = ShellCwdProbe::new(&connection, Some("wayterm-no-such-session".into()));
     assert_eq!(probe.run().await, None);
+}
+
+/// A host's figures from its script: the first uptime, CPU, memory and
+/// counters, and every disk reading.
+#[derive(Debug, Default)]
+struct Figures {
+    uptime: Option<u64>,
+    cpu: Option<wayterm::transport::load::CpuSample>,
+    memory: Option<wayterm::transport::load::Memory>,
+    net: Option<wayterm::transport::bandwidth::Counters>,
+    disks: Vec<wayterm::transport::disks::Disks>,
+}
+
+impl Figures {
+    /// Every figure, and both `df` jobs of the first round.
+    fn complete(&self) -> bool {
+        self.uptime.is_some()
+            && self.cpu.is_some()
+            && self.memory.is_some()
+            && self.net.is_some()
+            && self.disks.len() >= 2
+    }
+
+    fn mounts(&self) -> Vec<String> {
+        let last = self.disks.last().expect("a disk reading");
+        last.filesystems.iter().map(|f| f.mount.clone()).collect()
+    }
+}
+
+/// What `received` gives until every figure came or `within` passed.
+async fn gather(received: &mut mpsc::Receiver<Sample>, within: Duration) -> Figures {
+    let mut figures = Figures::default();
+    let _ = timeout(within, async {
+        while !figures.complete() {
+            match received.recv().await.expect("the stream stays open") {
+                Sample::Uptime(secs) => figures.uptime = figures.uptime.or(Some(secs)),
+                Sample::Cpu(cpu) => figures.cpu = figures.cpu.take().or(Some(cpu)),
+                Sample::Memory(memory) => figures.memory = figures.memory.or(Some(memory)),
+                Sample::Net(net) => figures.net = figures.net.take().or(Some(net)),
+                Sample::Disks(disks) => figures.disks.push(disks),
+            }
+        }
+    })
+    .await;
+    figures
+}
+
+/// The CI sshd runs on this machine, so the one channel's figures are the
+/// ones the same script reads locally.
+#[tokio::test]
+async fn the_server_streams_every_figure_on_one_channel() {
+    let Some(f) = fixture() else { return };
+    let (samples, mut local) = mpsc::channel(8);
+    let started = Instant::now();
+    let local_stream = tokio::spawn(host_stats::stream_local(Wanted::ALL, samples));
+    let expected = gather(&mut local, Duration::from_secs(10)).await;
+    drop(local);
+    timeout(Duration::from_secs(10), local_stream)
+        .await
+        .expect("dropping the receiver ends the local script")
+        .unwrap();
+
+    let connection = connect_any(&f).await;
+    let (samples, mut received) = mpsc::channel(8);
+    let stream = tokio::spawn(host_stats::stream_server(
+        Arc::downgrade(&connection),
+        Wanted::ALL,
+        samples,
+    ));
+    let reported = gather(&mut received, Duration::from_secs(20)).await;
+    // The server's uptime is read later than the local one, by at most the
+    // time both gathers took.
+    let between = started.elapsed().as_secs();
+    assert_eq!(reported.mounts(), expected.mounts());
+    let (server, local) = (
+        reported.uptime.expect("an uptime"),
+        expected.uptime.unwrap(),
+    );
+    assert!(
+        server + 5 >= local && server <= local + between + 5,
+        "{server} vs {local}, read up to {between} s apart"
+    );
+    assert_eq!(
+        reported.cpu.expect("a CPU sample").cores,
+        expected.cpu.unwrap().cores
+    );
+    assert_eq!(
+        reported.memory.expect("a memory sample").total,
+        expected.memory.unwrap().total
+    );
+    assert_eq!(
+        reported.net.map(|n| n.interface),
+        expected.net.map(|n| n.interface)
+    );
+    drop(received);
+    timeout(Duration::from_secs(10), stream)
+        .await
+        .expect("dropping the receiver ends the stream")
+        .unwrap();
 }

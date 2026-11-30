@@ -21,10 +21,10 @@ use crate::ui::panels::macros_panel::MacrosPanel;
 use crate::ui::panels::session_tree::SessionTree;
 use crate::ui::panels::sftp_sidebar::{self, SftpButton};
 use crate::ui::panels::side_dock::SideDock;
-use crate::ui::status_bar::StatusBar;
+use crate::ui::status_bar::{StatusBar, on_items_changed, shown_items};
 use crate::ui::tabs::restore::TabPersistence;
 use crate::ui::tabs::{self, terminal_actions};
-use crate::ui::tabs::{SessionTab, current_page};
+use crate::ui::tabs::{HostMonitor, PageStatus, SessionTab, current_page};
 use crate::ui::translucency::{self, CHROME_CLASS};
 use crate::ui::widgets::{data, set_data};
 use crate::ui::{appearance, settings};
@@ -51,31 +51,77 @@ struct StatusRouter {
     notebook: gtk4::Notebook,
     status_bar: Rc<StatusBar>,
     last: Option<(gtk4::Widget, TransportState)>,
+    /// Samples the shown page's host while it is connected.
+    monitor: Option<HostMonitor>,
 }
 
 impl StatusRouter {
-    fn push(&mut self, page: &gtk4::Widget, state: TransportState, host: &str, port: u16) {
-        let current = self
-            .notebook
+    fn current(&self) -> Option<gtk4::Widget> {
+        self.notebook
             .current_page()
-            .and_then(|num| self.notebook.nth_page(Some(num)));
-        if current.as_ref() == Some(page) {
-            self.show(page, state, host, port);
+            .and_then(|num| self.notebook.nth_page(Some(num)))
+    }
+
+    fn push(&mut self, page: &gtk4::Widget, status: PageStatus) {
+        if self.current().as_ref() == Some(page) {
+            self.show(page, status);
         }
     }
 
-    /// Show `page`'s state as the current page's. `switch-page` calls this
+    /// Show `page`'s status as the current page's. `switch-page` calls this
     /// directly: GTK emits it before the notebook makes `page` current.
-    fn show(&mut self, page: &gtk4::Widget, state: TransportState, host: &str, port: u16) {
-        if self.last.as_ref() == Some(&(page.clone(), state.clone())) {
+    fn show(&mut self, page: &gtk4::Widget, status: PageStatus) {
+        if self.last.as_ref() == Some(&(page.clone(), status.state.clone())) {
             return;
         }
         let weak = page.downgrade();
-        self.status_bar.set_savings_source(Some(Rc::new(move || {
-            SessionTab::compression_savings(&weak.upgrade()?)
+        self.status_bar.set_live_source(Some(Rc::new(move || {
+            weak.upgrade()
+                .map(|page| SessionTab::live_status(&page))
+                .unwrap_or_default()
         })));
-        self.status_bar.set_state(&state, host, port);
-        self.last = Some((page.clone(), state));
+        self.monitor = None;
+        self.start_monitor(page, &status);
+        self.render(page, &status);
+        self.last = Some((page.clone(), status.state));
+    }
+
+    /// Sample `page`'s host for the shown items while it is connected.
+    fn start_monitor(&mut self, page: &gtk4::Widget, status: &PageStatus) {
+        if status.state == TransportState::Connected {
+            self.monitor = SessionTab::start_monitor(page, shown_items().wanted());
+        }
+    }
+
+    fn render(&self, page: &gtk4::Widget, status: &PageStatus) {
+        self.status_bar.set_state(
+            &status.state,
+            &status.host,
+            status.port,
+            status.since.as_ref(),
+            SessionTab::status_session(page).as_ref(),
+        );
+    }
+
+    /// The shown items changed: show them, and restart the monitor when
+    /// the figures it reads changed, so a hidden one stops being read.
+    /// Before any switch (Home alone at launch) the current page is shown.
+    fn items_changed(&mut self) {
+        let Some(page) = self
+            .last
+            .clone()
+            .map(|(page, _)| page)
+            .or_else(|| self.current())
+        else {
+            return;
+        };
+        let status = SessionTab::page_status(&page).unwrap_or_default();
+        let wanted = shown_items().wanted();
+        if self.monitor.as_ref().map(HostMonitor::wanted) != Some(wanted) {
+            self.monitor = None;
+            self.start_monitor(&page, &status);
+        }
+        self.render(&page, &status);
     }
 }
 
@@ -86,12 +132,10 @@ type StatusRouterCell = Rc<RefCell<StatusRouter>>;
 pub(crate) fn route_status(
     window: &gtk4::ApplicationWindow,
     page: &gtk4::Widget,
-    state: TransportState,
-    host: &str,
-    port: u16,
+    status: PageStatus,
 ) {
     if let Some(router) = data::<StatusRouterCell>(window, STATUS_ROUTER_KEY) {
-        router.borrow_mut().push(page, state, host, port);
+        router.borrow_mut().push(page, status);
     }
 }
 
@@ -174,13 +218,20 @@ impl MainWindow {
             notebook: notebook.clone(),
             status_bar: status_bar.clone(),
             last: None,
+            monitor: None,
         }));
+        let for_items = Rc::downgrade(&router);
+        on_items_changed(move || {
+            let Some(router) = for_items.upgrade() else {
+                return false;
+            };
+            router.borrow_mut().items_changed();
+            true
+        });
         let for_switch = router.clone();
         notebook.connect_switch_page(move |_, page, _| {
             let status = SessionTab::page_status(page).unwrap_or_default();
-            for_switch
-                .borrow_mut()
-                .show(page, status.state, &status.host, status.port);
+            for_switch.borrow_mut().show(page, status);
         });
 
         let tunnels_button = gtk4::Button::with_label("Tunnels…");
@@ -459,17 +510,24 @@ pub(super) mod gtk_tests {
             .find(|w| w.is_visible() && w.title().as_deref() == Some(title))
     }
 
-    /// The status bar's text: the last label in the window's bottom row.
+    /// The status bar's shown segments, e.g. "Connected | /bin/sh | …".
     fn status_text(window: &gtk4::ApplicationWindow) -> String {
-        window
+        let bar = window
             .child()
             .and_then(|root| root.last_child())
             .and_then(|row| row.first_child())
-            .and_then(|bar| bar.last_child())
-            .and_downcast::<gtk4::Label>()
-            .expect("the status label")
-            .text()
-            .to_string()
+            .expect("the status bar");
+        let children = |widget: &gtk4::Widget| {
+            std::iter::successors(widget.first_child(), |child| child.next_sibling())
+        };
+        children(&bar)
+            .filter(|segment| segment.is_visible())
+            .flat_map(|segment| children(&segment).collect::<Vec<_>>())
+            .filter_map(|part| part.downcast::<gtk4::Label>().ok())
+            .map(|label| label.text().to_string())
+            .filter(|text| text != "●")
+            .collect::<Vec<_>>()
+            .join(" | ")
     }
 
     fn spin_until(what: &str, done: impl Fn() -> bool) {
@@ -479,6 +537,29 @@ pub(super) mod gtk_tests {
             glib::MainContext::default().iteration(false);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// With only Home open, no tab switch has happened yet; a change of the
+    /// shown items still reaches the bar.
+    pub(in crate::ui) fn items_reach_the_bar_before_any_switch() {
+        use crate::ui::status_bar::{Item, Items, install_items};
+        let app = gtk4::Application::new(
+            Some("com.alex-eckstein.wayterm.home-test"),
+            gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gio::Cancellable>).expect("register");
+        let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+        store
+            .set_setting(settings::backup::IMPORT_OFFERED_KEY, "1")
+            .unwrap();
+        let main = MainWindow::new(&app, store, Rc::new(RefCell::new(HotkeyEngine::new())));
+        let window = main.window().clone();
+        assert_eq!(status_text(&window), "Disconnected");
+        install_items(Items::ALL.with(Item::State, false));
+        assert_eq!(status_text(&window), "");
+        install_items(Items::ALL);
+        assert_eq!(status_text(&window), "Disconnected");
+        window.destroy();
     }
 
     /// Every action in doc 11's table has a window action behind it and a
@@ -637,8 +718,14 @@ pub(super) mod gtk_tests {
         });
         act("goto_tab_3");
         spin_until("the box session's shell shows", || {
-            status_text(&window).starts_with("Connected to /bin/sh")
+            status_text(&window).starts_with("Connected | /bin/sh")
         });
+        // A change of the shown items reaches the bar at once.
+        use crate::ui::status_bar::{Item, Items, install_items};
+        install_items(Items::ALL.with(Item::Endpoint, false));
+        assert!(!status_text(&window).contains("/bin/sh"));
+        install_items(Items::ALL);
+        assert!(status_text(&window).starts_with("Connected | /bin/sh"));
         for _ in 0..4 {
             act("close_tab");
         }

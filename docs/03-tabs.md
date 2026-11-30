@@ -11,7 +11,8 @@ Code: `src/transport/types.rs`, `factory.rs`, `reconnect.rs` (display-free);
 `src/ui/tabs/` — `mod.rs` (the page core), the per-type connect flows,
 `terminal_tab.rs`, `resilience.rs`, `ended.rs`, `label.rs`, `actions.rs`,
 `state.rs`, `restore.rs`; `src/ui/dialogs/host_picker.rs`,
-`src/ui/status_bar.rs`, `src/ui/tray.rs`.
+`src/ui/status_bar.rs`, `status_bar/segments.rs` and
+`status_bar/settings.rs`, `src/ui/tray.rs`.
 
 ## Tab kinds
 
@@ -252,17 +253,67 @@ only). A corrupt list costs one launch's layout, never the launch.
 
 ## Status bar
 
-`src/ui/status_bar.rs` shows the current tab's state: a colored dot (green
-connected, yellow connecting/verifying/authenticating/reconnecting, red
-disconnected or failed), the state text with the endpoint ("Connected to
-example.com:22"), and the time connected (`m:ss`, `h:mm:ss` from an hour
-on) while connected. An SSH tab whose session compresses adds what
-compression saves on its connection once measured ("53% saved by
-compression", doc 04 §Compression savings), read on every tick from the
-page's last connection. Local and serial tabs show the transport's
-description (shell path, `device@baud`) instead of a host. Each page keeps
+`src/ui/status_bar.rs` shows the current tab in segments, divided by
+separators, each with a tooltip that adds detail. What each segment
+shows is decided display-free in `status_bar/segments.rs`, one `Item`
+per segment; the bar only renders the items in order:
+
+| Segment | Shows | Tooltip |
+|---|---|---|
+| State | a colored dot (green connected, yellow connecting/verifying/authenticating/reconnecting, red disconnected or failed) and the state ("Connected", "Reconnecting (attempt 2)…", an error's message) | the state with the endpoint ("Connected to example.com:22"); an error's whole message, which the bar may cut short |
+| Endpoint | `host:port`; a local or serial tab's transport description (shell path, `device@baud`) | the session's name and type, then host, port, user and jump host, or the shell or serial line |
+| Time connected | `m:ss`, `h:mm:ss` from an hour on, while connected | the local time the connection came up |
+| CPU | how busy the host's CPUs were over the last 2 s ("CPU 12%"): an SSH tab's server (doc 04 §Server figures) or a local shell's machine (doc 06 §Local shell) | the core count and the 1, 5 and 15 minute load averages |
+| RAM | the share of the host's memory in use, what is not available ("RAM 41%") | the memory used, total and available, and the swap used |
+| Disk | the total used and size across the host's real filesystems ("Disk 66.4 GB / 96.0 GB"), coloured by the fullest one: amber from 80 %, red from 90 % | a line per filesystem (mount point, use %, used, free, size), each coloured by its own fullness, then the total; a ZFS dataset shows its used space and its pool's free space, and is as full as its pool; when a group's `df` has not finished by the next round (a hung mount), which group, local or network, is not up to date and since when |
+| Bandwidth | the traffic on the host's default-route interface, received and sent, in bits per second scaled to fit ("↓ 1.5 Mbit/s ↑ 200 bit/s"): an SSH tab's server (doc 04 §Server figures) or a local shell's machine (doc 06 §Local shell) | the interface, the rates received and sent, and that it counts all traffic on the interface |
+| Uptime | how long an SSH tab's server has been up once it answered (doc 04 §Server figures), or a local shell's machine (doc 06 §Local shell): "Up 12d 4h", `5h 12m`, `42m` | the full duration ("Uptime: 12 days, 4 hours, 7 minutes") and the local time it booted |
+| Compression | what compression saves on an SSH connection once measured ("Compression saves 53%", doc 04 §Compression savings) | the bytes received and the uncompressed estimate |
+
+The state and the endpoint sit on the left, the CPU, RAM, disk,
+bandwidth, uptime, time and saving on the right. A segment with nothing
+to show is hidden, and a separator shows only between two shown segments
+on the same side. The host figures' tooltips (CPU, RAM, disk, bandwidth,
+uptime) open with the machine in bold, the server's host name or "This
+computer", over `Label: value` lines, and do not wrap, so the disk table
+keeps one filesystem per line; only the state's tooltip, which may carry
+a long error message, wraps.
+
+A segment whose figure changes holds its width, so a changing figure
+never moves its neighbours: `Item::widest` lists the widest texts each
+field can show (the formatters' output at their widest, such as "CPU
+100%" or "↓ 99.9 Mbit/s"), and the bar measures them in its own font and
+reserves that width, measuring again when the font changes. Their digits
+are tabular, so any figure of the same shape is as wide. The bandwidth's
+received and sent rates are each a field of their own, so neither arrow
+moves; the state and the endpoint take their own width. Held text sits
+at the start of its width, except the disk's and the uptime's, which are
+centred between their separators. The disk segment's colour follows
+its fullest filesystem rather than the total, so one filling filesystem
+warns even when the total has room. While connected the bar ticks every second, reading the time from
+when the page published Connected, and the uptime and saving from the
+page's last connection, so none restarts on a tab switch. Each page keeps
 its last published state, replayed when it becomes current; the window's
 status router shows only the current page's updates.
+
+Which segments show is one global setting, a switch per segment on the
+Settings window's Customize page (doc 13 §Customize), the same for every
+tab and session; all show by default. A hidden segment is never shown,
+and the separators close up around it. `status_bar/settings.rs` holds the
+shown `Items`, and each window's status router follows a change at once.
+
+The host figures are sampled only for the shown tab, and only those whose
+segments are shown. When the router shows a connected page it starts that
+page's `HostMonitor` (`src/ui/tabs/monitor.rs`): one script for all of
+them, on one exec channel for an SSH tab and under this machine's `sh`
+for a local shell (doc 04 §Server figures). With CPU, RAM, disk,
+bandwidth and uptime all hidden it starts none, and a change of which of
+those show restarts it, so a hidden figure stops being read. It drops it
+when another page is shown or the page leaves Connected; dropping it stops the script and clears the CPU,
+memory, disk and bandwidth figures, while the uptime stays and counts on.
+The uptime comes back a round trip after the tab is shown, memory and
+disks with their first sample; the bandwidth and CPU figures appear one
+sample interval (2 s) after, since each needs two samples.
 
 ## Tray
 
@@ -317,3 +368,10 @@ alert's, so repeated alerts replace each other.
   tray available; only a new watcher does.
 - The Ghostty backend's grid is not measured before connecting: its
   transport opens at 24×80 and resizes on the first allocation.
+- The status bar's segments can be hidden but not reordered or moved to
+  the other side, and the choice is global: a session cannot show its
+  own.
+- The status bar's tooltips need a pointer: its segments take no
+  keyboard focus, so their detail is not reachable from the keyboard.
+- A figure past its segment's widest text (100 hours connected, 1000
+  days up) still widens the segment and moves its neighbours.

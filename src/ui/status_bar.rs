@@ -1,166 +1,233 @@
-//! The status bar: connection state, host, time connected and what
-//! compression saves (doc 03 §Status bar). [`status_view_from`] decides
-//! what to show; [`StatusBar`] only renders it. Which tab drives it is the
-//! window's business.
+//! The status bar: segments for the connection state, the endpoint, the
+//! host's CPU, memory, disks, bandwidth and uptime, the time connected and
+//! what compression saves, each with a tooltip that adds detail (doc 03
+//! §Status bar). [`segments`] decides what each shows and [`settings`]
+//! which are shown; [`StatusBar`] only renders it. Which tab drives it is
+//! the window's business.
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gtk4::glib;
+use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 
 use crate::transport::types::TransportState;
 
-/// The indicator's colour family.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ColorKind {
-    /// Connected.
-    Green,
-    /// On the way: connecting, verifying, authenticating, reconnecting.
-    Yellow,
-    /// Disconnected or failed.
-    Red,
+pub mod segments;
+pub mod settings;
+pub use segments::*;
+pub use settings::*;
+
+/// Reads the current tab's [`LiveStatus`].
+pub type LiveSource = Rc<dyn Fn() -> LiveStatus>;
+
+/// A segment's widgets: the separator before it and a label per field,
+/// with an optional icon.
+#[derive(Clone)]
+struct Part {
+    separator: gtk4::Separator,
+    area: gtk4::Box,
+    labels: Vec<gtk4::Label>,
+    /// Per label the texts it is held as wide as ([`Item::widest`]); a held
+    /// label has tabular digits.
+    widest: Vec<Vec<String>>,
+    /// The font the widths were measured in.
+    measured_in: Rc<RefCell<Option<String>>>,
 }
 
-impl ColorKind {
-    pub fn hex(self) -> &'static str {
-        match self {
-            Self::Green => "#4caf50",
-            Self::Yellow => "#e0b800",
-            Self::Red => "#cc4744",
+impl Part {
+    fn new(
+        icon: Option<&str>,
+        ellipsize: EllipsizeMode,
+        xalign: f32,
+        widest: Vec<Vec<String>>,
+        wrap_tooltip: bool,
+    ) -> Self {
+        let area = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        if let Some(icon) = icon {
+            area.append(
+                &gtk4::Image::builder()
+                    .icon_name(icon)
+                    .accessible_role(gtk4::AccessibleRole::Presentation)
+                    .build(),
+            );
         }
-    }
-}
-
-/// What the bar shows.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StatusView {
-    /// E.g. "Connected to example.com:22".
-    pub state: String,
-    pub color: ColorKind,
-    pub host: Option<String>,
-    /// Only while connected.
-    pub elapsed_secs: Option<u64>,
-    /// What compression saves on incoming traffic, once measured.
-    pub savings_percent: Option<u8>,
-}
-
-impl StatusView {
-    /// E.g. "Connected to example.com:22 — 12:34 — 53% saved by
-    /// compression".
-    pub fn text(&self) -> String {
-        let mut text = match self.elapsed_secs {
-            Some(secs) => format!("{} — {}", self.state, format_elapsed(secs)),
-            None => self.state.clone(),
-        };
-        if let Some(percent) = self.savings_percent {
-            text.push_str(&format!(" — {percent}% saved by compression"));
+        let labels: Vec<gtk4::Label> = (0..widest.len().max(1))
+            .map(|_| {
+                let label = gtk4::Label::new(None);
+                label.set_ellipsize(ellipsize);
+                label.set_xalign(xalign);
+                area.append(&label);
+                label
+            })
+            .collect();
+        // GTK wraps a tooltip at 70 average characters, which breaks the
+        // disk tooltip's monospace table.
+        if !wrap_tooltip {
+            let tip = gtk4::Label::new(None);
+            area.connect_query_tooltip(move |area, _, _, _, tooltip| {
+                let Some(markup) = area.tooltip_markup() else {
+                    return false;
+                };
+                tip.set_markup(&markup);
+                tooltip.set_custom(Some(&tip));
+                true
+            });
         }
-        text
-    }
-
-    pub fn with_savings(self, savings_percent: Option<u8>) -> Self {
         Self {
-            savings_percent,
-            ..self
+            separator: gtk4::Separator::new(gtk4::Orientation::Vertical),
+            area,
+            labels,
+            widest,
+            measured_in: Rc::default(),
         }
     }
-}
 
-/// Reads the current tab's compression saving (doc 04 §Compression
-/// savings).
-pub type SavingsSource = Rc<dyn Fn() -> Option<u8>>;
+    fn append_to(&self, container: &gtk4::Box) {
+        container.append(&self.separator);
+        container.append(&self.area);
+    }
 
-/// The view for `state`. The elapsed time is kept only while connected, so
-/// a stale duration is never shown.
-pub fn status_view_from(
-    state: &TransportState,
-    host: &str,
-    port: u16,
-    elapsed_secs: Option<u64>,
-) -> StatusView {
-    let host = (!host.is_empty()).then(|| host.to_string());
-    let endpoint = host
-        .as_ref()
-        .map(|h| {
-            if port == 0 {
-                h.clone()
-            } else {
-                format!("{h}:{port}")
-            }
+    fn markup(&self, text: &str, color: Option<&str>) -> Option<String> {
+        let mut attributes = String::new();
+        if !self.widest.is_empty() {
+            attributes.push_str(" font_features=\"tnum\"");
+        }
+        if let Some(color) = color {
+            attributes.push_str(&format!(" foreground=\"{color}\""));
+        }
+        (!attributes.is_empty()).then(|| {
+            format!(
+                "<span{attributes}>{}</span>",
+                glib::markup_escape_text(text)
+            )
         })
-        .unwrap_or_default();
+    }
 
-    let (text, color) = match state {
-        TransportState::Disconnected => ("Disconnected".to_string(), ColorKind::Red),
-        TransportState::Connecting => ("Connecting…".to_string(), ColorKind::Yellow),
-        TransportState::VerifyingHostKey => ("Verifying host key…".to_string(), ColorKind::Yellow),
-        TransportState::Authenticating => ("Authenticating…".to_string(), ColorKind::Yellow),
-        TransportState::Connected => {
-            let text = if endpoint.is_empty() {
-                "Connected".to_string()
+    fn show(&self, segment: Option<&Segment>) {
+        if let Some(segment) = segment {
+            let whole = [segment.text.clone()];
+            let fields = if segment.fields.is_empty() {
+                &whole[..]
             } else {
-                format!("Connected to {endpoint}")
+                &segment.fields[..]
             };
-            (text, ColorKind::Green)
+            for (label, text) in self.labels.iter().zip(fields) {
+                match self.markup(text, segment.color) {
+                    Some(markup) => label.set_markup(&markup),
+                    None => label.set_text(text),
+                }
+            }
+            match &segment.tooltip_markup {
+                Some(markup) => self.area.set_tooltip_markup(Some(markup)),
+                None => self.area.set_tooltip_text(Some(&segment.tooltip)),
+            }
+            self.hold_widths();
         }
-        TransportState::Reconnecting { attempt } => (
-            format!("Reconnecting (attempt {attempt})…"),
-            ColorKind::Yellow,
-        ),
-        TransportState::Error(msg) => (msg.clone(), ColorKind::Red),
+        self.area.set_visible(segment.is_some());
+    }
+
+    /// Gives each held label the width of its widest text, so a changing
+    /// figure moves nothing; measured again when the font changes.
+    fn hold_widths(&self) {
+        let Some(first) = self.labels.first().filter(|_| !self.widest.is_empty()) else {
+            return;
+        };
+        let font = first
+            .pango_context()
+            .font_description()
+            .map(|font| font.to_string());
+        if *self.measured_in.borrow() == font {
+            return;
+        }
+        for (label, texts) in self.labels.iter().zip(&self.widest) {
+            let layout = label.create_pango_layout(None);
+            let width = texts
+                .iter()
+                .map(|text| {
+                    match self.markup(text, None) {
+                        Some(markup) => layout.set_markup(&markup),
+                        None => layout.set_text(text),
+                    }
+                    layout.pixel_size().0
+                })
+                .max()
+                .unwrap_or(-1);
+            label.set_size_request(width, -1);
+        }
+        self.measured_in.replace(font);
+    }
+}
+
+/// A separator shows only between two shown segments of one side.
+fn separate(side: &[(Item, Part)]) {
+    let mut before = false;
+    for (_, part) in side {
+        let shown = part.area.is_visible();
+        part.separator.set_visible(shown && before);
+        before |= shown;
+    }
+}
+
+/// An item's widgets. Only the state's tooltip wraps, as it may be a long
+/// error message. The disk and the uptime sit centred in their held width,
+/// the rest at its start.
+fn part(item: Item) -> Part {
+    let (icon, ellipsize) = match item {
+        Item::State => (None, EllipsizeMode::End),
+        Item::Endpoint => (None, EllipsizeMode::Middle),
+        Item::Elapsed => (Some("document-open-recent-symbolic"), EllipsizeMode::None),
+        _ => (None, EllipsizeMode::None),
     };
-
-    StatusView {
-        state: text,
-        color,
-        host,
-        elapsed_secs: match state {
-            TransportState::Connected => elapsed_secs,
-            _ => None,
-        },
-        savings_percent: None,
-    }
-}
-
-/// `m:ss`, or `h:mm:ss` from one hour on.
-pub fn format_elapsed(secs: u64) -> String {
-    let hours = secs / 3600;
-    let minutes = (secs % 3600) / 60;
-    let seconds = secs % 60;
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
+    let xalign = if matches!(item, Item::Disk | Item::Uptime) {
+        0.5
     } else {
-        format!("{minutes}:{seconds:02}")
-    }
+        0.0
+    };
+    Part::new(icon, ellipsize, xalign, item.widest(), item == Item::State)
 }
 
-/// A coloured dot, the state text, and a per-second timer while connected.
+/// The shown segments of [`Item::LEFT`] on the left and [`Item::RIGHT`]
+/// on the right, the state led by a coloured dot, ticking every second
+/// while connected.
 pub struct StatusBar {
     container: gtk4::Box,
     dot: gtk4::Label,
-    label: gtk4::Label,
-    /// The tick updating the time connected and the saving, while connected.
+    left: Vec<(Item, Part)>,
+    right: Vec<(Item, Part)>,
     timer: RefCell<Option<glib::SourceId>>,
-    savings: RefCell<Option<SavingsSource>>,
+    live_source: RefCell<Option<LiveSource>>,
 }
 
 impl StatusBar {
     /// Starts out Disconnected.
     pub fn new() -> Self {
-        let dot = gtk4::Label::new(None);
-        dot.set_use_markup(true);
-        dot.set_valign(gtk4::Align::Center);
+        let dot = gtk4::Label::builder()
+            .use_markup(true)
+            .valign(gtk4::Align::Center)
+            .accessible_role(gtk4::AccessibleRole::Presentation)
+            .build();
+        let parts = |items: &[Item]| -> Vec<(Item, Part)> {
+            items.iter().map(|&item| (item, part(item))).collect()
+        };
+        let (left, right) = (parts(&Item::LEFT), parts(&Item::RIGHT));
 
-        let label = gtk4::Label::new(Some("Disconnected"));
-        label.set_hexpand(true);
-        label.set_xalign(0.0);
-        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-
-        let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        container.append(&dot);
-        container.append(&label);
+        let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        container.add_css_class("wayterm-status-bar");
+        for (item, part) in &left {
+            if *item == Item::State {
+                part.area.prepend(&dot);
+            }
+            part.append_to(&container);
+        }
+        let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        container.append(&spacer);
+        for (_, part) in &right {
+            part.append_to(&container);
+        }
         container.set_margin_top(2);
         container.set_margin_bottom(2);
         container.set_margin_start(8);
@@ -169,11 +236,12 @@ impl StatusBar {
         let this = Self {
             container,
             dot,
-            label,
+            left,
+            right,
             timer: RefCell::default(),
-            savings: RefCell::default(),
+            live_source: RefCell::default(),
         };
-        this.set_state(&TransportState::Disconnected, "", 0);
+        this.set_state(&TransportState::Disconnected, "", 0, None, None);
         this
     }
 
@@ -181,25 +249,51 @@ impl StatusBar {
         self.container.upcast_ref()
     }
 
-    /// Where the next [`StatusBar::set_state`] reads the saving from.
-    pub fn set_savings_source(&self, source: Option<SavingsSource>) {
-        self.savings.replace(source);
+    /// Where the next [`StatusBar::set_state`] reads the live figures from.
+    pub fn set_live_source(&self, source: Option<LiveSource>) {
+        self.live_source.replace(source);
     }
 
-    /// Show `state`; Connected (re)starts the timer, anything else stops it.
-    pub fn set_state(&self, state: &TransportState, host: &str, port: u16) {
+    /// Show `state`. Connected shows the time since `since` and ticks it;
+    /// anything else stops the tick.
+    pub fn set_state(
+        &self,
+        state: &TransportState,
+        host: &str,
+        port: u16,
+        since: Option<&ConnectedSince>,
+        session: Option<&SessionInfo>,
+    ) {
         self.stop_timer();
         let connected = *state == TransportState::Connected;
-        let savings = self.savings.borrow().clone().filter(|_| connected);
-        let read = move || savings.as_ref().and_then(|source| source());
-        let view = status_view_from(state, host, port, connected.then_some(0));
-        self.render(&view.with_savings(read()));
+        let tab = TabStatus {
+            state: state.clone(),
+            host: host.to_string(),
+            port,
+            session: session.cloned(),
+            since: connected.then(|| since.cloned().unwrap_or_else(ConnectedSince::now)),
+        };
+        let source = self.live_source.borrow().clone().filter(|_| connected);
+        self.dot.set_markup(&format!(
+            "<span foreground=\"{}\">●</span>",
+            state_color(state).hex()
+        ));
+        let (left, right) = (self.left.clone(), self.right.clone());
+        let refresh = move || {
+            let live = source.as_ref().map(|source| source()).unwrap_or_default();
+            let items = shown_items();
+            for side in [&left, &right] {
+                for (item, part) in side {
+                    let segment = items.shows(*item).then(|| item.segment(&tab, &live));
+                    part.show(segment.flatten().as_ref());
+                }
+                separate(side);
+            }
+        };
+        refresh();
         if connected {
-            let (label, host, since) = (self.label.clone(), host.to_string(), Instant::now());
             let tick = glib::timeout_add_local(Duration::from_secs(1), move || {
-                let elapsed = Some(since.elapsed().as_secs());
-                let view = status_view_from(&TransportState::Connected, &host, port, elapsed);
-                label.set_text(&view.with_savings(read()).text());
+                refresh();
                 glib::ControlFlow::Continue
             });
             self.timer.replace(Some(tick));
@@ -210,14 +304,6 @@ impl StatusBar {
         if let Some(tick) = self.timer.take() {
             tick.remove();
         }
-    }
-
-    fn render(&self, view: &StatusView) {
-        self.dot.set_markup(&format!(
-            "<span foreground=\"{}\">●</span>",
-            view.color.hex()
-        ));
-        self.label.set_text(&view.text());
     }
 }
 
@@ -234,4 +320,4 @@ impl Default for StatusBar {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::ui) mod gtk_tests;

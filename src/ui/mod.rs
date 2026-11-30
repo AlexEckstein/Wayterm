@@ -3,6 +3,7 @@
 
 pub mod appearance;
 pub mod dialogs;
+pub mod format;
 pub mod icons;
 pub mod main_window;
 pub mod panels;
@@ -73,6 +74,8 @@ mod gtk_tests {
         super::panels::sftp_sidebar::gtk_tests::detaching_mid_transfer_ends_the_task();
         super::panels::sftp_sidebar::gtk_tests::the_progress_row_shows_only_while_transferring();
         super::panels::sftp_sidebar::gtk_tests::a_dropped_sidebar_is_freed();
+        super::status_bar::gtk_tests::segments_follow_the_state_with_tooltips();
+        super::status_bar::gtk_tests::hidden_items_are_not_shown();
         super::panels::side_dock::gtk_tests::icon_tabs_switch_the_panel();
         super::panels::side_dock::gtk_tests::the_panel_is_as_wide_as_its_page();
         super::panels::side_dock::gtk_tests::sftp_panel_follows_the_current_tab();
@@ -109,6 +112,7 @@ mod gtk_tests {
         super::tabs::rdp::gtk_tests::rdp_embed_builds_and_tracks();
         super::tabs::rdp::gtk_tests::rdp_child_follows_the_area_and_dies_with_the_page();
         super::tabs::bar::gtk_tests::plus_follows_the_tabs_then_pins_when_they_scroll();
+        super::main_window::gtk_tests::items_reach_the_bar_before_any_switch();
         super::main_window::gtk_tests::every_shortcut_has_an_action();
     }
 }

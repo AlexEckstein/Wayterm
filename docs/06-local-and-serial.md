@@ -33,6 +33,15 @@ of a host.
   reaps the child on disconnect and on drop, sending `SIGKILL` after 5 s
   if a hung-up shell lingers, so no zombie remains.
 - **tmux** does not apply locally: the flag is accepted and ignored.
+- **Host figures:** while the tab is shown, it runs the script an SSH
+  tab runs on its server under this machine's `sh`
+  (`host_stats::stream_local`), so the status bar's uptime, CPU, memory,
+  disks and bandwidth are read from this machine's `/proc` and `df`
+  exactly as for a server (doc 04 §Server figures): the `df` jobs run in
+  the background, so a hung network mount never stalls the other figures,
+  and the window never waits on the script. The uptime is read when the
+  tab is shown, and a hidden segment's figure is not read (doc 03
+  §Status bar). A serial tab shows none.
 
 The New Tab picker's "Local shell" and the tab bar's "+" open an unsaved
 local session: the login shell in the home directory (doc 03 §New Tab).
