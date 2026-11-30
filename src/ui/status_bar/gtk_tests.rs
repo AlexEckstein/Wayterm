@@ -169,6 +169,8 @@ pub(in crate::ui) fn segments_follow_the_state_with_tooltips() {
     assert_eq!(text(part_of(&bar, Item::Memory)), "RAM 38%");
     assert!(tooltip(part_of(&bar, Item::Memory)).starts_with("db\nMemory: 3.0 GB used"));
     assert_eq!(text(part_of(&bar, Item::Disk)), "Disk 66.0 GB / 95.0 GB");
+    assert_eq!(part_of(&bar, Item::Disk).labels[0].xalign(), 0.5, "centred");
+    assert_eq!(part_of(&bar, Item::Cpu).labels[0].xalign(), 0.0);
     assert!(
         part_of(&bar, Item::Disk).labels[0]
             .label()
