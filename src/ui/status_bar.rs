@@ -41,6 +41,7 @@ impl Part {
     fn new(
         icon: Option<&str>,
         ellipsize: EllipsizeMode,
+        xalign: f32,
         widest: Vec<Vec<String>>,
         wrap_tooltip: bool,
     ) -> Self {
@@ -57,7 +58,7 @@ impl Part {
             .map(|_| {
                 let label = gtk4::Label::new(None);
                 label.set_ellipsize(ellipsize);
-                label.set_xalign(0.0);
+                label.set_xalign(xalign);
                 area.append(&label);
                 label
             })
@@ -171,7 +172,8 @@ fn separate(side: &[(Item, Part)]) {
 }
 
 /// An item's widgets. Only the state's tooltip wraps, as it may be a long
-/// error message.
+/// error message. The disk sits centred in its held width, the rest at its
+/// start.
 fn part(item: Item) -> Part {
     let (icon, ellipsize) = match item {
         Item::State => (None, EllipsizeMode::End),
@@ -179,7 +181,8 @@ fn part(item: Item) -> Part {
         Item::Elapsed => (Some("document-open-recent-symbolic"), EllipsizeMode::None),
         _ => (None, EllipsizeMode::None),
     };
-    Part::new(icon, ellipsize, item.widest(), item == Item::State)
+    let xalign = if item == Item::Disk { 0.5 } else { 0.0 };
+    Part::new(icon, ellipsize, xalign, item.widest(), item == Item::State)
 }
 
 /// The shown segments of [`Item::LEFT`] on the left and [`Item::RIGHT`]
