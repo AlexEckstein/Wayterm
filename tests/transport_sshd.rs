@@ -4,7 +4,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -645,6 +645,7 @@ async fn gather(received: &mut mpsc::Receiver<Sample>, within: Duration) -> Figu
 async fn the_server_streams_every_figure_on_one_channel() {
     let Some(f) = fixture() else { return };
     let (samples, mut local) = mpsc::channel(8);
+    let started = Instant::now();
     let local_stream = tokio::spawn(host_stats::stream_local(Wanted::ALL, samples));
     let expected = gather(&mut local, Duration::from_secs(10)).await;
     drop(local);
@@ -661,12 +662,18 @@ async fn the_server_streams_every_figure_on_one_channel() {
         samples,
     ));
     let reported = gather(&mut received, Duration::from_secs(20)).await;
+    // The server's uptime is read later than the local one, by at most the
+    // time both gathers took.
+    let between = started.elapsed().as_secs();
     assert_eq!(reported.mounts(), expected.mounts());
     let (server, local) = (
         reported.uptime.expect("an uptime"),
         expected.uptime.unwrap(),
     );
-    assert!(server.abs_diff(local) <= 5, "{server} vs {local}");
+    assert!(
+        server + 5 >= local && server <= local + between + 5,
+        "{server} vs {local}, read up to {between} s apart"
+    );
     assert_eq!(
         reported.cpu.expect("a CPU sample").cores,
         expected.cpu.unwrap().cores
