@@ -189,7 +189,9 @@ host segment restarts the shown tab's script with the new flags.
   again: the round prints `wayterm-disks-late:<group>` instead. So stuck
   `df`s never pile up, and the CPU, memory, bandwidth and the other group
   keep updating. `disks::Collector` keeps each group's last finished
-  reading and joins them with the latest mount table by mount point; a
+  reading and joins them with the latest mount table by mount point and
+  device (the table's device when the `df` line came), so a mount point
+  remounted with another filesystem drops the old one's figure; a
   late group's figures stay up, and the disk tooltip says which group is
   not up to date and since when (doc 03 §Status bar). Only real storage
   counts: tmpfs, devtmpfs, ramfs, overlays, squashfs and erofs (snap and

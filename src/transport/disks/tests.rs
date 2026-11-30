@@ -267,3 +267,43 @@ fn a_new_mount_table_drops_what_was_unmounted() {
     let disks = collector.line("wayterm-disks-late:net\n").unwrap();
     assert_eq!(mounts_of(&disks), Vec::<&str>::new());
 }
+
+/// A mount point remounted with another filesystem drops the old one's
+/// reading, even while its group is late; an unchanged one keeps it.
+#[test]
+fn a_remounted_mount_point_drops_the_old_reading() {
+    let mut collector = Collector::default();
+    feed(
+        &mut collector,
+        &[
+            "wayterm-mount:/dev/sda2 / ext4 rw 0 0\n",
+            "wayterm-mount:/dev/sdc1 /mnt/data ext4 rw 0 0\n",
+            "wayterm-mounts\n",
+            "wayterm-df:local /dev/sda2 47185920 20971520 26214400 45% /\n",
+            "wayterm-df:local /dev/sdc1 1048576 943718 104858 90% /mnt/data\n",
+            "wayterm-disks:local\n",
+        ],
+    );
+    feed(
+        &mut collector,
+        &[
+            "wayterm-mount:/dev/sda2 / ext4 rw 0 0\n",
+            "wayterm-mount:nas:/data /mnt/data nfs4 rw 0 0\n",
+            "wayterm-mounts\n",
+            "wayterm-disks-late:local\n",
+            "wayterm-df:net nas:/data 1000 100 900 10% /mnt/data\n",
+        ],
+    );
+    let disks = collector.line("wayterm-disks:net\n").unwrap();
+    assert_eq!(mounts_of(&disks), ["/", "/mnt/data"]);
+    assert_eq!(disks.filesystems[0].usage, usage(45, 20, 25), "unchanged");
+    assert_eq!(
+        disks.filesystems[1].usage,
+        Usage {
+            size: 1000 * 1024,
+            used: 100 * 1024,
+            available: 900 * 1024
+        },
+        "the NFS mount's"
+    );
+}

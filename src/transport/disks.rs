@@ -295,10 +295,20 @@ pub struct Collector {
 
 #[derive(Debug, Default)]
 struct GroupReads {
-    pending: Vec<(String, Usage)>,
-    read: Vec<(String, Usage)>,
+    pending: Vec<Reading>,
+    read: Vec<Reading>,
     last_read: Option<Instant>,
     late: bool,
+}
+
+/// One `df` line, with the device the mount table had at its mount point
+/// when the line came, so a reading outlives a remount only while the
+/// filesystem there is the same.
+#[derive(Debug)]
+struct Reading {
+    device: String,
+    path: String,
+    usage: Usage,
 }
 
 impl Collector {
@@ -311,8 +321,14 @@ impl Collector {
             self.mounts = std::mem::take(&mut self.table);
         } else if let Some(rest) = line.strip_prefix(DF) {
             let (group, df) = rest.split_once(' ')?;
-            let usage = parse_df(df)?;
-            self.group(Group::parse(group)?).pending.push(usage);
+            let (path, usage) = parse_df(df)?;
+            let device = self.mounts.iter().rev().find(|m| m.path == path)?;
+            let reading = Reading {
+                device: device.device.clone(),
+                path,
+                usage,
+            };
+            self.group(Group::parse(group)?).pending.push(reading);
         } else if let Some(group) = line.strip_prefix(END) {
             let reads = self.group(Group::parse(group.trim())?);
             reads.read = std::mem::take(&mut reads.pending);
@@ -341,8 +357,8 @@ impl Collector {
                     .read
                     .iter()
                     .rev()
-                    .find(|(path, _)| *path == mount.path)
-                    .map(|(_, usage)| *usage)
+                    .find(|read| read.path == mount.path && read.device == mount.device)
+                    .map(|read| read.usage)
             })
         });
         let late = reads
