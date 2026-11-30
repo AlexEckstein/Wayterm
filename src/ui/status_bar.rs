@@ -172,8 +172,8 @@ fn separate(side: &[(Item, Part)]) {
 }
 
 /// An item's widgets. Only the state's tooltip wraps, as it may be a long
-/// error message. The disk sits centred in its held width, the rest at its
-/// start.
+/// error message. The disk and the uptime sit centred in their held width,
+/// the rest at its start.
 fn part(item: Item) -> Part {
     let (icon, ellipsize) = match item {
         Item::State => (None, EllipsizeMode::End),
@@ -181,7 +181,11 @@ fn part(item: Item) -> Part {
         Item::Elapsed => (Some("document-open-recent-symbolic"), EllipsizeMode::None),
         _ => (None, EllipsizeMode::None),
     };
-    let xalign = if item == Item::Disk { 0.5 } else { 0.0 };
+    let xalign = if matches!(item, Item::Disk | Item::Uptime) {
+        0.5
+    } else {
+        0.0
+    };
     Part::new(icon, ellipsize, xalign, item.widest(), item == Item::State)
 }
 

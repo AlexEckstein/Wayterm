@@ -142,6 +142,11 @@ pub(in crate::ui) fn segments_follow_the_state_with_tooltips() {
     assert_eq!(text(part_of(&bar, Item::Savings)), "Compression saves 40%");
     assert_eq!(text(part_of(&bar, Item::Uptime)), "Up 2d 3h");
     assert_eq!(
+        part_of(&bar, Item::Uptime).labels[0].xalign(),
+        0.5,
+        "centred"
+    );
+    assert_eq!(
         tooltip(part_of(&bar, Item::Uptime)),
         "db\nUptime: 2 days, 3 hours\nBooted: 11/21/26 07:00:00"
     );

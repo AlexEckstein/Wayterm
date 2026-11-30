@@ -287,8 +287,8 @@ reserves that width, measuring again when the font changes. Their digits
 are tabular, so any figure of the same shape is as wide. The bandwidth's
 received and sent rates are each a field of their own, so neither arrow
 moves; the state and the endpoint take their own width. Held text sits
-at the start of its width, except the disk's, which is centred between
-its separators. The disk segment's colour follows
+at the start of its width, except the disk's and the uptime's, which are
+centred between their separators. The disk segment's colour follows
 its fullest filesystem rather than the total, so one filling filesystem
 warns even when the total has room. While connected the bar ticks every second, reading the time from
 when the page published Connected, and the uptime and saving from the
