@@ -112,6 +112,7 @@ mod gtk_tests {
         super::tabs::rdp::gtk_tests::rdp_embed_builds_and_tracks();
         super::tabs::rdp::gtk_tests::rdp_child_follows_the_area_and_dies_with_the_page();
         super::tabs::bar::gtk_tests::plus_follows_the_tabs_then_pins_when_they_scroll();
+        super::main_window::gtk_tests::items_reach_the_bar_before_any_switch();
         super::main_window::gtk_tests::every_shortcut_has_an_action();
     }
 }

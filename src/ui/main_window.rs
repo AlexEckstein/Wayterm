@@ -56,12 +56,14 @@ struct StatusRouter {
 }
 
 impl StatusRouter {
-    fn push(&mut self, page: &gtk4::Widget, status: PageStatus) {
-        let current = self
-            .notebook
+    fn current(&self) -> Option<gtk4::Widget> {
+        self.notebook
             .current_page()
-            .and_then(|num| self.notebook.nth_page(Some(num)));
-        if current.as_ref() == Some(page) {
+            .and_then(|num| self.notebook.nth_page(Some(num)))
+    }
+
+    fn push(&mut self, page: &gtk4::Widget, status: PageStatus) {
+        if self.current().as_ref() == Some(page) {
             self.show(page, status);
         }
     }
@@ -103,8 +105,14 @@ impl StatusRouter {
 
     /// The shown items changed: show them, and restart the monitor when
     /// the figures it reads changed, so a hidden one stops being read.
+    /// Before any switch (Home alone at launch) the current page is shown.
     fn items_changed(&mut self) {
-        let Some((page, _)) = self.last.clone() else {
+        let Some(page) = self
+            .last
+            .clone()
+            .map(|(page, _)| page)
+            .or_else(|| self.current())
+        else {
             return;
         };
         let status = SessionTab::page_status(&page).unwrap_or_default();
@@ -529,6 +537,29 @@ pub(super) mod gtk_tests {
             glib::MainContext::default().iteration(false);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// With only Home open, no tab switch has happened yet; a change of the
+    /// shown items still reaches the bar.
+    pub(in crate::ui) fn items_reach_the_bar_before_any_switch() {
+        use crate::ui::status_bar::{Item, Items, install_items};
+        let app = gtk4::Application::new(
+            Some("com.alex-eckstein.wayterm.home-test"),
+            gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gio::Cancellable>).expect("register");
+        let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+        store
+            .set_setting(settings::backup::IMPORT_OFFERED_KEY, "1")
+            .unwrap();
+        let main = MainWindow::new(&app, store, Rc::new(RefCell::new(HotkeyEngine::new())));
+        let window = main.window().clone();
+        assert_eq!(status_text(&window), "Disconnected");
+        install_items(Items::ALL.with(Item::State, false));
+        assert_eq!(status_text(&window), "");
+        install_items(Items::ALL);
+        assert_eq!(status_text(&window), "Disconnected");
+        window.destroy();
     }
 
     /// Every action in doc 11's table has a window action behind it and a
