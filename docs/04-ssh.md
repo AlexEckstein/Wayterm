@@ -160,7 +160,8 @@ host segment restarts the shown tab's script with the new flags.
   `MemAvailable`; free plus buffers plus cache stands in. Used memory is
   what is not available.
 - **Bandwidth**, every 2 s after the memory: the script finds the default
-  route's interface once, in `/proc/net/route` (the `00000000`
+  route's interface each time, so it follows a route that moves (a laptop
+  going from cable to Wi-Fi, a VPN coming up), in `/proc/net/route` (the `00000000`
   destination), or when there is no IPv4 default, in
   `/proc/net/ipv6_route` (`::/0`, skipping the kernel's unreachable
   defaults on `lo`), then prints `wayterm-net:<interface> <rx bytes> <tx
@@ -172,7 +173,8 @@ host segment restarts the shown tab's script with the new flags.
   backwards (the interface was reset) or a changed interface skips one
   figure. The figure counts everything on the server's interface, not
   just this connection, as MobaXterm's monitor does. Without a default
-  route there is no bandwidth line, and the other figures carry on.
+  route there is no bandwidth line until one appears, and the other
+  figures carry on.
 - **Disks**, every 30 s: the script prints the mount table
   (`/proc/mounts`) and starts two background jobs, each running
   `df -P -k` on its group's mount points: one for the network

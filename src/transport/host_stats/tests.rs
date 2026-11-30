@@ -341,6 +341,50 @@ fn the_interface_is_ipv4s_default_then_ipv6s() {
     assert_eq!(interface(ROUTE_HEADER_ONLY, &unreachable_only), None);
 }
 
+/// The route is looked up each tick: a host without one is asked again,
+/// and a moved route is followed.
+#[test]
+fn the_interface_follows_the_default_route() {
+    let dev = format!("{DEV}  eth0:5000 50 0 0 0 0 0 0 6000 60 0 0 0 0 0 0\n");
+    let fixture = Fixture::new(&[
+        ("stat", STAT),
+        ("meminfo", MEMINFO),
+        ("loadavg", LOADAVG),
+        ("net/route", ROUTE_HEADER_ONLY),
+        ("net/dev", &dev),
+    ]);
+    let root = fixture.dir.path();
+    std::fs::write(root.join("route1"), ROUTE).unwrap();
+    std::fs::write(root.join("route2"), ROUTE.replace("ens3", "eth0")).unwrap();
+    // Each tick's sleep puts the next route in place.
+    fixture.command(
+        "sleep",
+        &format!(
+            "n=$(($(cat '{root}/n' 2>/dev/null || echo 0) + 1))\n\
+             echo $n > '{root}/n'\n\
+             [ -e '{root}/route'$n ] && cp '{root}/route'$n '{proc}/net/route'\n\
+             exit 0\n",
+            root = root.display(),
+            proc = fixture.proc().display(),
+        ),
+    );
+    let only_net = Wanted {
+        uptime: false,
+        cpu: false,
+        memory: false,
+        bandwidth: true,
+        disks: false,
+    };
+    let interfaces: Vec<String> = samples(&fixture.run_wanting(only_net, "0", 15, 3))
+        .into_iter()
+        .filter_map(|sample| match sample {
+            Sample::Net(counters) => Some(counters.interface),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(interfaces, ["ens3", "eth0"]);
+}
+
 /// Without `/proc` (macOS, the BSDs) the uptime comes from `sysctl`, in
 /// either form they print, and nothing else does.
 #[test]

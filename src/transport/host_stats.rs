@@ -59,8 +59,9 @@ impl Wanted {
 /// `kern.boottime` (macOS and the BSDs: `{ sec = N, usec = M } …` or a
 /// bare `N`); the rest needs Linux's `/proc`. Each tick prints the core
 /// count, load averages and aggregate `cpu` times, the memory and swap
-/// (KiB), then the default route's interface counters (IPv4's, else
-/// IPv6's). Kernels before 3.14 have no `MemAvailable`; free plus buffers
+/// (KiB), then the counters of the default route's interface (IPv4's,
+/// else IPv6's), looked up again each tick so a new route is followed and
+/// a host without one is asked again. Kernels before 3.14 have no `MemAvailable`; free plus buffers
 /// plus cache stands in.
 ///
 /// Every `{disk_ticks}` ticks it prints the mount table and starts two
@@ -84,19 +85,21 @@ fi
 [ -r /proc/stat ] && [ -r /proc/loadavg ] || C=0
 [ -r /proc/meminfo ] || M=0
 [ -r /proc/mounts ] || D=0
-i=
-if [ "$N" = 1 ] && [ -r /proc/net/dev ] && [ -r /proc/net/route ]; then
-  while read -r f d _; do
-    [ "$d" = 00000000 ] && { i=$f; break; }
-  done < /proc/net/route
-fi
-if [ "$N" = 1 ] && [ -r /proc/net/dev ] && [ -z "$i" ] && [ -r /proc/net/ipv6_route ]; then
-  while read -r d p _ _ _ _ _ _ _ f; do
-    [ "$d$p" = 0000000000000000000000000000000000 ] && [ "$f" != lo ] &&
-      { i=$f; break; }
-  done < /proc/net/ipv6_route
-fi
-[ -n "$i" ] || N=0
+[ -r /proc/net/dev ] && { [ -r /proc/net/route ] || [ -r /proc/net/ipv6_route ]; } || N=0
+route() {
+  i=
+  if [ -r /proc/net/route ]; then
+    while read -r f d _; do
+      [ "$d" = 00000000 ] && { i=$f; break; }
+    done < /proc/net/route
+  fi
+  if [ -z "$i" ] && [ -r /proc/net/ipv6_route ]; then
+    while read -r d p _ _ _ _ _ _ _ f; do
+      [ "$d$p" = 0000000000000000000000000000000000 ] && [ "$f" != lo ] &&
+        { i=$f; break; }
+    done < /proc/net/ipv6_route
+  fi
+}
 [ "$C$M$N$D" = 0000 ] && exit 0
 n=
 [ "$C" = 1 ] && n=$(grep -c '^cpu[0-9]' /proc/stat)
@@ -165,8 +168,9 @@ while :; do
     printf 'wayterm-mem:%s %s %s %s\n' "$mt" "$ma" "$st" "$sf" || exit 0
   fi
   if [ "$N" = 1 ]; then
+    route
     x=
-    while read -r l; do
+    [ -n "$i" ] && while read -r l; do
       case $l in "$i:"*) x=${l#*:}; break ;; esac
     done < /proc/net/dev
     if [ -n "$x" ]; then
