@@ -335,6 +335,64 @@ async fn disconnect_cancels_a_running_reconnect_loop() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn stopping_ends_a_run_waiting_out_its_backoff_and_spares_the_tab() {
+    let _guard = fresh_async().await;
+    let calls = Arc::new(AtomicU32::new(0));
+    let cancel = CancellationToken::new();
+    register_live_tab(
+        SESSION,
+        LiveTab::new(
+            counting_connect(calls.clone()),
+            cancel.clone(),
+            TransportState::Disconnected,
+        ),
+    );
+
+    assert!(activate_reconnect(Some(SESSION), None, None).started());
+    stop_reconnect(SESSION);
+
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a stopped run must not attempt again"
+    );
+    assert!(
+        !cancel.is_cancelled(),
+        "the tab's token belongs to the connect the user started"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_run_neither_blocks_nor_unmarks_the_next_one() {
+    let _guard = fresh_async().await;
+    let never_answers: ConnectFn = Arc::new(|| Box::pin(std::future::pending()) as ConnectFuture);
+    register_live_tab(
+        SESSION,
+        LiveTab::new(
+            never_answers,
+            CancellationToken::new(),
+            TransportState::Disconnected,
+        ),
+    );
+
+    assert!(activate_reconnect(Some(SESSION), None, None).started());
+    stop_reconnect(SESSION);
+    assert!(
+        activate_reconnect(Some(SESSION), None, None).started(),
+        "a stopped run must not count as running"
+    );
+
+    // The stopped run ends, and the new one sits in an attempt.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        activate_reconnect(Some(SESSION), None, None),
+        ReconnectAction::AlreadyRunning { tab_id: SESSION },
+        "the stopped run's exit must leave the new run's marker"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn prompt_mode_reconnect_defers_to_the_confirm_responder() {
     let _guard = fresh_async().await;
     install_settings(true, false); // prompt mode

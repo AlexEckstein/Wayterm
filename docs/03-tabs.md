@@ -180,6 +180,9 @@ through the supervisor, so a tmux session reattaches.
 - A connect that fails with `Cancelled`, a declined prompt, or a cancelled
   token ends the run; a declined or exhausted run leaves the tab
   `Disconnected`.
+- A connect the user starts (Retry, `r`) ends the run, even one waiting
+  out its backoff, so the run's next attempt never replaces the
+  connection the user made. Only the run stops: the tab's token stays.
 - The `reconnect` action starts a run on the current tab (a second press
   while one runs does nothing); `disconnect` cancels its token.
 

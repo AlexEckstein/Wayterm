@@ -18,6 +18,7 @@ use crate::sftp::SftpClient;
 use crate::terminal::color_scheme::{Brightness, DARK, LIGHT, Rgb};
 use crate::terminal::options::{DefaultColors, SelectionColors, VteBlink, VteCursor, VteOptions};
 use crate::terminal::{TerminalDefaults, create_terminal};
+use crate::transport::reconnect::{ConnectFn, ConnectFuture};
 use crate::transport::types::TransportEvent;
 use crate::ui::translucency::gtk_tests::pixel_at;
 use vte4::prelude::*;
@@ -560,6 +561,48 @@ pub(in crate::ui) fn a_lost_connection_ends_it_without_auto_reconnect() {
     ssh.receive(TransportEvent::ConnectionLost);
     resilience::reset_registry();
     ssh.assert_released();
+}
+
+/// A connect the user starts (Retry) ends the tab's reconnect run, so a run
+/// waiting out its backoff never replaces that connection; the driver's own
+/// redial leaves its run going.
+pub(in crate::ui) fn a_user_connect_ends_the_reconnect_run() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    let notebook = gtk4::Notebook::new();
+    let session = Rc::new(SessionConfig {
+        id: 1,
+        name: "db".into(),
+        session_type: SessionType::SSH,
+        host: Some("db.example".into()),
+        username: Some("ops".into()),
+        ..Default::default()
+    });
+    // Outside a window the SSH flow stops before it dials.
+    let page = page_content(&session);
+    notebook.append_page(&page, None::<&gtk4::Widget>);
+    let tab_id = state(&page).tab_id.get();
+    let never: ConnectFn = Arc::new(|| Box::pin(std::future::pending()) as ConnectFuture);
+    let cancel = resilience::register_connected_tab(tab_id, never);
+    assert!(resilience::activate_reconnect(Some(tab_id), None, None).started());
+
+    let (reply, _verdict) = oneshot::channel();
+    let next = current_gen(&page).wrapping_add(1);
+    state(&page).redial.replace(Some((next, reply)));
+    start_connect(&notebook, &page, &session);
+    assert_eq!(
+        resilience::activate_reconnect(Some(tab_id), None, None),
+        resilience::ReconnectAction::AlreadyRunning { tab_id },
+        "the driver's redial must not end its own run"
+    );
+
+    start_connect(&notebook, &page, &session);
+    assert!(
+        resilience::activate_reconnect(Some(tab_id), None, None).started(),
+        "a user's connect must end the run"
+    );
+    assert!(!cancel.is_cancelled());
+    resilience::teardown_tab(tab_id);
 }
 
 /// So does a transport that fails to connect after the page was wired:

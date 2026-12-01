@@ -8,9 +8,9 @@
 //! Disconnect cancels the tab's token: the pump's last act is
 //! `transport.disconnect()`, and any reconnect loop sharing the token stops.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gtk4::gio;
@@ -58,8 +58,11 @@ impl LiveTab {
 }
 
 static LIVE_TABS: Mutex<BTreeMap<i64, LiveTab>> = Mutex::new(BTreeMap::new());
-/// Tabs with a reconnect loop running (a second activation is a no-op).
-static RUNNING: Mutex<BTreeSet<i64>> = Mutex::new(BTreeSet::new());
+/// Tabs with a reconnect loop running (a second activation is a no-op): the
+/// run's number and its token, a child of the tab's, so [`stop_reconnect`]
+/// ends the run alone while Disconnect and close still reach it.
+static RUNNING: Mutex<BTreeMap<i64, (u64, CancellationToken)>> = Mutex::new(BTreeMap::new());
+static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
 static CONFIRM_CLOSE: AtomicBool = AtomicBool::new(true);
 static RECONNECT_ON_DROP: AtomicBool = AtomicBool::new(true);
 
@@ -178,21 +181,28 @@ pub fn activate_reconnect(
     let Some(tab) = live_tab(id) else {
         return ReconnectAction::NoLiveTab { tab_id: Some(id) };
     };
-    if !lock(&RUNNING).insert(id) {
-        return ReconnectAction::AlreadyRunning { tab_id: id };
-    }
-    // After Disconnect the token is spent; reconnecting gets a fresh one.
-    let cancel = match lock(&LIVE_TABS).get_mut(&id) {
-        Some(live) if live.cancel.is_cancelled() => {
-            live.cancel = CancellationToken::new();
-            live.cancel.clone()
+    let run_id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+    let run_cancel = {
+        let mut running = lock(&RUNNING);
+        if running.get(&id).is_some_and(|(_, run)| !run.is_cancelled()) {
+            return ReconnectAction::AlreadyRunning { tab_id: id };
         }
-        _ => tab.cancel,
+        // After Disconnect the token is spent; reconnecting gets a fresh one.
+        let cancel = match lock(&LIVE_TABS).get_mut(&id) {
+            Some(live) if live.cancel.is_cancelled() => {
+                live.cancel = CancellationToken::new();
+                live.cancel.clone()
+            }
+            _ => tab.cancel,
+        };
+        let run_cancel = cancel.child_token();
+        running.insert(id, (run_id, run_cancel.clone()));
+        run_cancel
     };
     // The driver's own progress events go unwatched: the state channel
     // carries what the UI shows.
     let (events, _) = mpsc::unbounded_channel();
-    let run = ReconnectDriver::with_cancel_token(policy(), cancel).spawn(
+    let run = ReconnectDriver::with_cancel_token(policy(), run_cancel).spawn(
         tab.connect,
         events,
         confirm,
@@ -200,9 +210,23 @@ pub fn activate_reconnect(
     );
     tokio::spawn(async move {
         let _ = run.await;
-        lock(&RUNNING).remove(&id);
+        let mut running = lock(&RUNNING);
+        // A later run may hold the tab's entry by now.
+        if running.get(&id).is_some_and(|(run, _)| *run == run_id) {
+            running.remove(&id);
+        }
     });
     ReconnectAction::Started { tab_id: id }
+}
+
+/// The user started a connect on the tab (Retry, `r`): end its reconnect
+/// run, even one waiting out its backoff, so the run's next attempt never
+/// replaces the connection the user made (doc 03 §Reconnect). The tab's
+/// token is untouched.
+pub fn stop_reconnect(tab_id: i64) {
+    if let Some((_, run)) = lock(&RUNNING).remove(&tab_id) {
+        run.cancel();
+    }
 }
 
 /// A tab's state channel reported `ConnectionLost` (doc 03 §Lifecycle):
