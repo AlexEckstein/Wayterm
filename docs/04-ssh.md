@@ -65,8 +65,10 @@ with stdout.
 The reader tells an ending apart from a drop: an exit status or signal
 followed by the close is `SessionEnded`; a close without one is
 `ConnectionLost`. EOF alone ends nothing, since OpenSSH sends it before
-the exit status. `disconnect` cancels the reader and drops the channel;
-the shared connection stays up for its other consumers.
+the exit status. `disconnect` cancels the reader and closes the channel
+(`SSH_MSG_CHANNEL_CLOSE`), so the server ends the shell and whatever runs
+in it; the shared connection stays up for its other consumers. A
+transport dropped without `disconnect` sends the close too.
 
 ## Keepalives
 
