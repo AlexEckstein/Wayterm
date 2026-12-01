@@ -147,13 +147,15 @@ fn auth_method_from_index(index: u32) -> AuthMethod {
     }
 }
 
+/// An unset method shows as password, which it connects with (doc 04
+/// §Authentication), so OK keeps it working.
 pub(super) fn auth_index_for(method: Option<&AuthMethod>) -> u32 {
     match method {
-        Some(AuthMethod::Password) => 0,
+        Some(AuthMethod::Password) | None => 0,
         Some(AuthMethod::Key) => 1,
         Some(AuthMethod::Agent) => 2,
         Some(AuthMethod::KeyboardInteractive) => 3,
-        Some(AuthMethod::None) | None => 4,
+        Some(AuthMethod::None) => 4,
     }
 }
 
