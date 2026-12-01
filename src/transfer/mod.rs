@@ -24,7 +24,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::store::SessionStore;
-use crate::store::model::SessionConfig;
+use crate::store::model::{AuthMethod, SessionConfig};
 
 pub use json::export_json;
 
@@ -240,6 +240,14 @@ impl FolderSet {
 /// `folder_id` holding a folder position (see the module docs).
 fn folder_ref(index: Option<usize>) -> Option<i64> {
     index.map(|i| i as i64)
+}
+
+/// A key path with no auth method brings the key method: left unset, the
+/// method would mean password and the key would go unused (doc 10).
+fn key_method_from_path(session: &mut SessionConfig) {
+    if session.auth_method.is_none() && session.key_path.is_some() {
+        session.auth_method = Some(AuthMethod::Key);
+    }
 }
 
 /// Split `[user@]host[:port]` (IPv6 as `[addr]:port`). A port that does

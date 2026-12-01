@@ -44,6 +44,10 @@ did next, so it never nags.
   hosts) are warnings and count as skipped.
 - **No secrets.** `SessionConfig` holds none, so no import can write one
   and no export can contain one.
+- **A key path brings the key method.** When the ssh config or Remmina
+  reader finds a key path but no auth method, the session gets `key`:
+  left unset, the method would mean password (doc 04 §Authentication)
+  and the key would go unused. A method the source names is kept.
 - **Files:** only regular files are read (a symlink to one is fine); a
   FIFO is opened non-blocking and refused, never waited on.
 
@@ -61,8 +65,9 @@ did next, so it never nags.
   the chosen file's directory (else `~/.ssh`), `~/` is expanded, globs
   match files, at most 5 levels deep and cycle-safe; non-regular files
   are skipped with a warning;
-- mapped: `HostName`, `Port`, `User`, `IdentityFile` (the key path;
-  `none` ignored), `IdentitiesOnly yes` (the key method),
+- mapped: `HostName`, `Port`, `User`, `IdentityFile` (the key path, and
+  with it the key method; `none` ignored), `IdentitiesOnly yes` (the key
+  method),
   `ServerAliveInterval` (the stored keepalive interval), `Compression yes`
   (doc 04 §Compression; a value other than `yes` or `no` is a warning)
   and `ProxyJump` (the jump host, resolved to another imported alias).
