@@ -1,0 +1,7 @@
+# Advisories that cannot affect this build, each with the reason (doc 15 §CI).
+[advisories]
+ignore = [
+    # chrono is unmaintained (#203). It stays in Cargo.lock only as a
+    # wasm32-only dependency of russh-util; no Linux build compiles it.
+    "RUSTSEC-2026-0543",
+]

@@ -48,7 +48,9 @@ build without it, which CI's `minimal` job keeps passing.
   advisory (vulnerability, unmaintained, unsound or notice), titled with
   the advisory ID, and skips an ID already in the title of any issue or
   PR, open or closed. The job does not fail on a finding: the issue is
-  the alert. It has the workflow's only `issues: write`.
+  the alert. It has the workflow's only `issues: write`. An advisory
+  that cannot affect the build is ignored in `.cargo/audit.toml` with
+  its reason, which local `cargo audit` runs read too.
 - **dependabot:** opens weekly update PRs for `cargo` (minor/patch
   grouped into one PR, majors separate) and for the `github-actions`
   versions used by the workflows. Every action is pinned to a full

@@ -369,6 +369,13 @@ fn tab_id_of(page: &gtk4::Widget) -> Option<i64> {
 /// Start (or retry) connecting `page`, invalidating any attempt in flight.
 fn start_connect(notebook: &gtk4::Notebook, page: &gtk4::Widget, session: &Rc<SessionConfig>) {
     let generation = bump_gen(page);
+    // Only a driver's redial leaves a verdict waiting on the new generation.
+    // Any other caller is the user, whose connect ends the tab's reconnect
+    // run: one waiting out its backoff would otherwise replace this
+    // connection on its next attempt.
+    if state(page).redial.borrow().is_none() {
+        resilience::stop_reconnect(state(page).tab_id.get());
+    }
     ssh::stop_forward_engine(page);
     close_terminal(page);
     // Every caller but the reconnect driver is the user asking for this

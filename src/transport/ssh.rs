@@ -162,9 +162,13 @@ impl Transport for SSHTransport {
         if let Some(task) = self.reader_task.take() {
             task.abort();
         }
-        // Dropping the write half closes our side; the shared connection
-        // stays up for other consumers.
-        self.channel_write = None;
+        // A split half sends nothing when dropped, so the close is explicit.
+        // Only this channel closes: the shared connection stays up for its
+        // other consumers. An error means the channel or the connection is
+        // already gone.
+        if let Some(channel) = self.channel_write.take() {
+            let _ = channel.close().await;
+        }
         self.state.set(TransportState::Disconnected);
         Ok(())
     }
@@ -206,6 +210,25 @@ impl Transport for SSHTransport {
     fn description(&self) -> String {
         let c = &self.connection;
         format!("{}@{}:{}", c.username(), c.host(), c.port())
+    }
+}
+
+/// A transport dropped without [`Transport::disconnect`] (a pump aborted
+/// after its close timeout) still closes its channel, or the remote shell
+/// would outlive the tab for as long as the connection stays up.
+impl Drop for SSHTransport {
+    fn drop(&mut self) {
+        self.cancel_token.cancel();
+        if let Some(task) = self.reader_task.take() {
+            task.abort();
+        }
+        if let Some(channel) = self.channel_write.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = channel.close().await;
+            });
+        }
     }
 }
 
