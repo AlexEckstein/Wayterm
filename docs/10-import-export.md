@@ -47,7 +47,8 @@ did next, so it never nags.
 - **A key path brings the key method.** When the ssh config or Remmina
   reader finds a key path but no auth method, the session gets `key`:
   left unset, the method would mean password (doc 04 §Authentication)
-  and the key would go unused. A method the source names is kept.
+  and the key would go unused. A method the source names is kept; one
+  Wayterm cannot map is a warning and leaves the method unset.
 - **Files:** only regular files are read (a symlink to one is fine); a
   FIFO is opened non-blocking and refused, never waited on.
 

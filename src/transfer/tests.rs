@@ -752,7 +752,7 @@ fn remmina_fixture() {
 }
 
 /// A key path with no `ssh_auth` brings the key method; a stated method
-/// stays.
+/// stays, and one Wayterm cannot map stays unset.
 #[test]
 fn remmina_key_path_without_ssh_auth() {
     let method = |auth: &str| {
@@ -764,6 +764,7 @@ fn remmina_key_path_without_ssh_auth() {
     };
     assert_eq!(method(""), Some(AuthMethod::Key));
     assert_eq!(method("ssh_auth=0\n"), Some(AuthMethod::Password));
+    assert_eq!(method("ssh_auth=4\n"), None);
 }
 
 const MOBAXTERM: &str = "\
