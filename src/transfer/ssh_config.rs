@@ -301,7 +301,9 @@ impl Scanner {
 
     fn finish(mut self) -> Parsed {
         for (session, keys) in self.sessions.iter_mut().zip(&self.ssh_keys) {
-            super::key_method_from_path(session);
+            if !session.key_path.as_deref().is_some_and(unexpanded) {
+                super::key_method_from_path(session);
+            }
             if keys.compression == Some(true) || keys.keepalive_interval.is_some() {
                 session.ssh_options = Some(SshOptions {
                     compression: keys.compression.unwrap_or(false),
@@ -445,6 +447,12 @@ fn expand_tilde(path: &str, home: Option<&Path>) -> String {
         (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
         _ => path.to_string(),
     }
+}
+
+/// Whether an `IdentityFile` path holds an OpenSSH `%` token or `${…}`
+/// variable: neither is expanded, so the file cannot be loaded.
+fn unexpanded(path: &str) -> bool {
+    path.contains('%') || path.contains("${")
 }
 
 /// Glob match of `*` and `?` against a whole name.
