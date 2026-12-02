@@ -66,6 +66,28 @@ Host bare
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 }
 
+/// `IdentityFile` brings the key method with its path; `none` brings
+/// neither, and a host without one keeps no method.
+#[test]
+fn ssh_config_identity_file_brings_key_method() {
+    let text = "\
+Host keyed
+  IdentityFile /keys/id_work
+Host unkeyed
+  IdentityFile none
+Host plain
+  User u
+";
+    let (_, sessions, _) = ssh(text, None);
+    let keyed = find(&sessions, "keyed");
+    assert_eq!(keyed.auth_method, Some(AuthMethod::Key));
+    assert_eq!(keyed.key_path.as_deref(), Some("/keys/id_work"));
+    for name in ["unkeyed", "plain"] {
+        let s = find(&sessions, name);
+        assert_eq!((&s.auth_method, &s.key_path), (&None, &None), "{name}");
+    }
+}
+
 /// `Compression` and `ServerAliveInterval` each keep their first value,
 /// in either order; `Compression no` alone stores no options.
 #[test]
@@ -714,6 +736,21 @@ fn remmina_fixture() {
     assert_eq!((s.host.as_deref(), s.port), (Some("fe80::1"), Some(3390)));
     assert_eq!(s.rdp_domain.as_deref(), Some("CORP"));
     assert_eq!(s.rdp_width, Some(1920));
+}
+
+/// A key path with no `ssh_auth` brings the key method; a stated method
+/// stays.
+#[test]
+fn remmina_key_path_without_ssh_auth() {
+    let method = |auth: &str| {
+        let profile = format!(
+            "[remmina]\nprotocol=SSH\nserver=ci.example\n{auth}ssh_privatekey=/home/u/id_ci\n"
+        );
+        let (_, sessions, _) = parse_source(ImportSource::Remmina, &profile, None).unwrap();
+        sessions[0].auth_method.clone()
+    };
+    assert_eq!(method(""), Some(AuthMethod::Key));
+    assert_eq!(method("ssh_auth=0\n"), Some(AuthMethod::Password));
 }
 
 const MOBAXTERM: &str = "\

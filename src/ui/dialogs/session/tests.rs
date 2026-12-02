@@ -10,11 +10,11 @@ use crate::ui::dialogs::tunnels::model::ForwardRuleDraft;
 
 use super::{
     DEFAULT_SERIAL_BAUD, DialogFields, JUMP_NONE_LABEL, OVERRIDE_DEFAULT_LABEL, TYPE_INDEX_LOCAL,
-    TYPE_INDEX_RDP, TYPE_INDEX_SERIAL, TYPE_INDEX_SSH, TYPE_INDEX_VNC, backend_picker,
-    collect_folders, collect_peer_sessions, config_from_fields, default_tmux_session_name,
-    folder_labels, format_resolution, jump_candidates, jump_error, jump_missing_label,
-    jump_picker_model, parse_resolution, resolve_jump, scheme_picker, session_type_from_index,
-    type_index_for,
+    TYPE_INDEX_RDP, TYPE_INDEX_SERIAL, TYPE_INDEX_SSH, TYPE_INDEX_VNC, auth_index_for,
+    backend_picker, collect_folders, collect_peer_sessions, config_from_fields,
+    default_tmux_session_name, folder_labels, format_resolution, jump_candidates, jump_error,
+    jump_missing_label, jump_picker_model, parse_resolution, resolve_jump, scheme_picker,
+    session_type_from_index, type_index_for,
 };
 
 fn sample_folders() -> Vec<Folder> {
@@ -118,6 +118,30 @@ fn auth_index_maps_to_auth_method() {
             "auth_index {index} should map to {expected:?}"
         );
     }
+}
+
+/// The dropdown shows the stored method, and an unset one as password,
+/// which it connects with: OK keeps each.
+#[test]
+fn auth_dropdown_keeps_the_stored_method() {
+    let folders = sample_folders();
+    let saved = |method: Option<&AuthMethod>| {
+        let fields = DialogFields {
+            auth_index: auth_index_for(method),
+            ..Default::default()
+        };
+        config_from_fields(&fields, &folders, &[]).auth_method
+    };
+    for method in [
+        AuthMethod::Password,
+        AuthMethod::Key,
+        AuthMethod::Agent,
+        AuthMethod::KeyboardInteractive,
+        AuthMethod::None,
+    ] {
+        assert_eq!(saved(Some(&method)), Some(method));
+    }
+    assert_eq!(saved(None), Some(AuthMethod::Password));
 }
 
 #[test]

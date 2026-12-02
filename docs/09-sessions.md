@@ -213,7 +213,8 @@ and is display-free; the GTK part only gathers `DialogFields`.
     §Tunnels dialog); tmux toggle and name (doc 04 §Tmux session
     persistence); **Compress traffic** (`ssh_options.compression`, doc 04
     §Compression), which sets that one field over any stored options and
-    stores no options just to say off.
+    stores no options just to say off. An unset auth method shows as
+    password, which it connects with (doc 04 §Authentication).
   - **Serial:** device, baud (starts at 115200), data bits, parity, stop
     bits, flow control.
   - **RDP:** domain, resolution (`WIDTHxHEIGHT`, empty = 1024×768), color
@@ -286,7 +287,9 @@ and a reset to the default.
   is, so a later change to a table's columns needs its own step for
   databases created before it.
 - `sort_order` is never edited: siblings sort by name.
-- The dialog edits none of `font_family`, `font_size`, `opacity`,
-  `ssh_options` beyond its `compression`, `host_key_policy`, `host_keys`,
-  `vnc_options` or `vnc_color_depth`; imports and JSON restores can set
-  them (`host_keys` also grows at the changed-key prompt, doc 04).
+- The dialog edits none of `key_path`, `font_family`, `font_size`,
+  `opacity`, `ssh_options` beyond its `compression`, `host_key_policy`,
+  `host_keys`, `vnc_options` or `vnc_color_depth`; imports and JSON
+  restores can set them (`host_keys` also grows at the changed-key prompt,
+  doc 04). The key method picked there connects only when an import or a
+  JSON restore has set the key path.

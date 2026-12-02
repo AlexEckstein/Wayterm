@@ -301,6 +301,7 @@ impl Scanner {
 
     fn finish(mut self) -> Parsed {
         for (session, keys) in self.sessions.iter_mut().zip(&self.ssh_keys) {
+            super::key_method_from_path(session);
             if keys.compression == Some(true) || keys.keepalive_interval.is_some() {
                 session.ssh_options = Some(SshOptions {
                     compression: keys.compression.unwrap_or(false),
