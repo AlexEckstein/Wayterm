@@ -117,7 +117,9 @@ pub fn parse(text: &str) -> Parsed {
                 }
             };
             session.key_path = get("ssh_privatekey").map(str::to_string);
-            super::key_method_from_path(&mut session);
+            if get("ssh_auth").is_none() {
+                super::key_method_from_path(&mut session);
+            }
         }
         SessionType::RDP => {
             session.rdp_domain = get("domain").map(str::to_string);

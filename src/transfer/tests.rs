@@ -66,13 +66,18 @@ Host bare
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 }
 
-/// `IdentityFile` brings the key method with its path; `none` brings
+/// `IdentityFile` brings the key method with its path, unless the path
+/// holds a token or variable it cannot be loaded with; `none` brings
 /// neither, and a host without one keeps no method.
 #[test]
 fn ssh_config_identity_file_brings_key_method() {
     let text = "\
 Host keyed
   IdentityFile /keys/id_work
+Host token
+  IdentityFile /keys/%h.key
+Host variable
+  IdentityFile ${HOME}/keys/id_work
 Host unkeyed
   IdentityFile none
 Host plain
@@ -82,6 +87,14 @@ Host plain
     let keyed = find(&sessions, "keyed");
     assert_eq!(keyed.auth_method, Some(AuthMethod::Key));
     assert_eq!(keyed.key_path.as_deref(), Some("/keys/id_work"));
+    for (name, path) in [
+        ("token", "/keys/%h.key"),
+        ("variable", "${HOME}/keys/id_work"),
+    ] {
+        let s = find(&sessions, name);
+        assert_eq!(s.auth_method, None, "{name}");
+        assert_eq!(s.key_path.as_deref(), Some(path), "{name}");
+    }
     for name in ["unkeyed", "plain"] {
         let s = find(&sessions, name);
         assert_eq!((&s.auth_method, &s.key_path), (&None, &None), "{name}");
@@ -739,7 +752,7 @@ fn remmina_fixture() {
 }
 
 /// A key path with no `ssh_auth` brings the key method; a stated method
-/// stays.
+/// stays, and one Wayterm cannot map stays unset.
 #[test]
 fn remmina_key_path_without_ssh_auth() {
     let method = |auth: &str| {
@@ -751,6 +764,7 @@ fn remmina_key_path_without_ssh_auth() {
     };
     assert_eq!(method(""), Some(AuthMethod::Key));
     assert_eq!(method("ssh_auth=0\n"), Some(AuthMethod::Password));
+    assert_eq!(method("ssh_auth=4\n"), None);
 }
 
 const MOBAXTERM: &str = "\

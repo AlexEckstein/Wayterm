@@ -47,7 +47,8 @@ did next, so it never nags.
 - **A key path brings the key method.** When the ssh config or Remmina
   reader finds a key path but no auth method, the session gets `key`:
   left unset, the method would mean password (doc 04 §Authentication)
-  and the key would go unused. A method the source names is kept.
+  and the key would go unused. A method the source names is kept; one
+  Wayterm cannot map is a warning and leaves the method unset.
 - **Files:** only regular files are read (a symlink to one is fine); a
   FIFO is opened non-blocking and refused, never waited on.
 
@@ -66,7 +67,8 @@ did next, so it never nags.
   match files, at most 5 levels deep and cycle-safe; non-regular files
   are skipped with a warning;
 - mapped: `HostName`, `Port`, `User`, `IdentityFile` (the key path, and
-  with it the key method; `none` ignored), `IdentitiesOnly yes` (the key
+  with it the key method unless the path holds a `%` token or a `${…}`
+  variable, §Limitations; `none` ignored), `IdentitiesOnly yes` (the key
   method),
   `ServerAliveInterval` (the stored keepalive interval), `Compression yes`
   (doc 04 §Compression; a value other than `yes` or `no` is a warning)
@@ -129,6 +131,10 @@ warning, listed before any other so the confirmation shows it.
   merges.
 - MobaXterm and Remmina field semantics are checked against hand-written
   fixtures only, not real exports.
+- `IdentityFile`'s `%` tokens and `${…}` variables are not expanded: the
+  path is stored as written and cannot be loaded, so it brings no key
+  method. `IdentitiesOnly yes` still sets one, and that session cannot
+  authenticate.
 - A document's `host_keys` are trusted as imported, without a warning:
   whoever wrote it vouches for those keys, as for the host names.
 - Macros (doc 12) and hotkey layouts (doc 11 §Persistence, exported
