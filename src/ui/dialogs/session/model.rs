@@ -226,7 +226,7 @@ pub fn jump_error(peers: &[SessionConfig], self_id: i64, desired: Option<i64>) -
     }
     if peer.jump_session_id.is_some() {
         return Some(format!(
-            "“{}” itself jumps through another session — depth > 1 is not supported (doc 04).",
+            "“{}” itself jumps through another session — depth > 1 is not supported.",
             peer.name
         ));
     }

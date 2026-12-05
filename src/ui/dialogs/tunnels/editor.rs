@@ -194,7 +194,7 @@ fn live_cells(
     let status = gtk4::Label::new(Some(&status_text(state, online)));
     status.set_width_request(150);
     status.set_xalign(0.0);
-    let v2_note = dim_label("v2 — never starts");
+    let v2_note = dim_label("never starts");
     v2_note.set_tooltip_text(Some(V2_NOTE));
     hbox.append(&status);
     hbox.append(&v2_note);

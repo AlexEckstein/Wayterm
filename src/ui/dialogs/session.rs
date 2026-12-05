@@ -557,7 +557,7 @@ impl SessionDialog {
         let jump = ssh.dropdown("Jump host:", &jump_labels);
         jump.set_selected(jump_selected);
         jump.set_tooltip_text(Some(
-            "The SSH session to connect through (one ProxyJump hop, doc 04). Depth > 1 is refused.",
+            "The SSH session to connect through (one ProxyJump hop). Depth > 1 is refused.",
         ));
         let jump_message = error_label();
         if let Some(message) = jump_error(peers, self_id, current_jump) {
@@ -600,9 +600,7 @@ impl SessionDialog {
 
         // Forward rules (doc 04 §Port forwarding): the same drafts the
         // Tunnels dialog edits for a connected session.
-        ssh.span(&dim_label(
-            "Port forwards (Local starts at connect; Remote/Dynamic are v2):",
-        ));
+        ssh.span(&dim_label("Port forwards (Local rules start at connect):"));
         ssh.span(&dim_label(V2_NOTE));
         let forward_rules = RuleEditor::new(None);
         ssh.span(forward_rules.widget());
@@ -626,7 +624,7 @@ impl SessionDialog {
 
         let mut rdp = FormGrid::new(6);
         let rdp_domain = rdp.entry("Domain:", "optional");
-        let rdp_resolution = rdp.entry("Resolution:", "1024x768 (doc 08 default)");
+        let rdp_resolution = rdp.entry("Resolution:", "1024x768 (default)");
         let rdp_color_depth = rdp.dropdown("Color Depth:", &RDP_COLOR_DEPTHS);
 
         let mut vnc = FormGrid::new(6);
