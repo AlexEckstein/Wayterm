@@ -16,11 +16,15 @@ App id `com.alex-eckstein.wayterm` · [github.com/AlexEckstein/Wayterm](https://
   from `~/.ssh/config`, Remmina, MobaXterm and Asbru-CM.
 - SSH terminal tabs: `known_hosts` verification, agent/key/password/
   keyboard-interactive auth, credentials from the OS keyring or Bitwarden,
-  tmux persistence, jump hosts and local port forwards.
+  tmux persistence, compression, jump hosts and local port forwards.
 - An SFTP sidebar over the same SSH connection that follows the shell's
   working directory.
 - Local shell tabs, with the same sidebar over this machine's files, and
   serial tabs; embedded RDP (xfreerdp) and VNC tabs.
+- A status bar for the shown tab: connection state, endpoint, time
+  connected, what SSH compression saves, and the host's CPU, RAM, disk,
+  bandwidth and uptime (an SSH tab's server, or this computer in a local
+  shell).
 - Automatic reconnect, restored tabs, a tray icon, rebindable hotkeys,
   and keystroke macros.
 
@@ -99,5 +103,6 @@ cargo build --release --no-default-features
 13. [Settings](docs/13-settings.md)
 14. [Building and packaging](docs/14-packaging.md)
 15. [Testing](docs/15-testing.md)
+16. [Diagnostics logging](docs/16-diagnostics-logging.md)
 
 Contributors and agents: read [AGENTS.md](AGENTS.md) first.

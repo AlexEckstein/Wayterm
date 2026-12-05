@@ -20,11 +20,11 @@ pub const KIND_INDEX_DYNAMIC: u32 = 2;
 /// The kind labels. `gtk4::DropDown` has no per-item sensitivity, so the
 /// unsupported kinds stay choosable but are marked in their label,
 /// refused by validation with [`V2_NOTE`], and explained in a tooltip.
-pub const FORWARD_KIND_LABELS: [&str; 3] = ["Local", "Remote (v2)", "Dynamic (v2)"];
+pub const FORWARD_KIND_LABELS: [&str; 3] = ["Local", "Remote (planned)", "Dynamic (planned)"];
 
 /// Why a non-Local kind is refused (doc 04 §Limitations).
 pub const V2_NOTE: &str =
-    "Remote and dynamic forwarding are v2 (doc 04) — only Local rules start in this version.";
+    "Remote and dynamic forwarding are not supported yet — only Local rules start.";
 
 /// The help popover's contents: one (term, explanation) pair per row
 /// control, in row order, plus how saving works.
@@ -33,7 +33,7 @@ pub const HELP_ENTRIES: [(&str, &str); 9] = [
         "Kind",
         "Local forwards a port on this computer to a host the SSH server can \
          reach (like ssh -L). Remote (ssh -R) and Dynamic (SOCKS, ssh -D) are \
-         planned for v2 and never start in this version.",
+         not supported yet and never start.",
     ),
     (
         "Bind address",
