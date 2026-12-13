@@ -26,7 +26,7 @@ tokio = { version = "1", features = ["full"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-russh = "0.65"
+russh = "0.66"
 async-trait = "0.1"
 tokio-util = "0.7"
 zeroize = "1"
