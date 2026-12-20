@@ -8,8 +8,9 @@
 //! - **Embedding:** poll for the area's XID, spawn with `/parent-window:`,
 //!   then on one x11rb connection track only the child that appeared after
 //!   our spawn (`track_newcomer`; GTK keeps children of its own there),
-//!   keep it at the area's origin and size, and hand it X input focus —
-//!   without that there is no keyboard under a window manager.
+//!   and keep it at the area's origin and size.
+//! - **Keyboard:** X input focus follows GTK's focus widget both ways
+//!   ([`Maintainer::sync_focus`]); GTK itself knows nothing of the child.
 //! - **Teardown:** `EngineSlot` owns the process and its runner; close,
 //!   retry or a superseded attempt terminates only our own process group.
 //! - **Trust store:** read through a second [`SessionStore`] handle on the
@@ -24,12 +25,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::io;
+use std::os::fd::{AsRawFd, RawFd};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gtk4::glib;
 use gtk4::prelude::*;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use x11rb::rust_connection::RustConnection;
 use zeroize::Zeroizing;
@@ -43,9 +47,9 @@ use crate::transport::credentials::CredentialManager;
 use crate::transport::types::TransportState;
 use crate::ui::dialogs::auth::run_on_gtk_main_thread;
 use crate::ui::tabs::{
-    NO_HOST, NO_USERNAME, connecting_view, credential_manager, current_gen, filled, notice_view,
-    page_store, publish_status, set_terminal_area, show_disconnected, show_error_view,
-    show_failure,
+    NO_HOST, NO_USERNAME, connecting_view, credential_manager, current_gen, current_page, filled,
+    notice_view, page_store, publish_status, set_terminal_area, show_disconnected, show_error_view,
+    show_failure, state,
 };
 use crate::ui::widgets::{centered_label, data_or_default, set_data};
 
@@ -76,7 +80,7 @@ const DISCOVER_FIRST: Duration = Duration::from_secs(1);
 const DISCOVER_SECOND: Duration = Duration::from_secs(3);
 /// `ConfigureWindow` fallback poll.
 const CONFIGURE_POLL: Duration = Duration::from_millis(250);
-/// X input-focus handoff poll.
+/// X input-focus poll.
 const FOCUS_POLL: Duration = Duration::from_millis(150);
 
 // ---------------------------------------------------------------------------
@@ -509,6 +513,11 @@ fn attach(attempt: &Attempt, page: &gtk4::Widget, ready: ReadyDial, embed: Optio
     );
     let overlay = match embed {
         Some(embed) => {
+            // As `focus_after_connect` does for terminals.
+            let requested = state(page).focus_on_connect.replace(false);
+            if requested && current_page(&attempt.notebook).as_ref() == Some(page) {
+                embed.area.grab_focus();
+            }
             start_maintenance(
                 attempt,
                 &embed.area,
@@ -632,7 +641,11 @@ fn start_maintenance(
         tracing::warn!("RDP x11rb connect failed; the child window will not be resized");
         return;
     };
+    if let Err(err) = watch_clicks(&conn, host) {
+        tracing::warn!(error = %err, "clicks on the RDP desktop will not focus it");
+    }
     let maintainer = Rc::new(Maintainer {
+        gtk_focus: gtk_focus_window(&conn, host),
         conn,
         host,
         child: Cell::new(0),
@@ -693,24 +706,60 @@ fn start_maintenance(
         });
     }
 
-    // Focus handoff: when X input focus sits on our parent, hand it to our
-    // child — only while the area is on screen. On teardown the polls stop
-    // and focus is left alone.
+    // Focus: clicks at once, everything else (window activation, a GTK
+    // widget taking focus) on the poll. On teardown both stop and focus is
+    // left alone.
+    let clicks = glib::MainContext::default()
+        .spawn_local(follow_clicks(maintainer.clone(), area.downgrade()));
     let (attempt, weak_area) = (attempt.clone(), area.downgrade());
     glib::timeout_add_local(FOCUS_POLL, move || {
         let (true, Some(area)) = (attempt.live(), weak_area.upgrade()) else {
+            clicks.abort();
             return glib::ControlFlow::Break;
         };
-        maintainer.hand_focus(&area);
+        // Also picks up a click another request on the connection read.
+        let _ = maintainer.take_clicks(&area);
+        maintainer.sync_focus(&area);
         glib::ControlFlow::Continue
     });
 }
 
-/// The x11rb side of one embedded attempt: the host window, our tracked
-/// child, and whether we last left that child mapped.
+/// Act on clicks as the X connection delivers them, until it fails.
+async fn follow_clicks(maintainer: Rc<Maintainer>, area: glib::WeakRef<gtk4::DrawingArea>) {
+    let socket = XSocket(maintainer.clone());
+    // SAFETY: XSocket holds the maintainer, whose connection owns the open
+    // socket and is never replaced, so it always reports that same fd.
+    let Ok(socket) = (unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) })
+    else {
+        return;
+    };
+    while let Ok(mut ready) = socket.readable().await {
+        ready.clear_ready();
+        let Some(area) = area.upgrade() else {
+            return;
+        };
+        if maintainer.take_clicks(&area).is_err() {
+            return;
+        }
+    }
+}
+
+/// The maintainer's X socket.
+struct XSocket(Rc<Maintainer>);
+
+impl AsRawFd for XSocket {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.conn.stream().as_raw_fd()
+    }
+}
+
+/// The x11rb side of one embedded attempt: the host window, GTK's focus
+/// window in it, our tracked child, and whether we last left that child
+/// mapped.
 struct Maintainer {
     conn: RustConnection,
     host: u32,
+    gtk_focus: u32,
     child: Cell<u32>,
     shown: Cell<bool>,
 }
@@ -739,12 +788,40 @@ impl Maintainer {
         }
     }
 
-    /// The keyboard follows the desktop only while it is on screen: a
-    /// hidden RDP tab must never take the keys typed into another tab.
-    fn hand_focus(&self, area: &gtk4::DrawingArea) {
-        if area.is_mapped() {
-            hand_focus_to_child(&self.conn, self.host, self.child.get());
+    /// Give the keyboard to the desktop or back to GTK. Only while the
+    /// desktop is on screen: a hidden RDP tab must never take the keys
+    /// typed into another tab.
+    fn sync_focus(&self, area: &gtk4::DrawingArea) {
+        let child = self.child.get();
+        if child == 0 || !area.is_mapped() {
+            return;
         }
+        let remote = desktop_has_focus(area);
+        if remote && !area.is_focus() {
+            // Off the tab bar: while GTK's focus is there, clicking another
+            // tab does not focus that tab's content.
+            area.grab_focus();
+        }
+        settle_focus(&self.conn, self.host, self.gtk_focus, child, remote);
+    }
+
+    /// A click on the desktop focuses it, as a click on any widget would.
+    fn take_clicks(&self, area: &gtk4::DrawingArea) -> Result<(), x11rb::errors::ReplyError> {
+        if child_clicked(&self.conn, self.host, self.child.get())? && area.is_mapped() {
+            area.grab_focus();
+            self.sync_focus(area);
+        }
+        Ok(())
+    }
+}
+
+/// Whether GTK's focus leaves the keyboard to the desktop: it is on the
+/// area, nowhere, or on a container around it — GTK parks it on the tab bar
+/// after a tab switch, where typing would go nowhere.
+fn desktop_has_focus(area: &gtk4::DrawingArea) -> bool {
+    match area.root().and_then(|root| root.focus()) {
+        None => true,
+        Some(focus) => focus == *area || area.is_ancestor(&focus),
     }
 }
 
@@ -817,7 +894,7 @@ pub(in crate::ui) mod gtk_tests {
         assert_eq!(surface_xid(&area), XidState::Unmapped);
 
         // Real X round-trip: present in a window and wait for the map.
-        let (window, host) = present(&area);
+        let (window, host) = present(&area, &area);
 
         // The host tree round-trips over a real X connection. GTK keeps its
         // own children under the toplevel, so discovery is baseline-relative
@@ -830,15 +907,18 @@ pub(in crate::ui) mod gtk_tests {
         with_new.push(0x0D_ECAF);
         assert_eq!(track_newcomer(&baseline, &with_new), Some(0x0D_ECAF));
         configure_child(&conn, 0, 0, 0, 800, 600);
-        hand_focus_to_child(&conn, host, 0);
+        // GTK names its focus window; a fallback here would bring back an
+        // RDP tab without a keyboard.
+        let gtk_focus = gtk_focus_window(&conn, host);
+        assert!(baseline.contains(&gtk_focus), "GTK's own focus window");
         window.close();
     }
 
-    /// Present `area` in a window and wait for the map; returns the window
-    /// and the host XID.
-    fn present(area: &gtk4::DrawingArea) -> (gtk4::Window, u32) {
+    /// Present `content`, holding `area`, in a window and wait for the map;
+    /// returns the window and the host XID.
+    fn present(content: &impl IsA<gtk4::Widget>, area: &gtk4::DrawingArea) -> (gtk4::Window, u32) {
         let window = gtk4::Window::new();
-        window.set_child(Some(area));
+        window.set_child(Some(content));
         window.present();
         for _ in 0..200 {
             pump();
@@ -857,15 +937,22 @@ pub(in crate::ui) mod gtk_tests {
     pub(in crate::ui) fn rdp_child_follows_the_area_and_dies_with_the_page() {
         use x11rb::connection::Connection;
         use x11rb::protocol::xproto::{
-            ConnectionExt, CreateWindowAux, InputFocus, MapState, WindowClass,
+            BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt, CreateWindowAux, InputFocus,
+            MOTION_NOTIFY_EVENT, MapState, WindowClass,
         };
+        use x11rb::protocol::xtest::ConnectionExt as _;
 
         let area = build_area();
         area.set_size_request(320, 200);
-        let (window, host) = present(&area);
+        let entry = gtk4::Entry::new();
+        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        content.append(&entry);
+        content.append(&area);
+        let (window, host) = present(&content, &area);
 
         // A stand-in for xfreerdp's window: a plain child of the toplevel.
-        let (conn, _) = x11rb::connect(None).expect("x11rb connect under xvfb");
+        let (conn, screen) = x11rb::connect(None).expect("x11rb connect under xvfb");
+        let root = conn.setup().roots[screen].root;
         let child = conn.generate_id().unwrap();
         conn.create_window(
             x11rb::COPY_DEPTH_FROM_PARENT,
@@ -883,7 +970,9 @@ pub(in crate::ui) mod gtk_tests {
         .unwrap();
         conn.map_window(child).unwrap();
         conn.flush().unwrap();
+        watch_clicks(&conn, host).expect("XInput 2 raw events");
         let maintainer = Maintainer {
+            gtk_focus: gtk_focus_window(&conn, host),
             conn,
             host,
             child: Cell::new(0),
@@ -925,7 +1014,7 @@ pub(in crate::ui) mod gtk_tests {
             .set_input_focus(InputFocus::PARENT, host, x11rb::CURRENT_TIME)
             .unwrap();
         assert_eq!(state(&maintainer), MapState::VIEWABLE);
-        maintainer.hand_focus(&area);
+        maintainer.sync_focus(&area);
         assert_eq!(focus(&maintainer), host, "a hidden tab takes no keys");
         maintainer.sync(&area, area.is_mapped());
         assert_eq!(state(&maintainer), MapState::UNMAPPED);
@@ -935,7 +1024,88 @@ pub(in crate::ui) mod gtk_tests {
         pump();
         maintainer.sync(&area, area.is_mapped());
         assert_eq!(state(&maintainer), MapState::VIEWABLE);
-        maintainer.hand_focus(&area);
+        area.grab_focus();
+        maintainer.sync_focus(&area);
+        assert_eq!(focus(&maintainer), child);
+
+        // A GTK widget taking focus takes the keyboard back. X focus lands
+        // on GTK's own window, where a window manager's activation also
+        // leaves it, and from there the desktop gets it again.
+        entry.grab_focus();
+        maintainer.sync_focus(&area);
+        assert_eq!(focus(&maintainer), maintainer.gtk_focus);
+        maintainer.sync_focus(&area);
+        assert_eq!(focus(&maintainer), maintainer.gtk_focus, "typing in GTK");
+        area.grab_focus();
+        maintainer.sync_focus(&area);
+        assert_eq!(focus(&maintainer), child);
+
+        // Focus on nothing, or on a container of the desktop, is the
+        // desktop's: GTK leaves it there after a tab switch.
+        gtk4::prelude::GtkWindowExt::set_focus(&window, None::<&gtk4::Widget>);
+        maintainer.sync_focus(&area);
+        assert!(area.is_focus());
+        content.set_focusable(true);
+        content.grab_focus();
+        assert!(content.is_focus());
+        maintainer.sync_focus(&area);
+        assert!(area.is_focus());
+
+        // Focus in another window is left alone.
+        let other = maintainer.conn.generate_id().unwrap();
+        maintainer
+            .conn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                other,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new().override_redirect(1),
+            )
+            .unwrap();
+        maintainer.conn.map_window(other).unwrap();
+        maintainer
+            .conn
+            .set_input_focus(InputFocus::PARENT, other, x11rb::CURRENT_TIME)
+            .unwrap();
+        maintainer.sync_focus(&area);
+        assert_eq!(focus(&maintainer), other);
+        maintainer.conn.destroy_window(other).unwrap();
+
+        // Clicks: the desktop's own focus it, though GTK never sees them;
+        // the wheel does not, nor does a click elsewhere in the window.
+        maintainer
+            .conn
+            .set_input_focus(InputFocus::PARENT, maintainer.gtk_focus, 0u32)
+            .unwrap();
+        let press = |button: u8, window: u32, x: i16, y: i16| {
+            let conn = &maintainer.conn;
+            let at = conn.translate_coordinates(window, root, x, y).unwrap();
+            let at = at.reply().unwrap();
+            let fake = |kind, detail, x, y| {
+                conn.xtest_fake_input(kind, detail, 0, root, x, y, 0)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+            };
+            fake(MOTION_NOTIFY_EVENT, 0, at.dst_x, at.dst_y);
+            fake(BUTTON_PRESS_EVENT, button, 0, 0);
+            fake(BUTTON_RELEASE_EVENT, button, 0, 0);
+            maintainer.take_clicks(&area).unwrap();
+        };
+        entry.grab_focus();
+        press(1, host, 5, 5);
+        press(4, child, 10, 10);
+        assert!(!desktop_has_focus(&area), "no click on the desktop");
+        assert_eq!(focus(&maintainer), maintainer.gtk_focus);
+        press(1, child, 10, 10);
+        assert!(area.is_focus(), "a click on the desktop");
         assert_eq!(focus(&maintainer), child);
         window.close();
 

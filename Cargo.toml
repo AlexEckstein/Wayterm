@@ -43,7 +43,7 @@ serialport = { version = "4.10.1", default-features = false }
 # ExtendedDesktopSize handling, neither used here (doc 08), at the cost of
 # 11 more packages (the previous RustCrypto generation: aes 0.8, md-5 0.10).
 vnc-rs = "=0.6.0"
-x11rb = "0.14"
+x11rb = { version = "0.14", features = ["xinput"] }
 gdk4-x11 = "0.11"
 saphyr = { version = "0.4", default-features = false }
 # Secret Service / Flatpak portal keyring (doc 05).
@@ -76,6 +76,8 @@ harness = false
 required-features = ["backend-ghostty"]
 
 [dev-dependencies]
+# Synthetic clicks for the RDP focus test.
+x11rb = { version = "0.14", features = ["xtest"] }
 des = "0.9"
 tempfile = "3"
 # test-util enables `#[tokio::test(start_paused = true)]` + `tokio::time::advance`,
