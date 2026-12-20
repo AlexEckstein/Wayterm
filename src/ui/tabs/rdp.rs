@@ -650,6 +650,7 @@ fn start_maintenance(
         host,
         child: Cell::new(0),
         shown: Cell::new(false),
+        pointer_inside: Cell::new(false),
     });
 
     // Discovery: once ~1 s after spawn, once more ~3 s (a late mapper or a
@@ -754,14 +755,15 @@ impl AsRawFd for XSocket {
 }
 
 /// The x11rb side of one embedded attempt: the host window, GTK's focus
-/// window in it, our tracked child, and whether we last left that child
-/// mapped.
+/// window in it, our tracked child, whether we last left that child mapped,
+/// and whether the pointer is on it.
 struct Maintainer {
     conn: RustConnection,
     host: u32,
     gtk_focus: u32,
     child: Cell<u32>,
     shown: Cell<bool>,
+    pointer_inside: Cell<bool>,
 }
 
 impl Maintainer {
@@ -769,6 +771,11 @@ impl Maintainer {
     fn track(&self, child: u32) {
         self.child.set(child);
         self.shown.set(true);
+        let inside = watch_pointer(&self.conn, self.host, child);
+        self.pointer_inside.set(inside.unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "clicks on the RDP desktop will not focus it");
+            false
+        }));
     }
 
     /// Mirror the area onto our child: fitted to the area while `visible`,
@@ -806,8 +813,8 @@ impl Maintainer {
     }
 
     /// A click on the desktop focuses it, as a click on any widget would.
-    fn take_clicks(&self, area: &gtk4::DrawingArea) -> Result<(), x11rb::errors::ReplyError> {
-        if child_clicked(&self.conn, self.host, self.child.get())? && area.is_mapped() {
+    fn take_clicks(&self, area: &gtk4::DrawingArea) -> Result<(), x11rb::errors::ConnectionError> {
+        if child_clicked(&self.conn, self.child.get(), &self.pointer_inside)? && area.is_mapped() {
             area.grab_focus();
             self.sync_focus(area);
         }
@@ -977,6 +984,7 @@ pub(in crate::ui) mod gtk_tests {
             host,
             child: Cell::new(0),
             shown: Cell::new(false),
+            pointer_inside: Cell::new(false),
         };
         maintainer.track(child);
         let state = |m: &Maintainer| {
@@ -1084,28 +1092,50 @@ pub(in crate::ui) mod gtk_tests {
             .conn
             .set_input_focus(InputFocus::PARENT, maintainer.gtk_focus, 0u32)
             .unwrap();
-        let press = |button: u8, window: u32, x: i16, y: i16| {
+        let fake = |kind, detail, x, y| {
+            let conn = &maintainer.conn;
+            conn.xtest_fake_input(kind, detail, 0, root, x, y, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        let point = |window: u32, x: i16, y: i16| {
             let conn = &maintainer.conn;
             let at = conn.translate_coordinates(window, root, x, y).unwrap();
             let at = at.reply().unwrap();
-            let fake = |kind, detail, x, y| {
-                conn.xtest_fake_input(kind, detail, 0, root, x, y, 0)
-                    .unwrap()
-                    .check()
-                    .unwrap();
-            };
             fake(MOTION_NOTIFY_EVENT, 0, at.dst_x, at.dst_y);
+        };
+        let press = |button: u8, window: u32, x: i16, y: i16| {
+            point(window, x, y);
             fake(BUTTON_PRESS_EVENT, button, 0, 0);
             fake(BUTTON_RELEASE_EVENT, button, 0, 0);
-            maintainer.take_clicks(&area).unwrap();
         };
+        let take_clicks = || maintainer.take_clicks(&area).unwrap();
         entry.grab_focus();
         press(1, host, 5, 5);
+        take_clicks();
         press(4, child, 10, 10);
+        take_clicks();
         assert!(!desktop_has_focus(&area), "no click on the desktop");
         assert_eq!(focus(&maintainer), maintainer.gtk_focus);
         press(1, child, 10, 10);
+        take_clicks();
         assert!(area.is_focus(), "a click on the desktop");
+        assert_eq!(focus(&maintainer), child);
+
+        // A click counts where it landed, not where the pointer has gone
+        // by the time it is handled.
+        entry.grab_focus();
+        maintainer.sync_focus(&area);
+        press(1, host, 5, 5);
+        point(child, 10, 10);
+        take_clicks();
+        assert!(!desktop_has_focus(&area), "the click was on the entry");
+        assert_eq!(focus(&maintainer), maintainer.gtk_focus);
+        press(1, child, 10, 10);
+        point(host, 5, 5);
+        take_clicks();
+        assert!(area.is_focus());
         assert_eq!(focus(&maintainer), child);
         window.close();
 

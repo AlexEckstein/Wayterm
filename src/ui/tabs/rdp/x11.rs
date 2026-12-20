@@ -2,6 +2,8 @@
 //! xfreerdp child window, and keep it sized, mapped and focused. GTK
 //! thread only; the x11rb connection never leaves it.
 
+use std::cell::Cell;
+
 use gtk4::prelude::*;
 use x11rb::rust_connection::RustConnection;
 
@@ -181,22 +183,47 @@ pub(super) fn watch_clicks(
     conn.xinput_xi_select_events(root, &[mask])?.check()
 }
 
-/// Drain the queued events; true when one was a click (not the wheel,
-/// buttons 4 and up) and the pointer is on our child. Raw events carry no
-/// position, hence the query.
-pub(super) fn child_clicked(
+/// Ask for the pointer entering and leaving our child; returns whether it
+/// is there now.
+pub(super) fn watch_pointer(
     conn: &RustConnection,
     host: u32,
     child: u32,
 ) -> Result<bool, x11rb::errors::ReplyError> {
+    use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt, EventMask};
+    let crossings = EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW;
+    let aux = ChangeWindowAttributesAux::new().event_mask(crossings);
+    conn.change_window_attributes(child, &aux)?.check()?;
+    Ok(conn.query_pointer(host)?.reply()?.child == child)
+}
+
+/// Drain the queued events; true when the last click (not the wheel,
+/// buttons 4 and up) landed on our child. Raw events carry no position, and
+/// the pointer may have moved on since, so `inside` follows the crossings
+/// queued in order with them.
+pub(super) fn child_clicked(
+    conn: &RustConnection,
+    child: u32,
+    inside: &Cell<bool>,
+) -> Result<bool, x11rb::errors::ConnectionError> {
     use x11rb::connection::Connection;
     use x11rb::protocol::Event;
-    use x11rb::protocol::xproto::ConnectionExt;
+    use x11rb::protocol::xproto::NotifyDetail;
     let mut clicked = false;
     while let Some(event) = conn.poll_for_event()? {
-        clicked |= matches!(event, Event::XinputRawButtonPress(press) if press.detail <= 3);
+        match event {
+            Event::EnterNotify(enter) if enter.event == child => inside.set(true),
+            // INFERIOR: into a window of the child's own.
+            Event::LeaveNotify(leave)
+                if leave.event == child && leave.detail != NotifyDetail::INFERIOR =>
+            {
+                inside.set(false);
+            }
+            Event::XinputRawButtonPress(press) if press.detail <= 3 => clicked = inside.get(),
+            _ => {}
+        }
     }
-    Ok(clicked && child != 0 && conn.query_pointer(host)?.reply()?.child == child)
+    Ok(clicked)
 }
 
 /// The embed container: one X11-backed child area. No controllers — the

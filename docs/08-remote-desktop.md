@@ -64,7 +64,8 @@ input focus, which Wayterm moves to match GTK's own focus widget:
 - **Clicks on the desktop** go to xfreerdp alone, and X lets one client
   select a window's button presses. Wayterm watches XInput 2 raw presses
   instead and focuses the area when one lands on the child; the wheel does
-  not count.
+  not count. Raw presses carry no position, so the child's enter and leave
+  events, queued in order with them, say where each one landed.
 - Clicks act at once; window activation and GTK focus changes are picked
   up by a 150 ms poll.
 
