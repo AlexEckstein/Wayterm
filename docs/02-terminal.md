@@ -461,8 +461,9 @@ says so (§Backend selection).
   Selection is libghostty-vt's gesture: it counts clicks by the desktop's
   double-click time and a cell's width of movement, and picks what the
   press takes and what a drag extends by. A double click takes the word
-  under it and a triple click the logical line, wrapped rows included,
-  each then dragging by word or line. A selection reaches PRIMARY when
+  under it and a triple click the logical line, wrapped rows and
+  indentation included, each then dragging by word or line. A selection
+  reaches PRIMARY when
   the button is released, and Select All at once; a click that selects
   nothing leaves PRIMARY alone. A middle click pastes like the Paste
   action, bracketed when the program enabled mode 2004.
@@ -680,10 +681,10 @@ section.
 
 | | |
 |---|---|
-| Release | 1.0.0, tag `vt-1.0.0` (2026-11-06) of <https://github.com/ghostty-org/ghostty> |
-| Files | <https://release.files.ghostty.org/libghostty-vt/1.0.0/> |
-| Source | `libghostty-vt-1.0.0.tar.gz`, sha256 `4a6ef758be721923e1969e7b81b443dcc92d8dd3fb5a39600c03a8817a753676` |
-| Dependencies | `libghostty-vt-1.0.0-deps.tar.gz`, sha256 `4d5ea5e448e4c7ea8fb55ccbaa8668f2a97d44f438cee831e2b7ecd162d85c29` |
+| Release | 1.1.0, tag `vt-1.1.0` (2026-12-10) of <https://github.com/ghostty-org/ghostty> |
+| Files | <https://release.files.ghostty.org/libghostty-vt/1.1.0/> |
+| Source | `libghostty-vt-1.1.0.tar.gz`, sha256 `e6bc7f1299b57c74c61fbf8d8a05cc102974d0a848731dae568bb7a362eee570` |
+| Dependencies | `libghostty-vt-1.1.0-deps.tar.gz`, sha256 `a4165a3ad16193a0740eb77d1b1379d43cfd90f42d42a89bf74ce21794eb5ac8` |
 | Zig | 0.17.0 (`minimum_zig_version` in the source's `build.zig.zon`) |
 | Zig download | `zig-x86_64-linux-0.17.0.tar.xz` from <https://ziglang.org/download/>, sha256 `1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026` |
 
@@ -707,7 +708,7 @@ nothing to fetch or build by hand first. A build with the feature:
 
    ```sh
    ZIG_GLOBAL_CACHE_DIR=<a new directory> zig build \
-     --system ../libghostty-vt-1.0.0-deps -Doptimize=ReleaseFast \
+     --system ../libghostty-vt-1.1.0-deps -Doptimize=ReleaseFast \
      -Dcpu=baseline --prefix <out>
    ```
 
@@ -729,7 +730,7 @@ nothing to fetch or build by hand first. A build with the feature:
 
 The cache is `$XDG_CACHE_HOME/wayterm-build/libghostty-vt/` (default
 `~/.cache/…`), one directory per pin, Zig version, target CPU and
-architecture, such as `1.0.0-4a6ef758be72-zig-0.17.0-baseline-x86_64/`:
+architecture, such as `1.1.0-e6bc7f1299b5-zig-0.17.0-baseline-x86_64/`:
 
 - Every checkout, worktree and profile on the machine links the same
   copy, and `cargo clean` leaves it alone, so the library is built once

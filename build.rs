@@ -67,13 +67,13 @@ mod ghostty {
     use std::process::Command;
     use std::{env, fs};
 
-    /// The pin: libghostty-vt 1.0.0 (ghostty-org/ghostty tag `vt-1.0.0`,
-    /// 2026-11-06). Both checksums are from the release's signed
+    /// The pin: libghostty-vt 1.1.0 (ghostty-org/ghostty tag `vt-1.1.0`,
+    /// 2026-12-10). Both checksums are from the release's signed
     /// `SHA256SUMS`. Bump the pin deliberately, never silently, and doc 02
     /// with it.
-    const VERSION: &str = "1.0.0";
-    const SOURCE_SHA256: &str = "4a6ef758be721923e1969e7b81b443dcc92d8dd3fb5a39600c03a8817a753676";
-    const DEPS_SHA256: &str = "4d5ea5e448e4c7ea8fb55ccbaa8668f2a97d44f438cee831e2b7ecd162d85c29";
+    const VERSION: &str = "1.1.0";
+    const SOURCE_SHA256: &str = "e6bc7f1299b57c74c61fbf8d8a05cc102974d0a848731dae568bb7a362eee570";
+    const DEPS_SHA256: &str = "a4165a3ad16193a0740eb77d1b1379d43cfd90f42d42a89bf74ce21794eb5ac8";
     const RELEASES: &str = "https://release.files.ghostty.org/libghostty-vt";
 
     /// The Zig this release builds with, and the checksum of its x86_64
