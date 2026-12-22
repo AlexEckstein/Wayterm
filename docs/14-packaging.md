@@ -78,7 +78,10 @@ adds nothing to the package's `Depends`.
 `.deb`: pkg2appimage resolves the runtime libraries (GTK 4, VTE) from the
 Ubuntu resolute (26.04) archive, the release the `.deb` is built on, and
 the recipe copies the desktop file and the 256 px icon to the AppImage
-root.
+root. It also removes the bundled `libGLESv2`: that library must match the
+host's `libGLdispatch`, which the image leaves out like the rest of
+libglvnd, and a mismatched pair crashes GTK at startup. The host's copy is
+used instead.
 
 ```sh
 WAYTERM_DEB=$PWD/target/debian/wayterm_<ver>_amd64.deb \

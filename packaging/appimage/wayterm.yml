@@ -23,3 +23,6 @@ script:
   # under usr/share; AppImage wants the desktop file and an icon at the root.
   - cp usr/share/applications/com.alex-eckstein.wayterm.desktop .
   - cp usr/share/icons/hicolor/256x256/apps/com.alex-eckstein.wayterm.png .
+  # libGLESv2 must match the host's libGLdispatch, which the image leaves
+  # out; a bundled copy crashes GTK where the host has libglvnd 1.7.1.
+  - rm -f usr/lib/x86_64-linux-gnu/libGLESv2.so*
