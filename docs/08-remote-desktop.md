@@ -13,12 +13,14 @@ Code: `src/rdp/` (xfreerdp process, certificate trust; display-free),
 ## Tabs
 
 The notebook does not care what a tab is. RDP and VNC tabs have no
-terminal and no shortcut context of their own, so only global shortcuts
-intercept keys; everything else reaches the remote desktop (doc 11
-§Dispatch). They have no SFTP sidebar and no macro tap. Both go through
-the shared connect machinery (generation guard, connecting / error /
-disconnected views, Retry, close, doc 03 §Connect flow); dropped sessions
-show the error view with Retry rather than reconnecting automatically.
+terminal and no shortcut context of their own. In a VNC tab global
+shortcuts still intercept their keys and everything else reaches the
+remote desktop (doc 11 §Dispatch); a focused RDP desktop gets every key
+(§Keyboard focus). They have no SFTP sidebar and no macro tap. Both go
+through the shared connect machinery (generation guard, connecting / error
+/ disconnected views, Retry, close, doc 03 §Connect flow); dropped
+sessions show the error view with Retry rather than reconnecting
+automatically.
 
 ## RDP
 
@@ -39,12 +41,40 @@ subprocess and reparents its window into the tab (X11 or XWayland only):
 4. `ConfigureWindow` keeps the tracked child at the area's origin and
    size, on every resize plus a 250 ms poll fallback; it is unmapped while
    the tab is hidden.
-5. X input focus is handed to the child when focus sits on the parent —
-   without the handoff there is no keyboard under a window manager.
+5. X input focus moves between the child and GTK (§Keyboard focus).
 
 Only the tracked window is configured or focused, and teardown (close,
 Retry, a superseded attempt) terminates only our own process group:
 `SIGTERM`, then `SIGKILL` after 2 s.
+
+### Keyboard focus
+
+The child is an X window GTK knows nothing about, so its keyboard is X
+input focus, which Wayterm moves to match GTK's own focus widget:
+
+- **The desktop has the keyboard** while GTK's focus is on the area, on
+  nothing, or on a container around the area (GTK parks it on the tab bar
+  after a tab switch). Any other focused widget, such as the session tree,
+  has it instead. A connect the user started focuses the area.
+- **Where GTK keeps X focus:** not on the toplevel. On `WM_TAKE_FOCUS`
+  GTK focuses a 1×1 child of it, named in the toplevel's
+  `_NET_WM_USER_TIME_WINDOW`. Focus is taken from either and handed back
+  to that child; focus in any other window (a dialog, another application)
+  is never touched, nor is anything done while the tab is hidden.
+- **Clicks on the desktop** go to xfreerdp alone, and X lets one client
+  select a window's button presses. Wayterm watches XInput 2 raw presses
+  instead and focuses the area when one lands on the child; the wheel does
+  not count. Raw presses carry no position, so the child's enter and leave
+  events, queued in order with them, say where each one landed.
+- Clicks act at once; window activation and GTK focus changes are picked
+  up by a 150 ms poll.
+
+While the desktop has the keyboard, Wayterm sees no keys: its global
+shortcuts go to the remote too. xfreerdp also grabs the keyboard while the
+pointer is over the desktop, so window manager shortcuts may as well.
+Clicking a Wayterm widget that takes focus brings the shortcuts back.
+
+### Resolution
 
 The remote desktop's resolution is fixed at connect time (`rdp_width` ×
 `rdp_height`, default 1024×768); resizing the tab moves and resizes the
@@ -210,7 +240,8 @@ re-verify before a version bump):
 - **RDP:** X11/XWayland only; single monitor; no RDP gateway; the remote
   resolution does not follow the tab size; FreeRDP 3 required, with stdin
   credentials reliable from 3.20. "Connected" is a 15 s heuristic. The
-  Wayland branch has only been code-reviewed, not run.
+  Wayland branch has only been code-reviewed, not run. No shortcut leaves
+  a focused desktop: that takes a click on another Wayterm widget.
 - **VNC:** plain VNC only (no VeNCrypt/TLS) — tunnel it over SSH.
   `vnc_options.quality` and `vnc_color_depth` are stored but not applied
   (the crate has no quality knob; the client always requests BGRA32).

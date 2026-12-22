@@ -236,7 +236,10 @@ runs against a real server when `VNC_TEST_HOST`, `VNC_TEST_PORT` and
 `tests/rdp_tab_flow.rs` covers the display-free state mapping; its live
 hook is ignored and gated on `RDP_TEST_HOST`, `RDP_TEST_PORT`,
 `RDP_TEST_USER`, `RDP_TEST_PASSWORD` and `RDP_TEST_FINGERPRINT` (an xrdp
-server). The embedding is covered by the widget tests.
+server). The embedding and the keyboard focus rules are covered by the
+widget tests, with synthetic clicks (XTEST) and a plain window standing in
+for xfreerdp. They run without a window manager, so they put X focus where
+one would leave it.
 
 ## Serial
 

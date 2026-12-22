@@ -2,6 +2,8 @@
 //! xfreerdp child window, and keep it sized, mapped and focused. GTK
 //! thread only; the x11rb connection never leaves it.
 
+use std::cell::Cell;
+
 use gtk4::prelude::*;
 use x11rb::rust_connection::RustConnection;
 
@@ -107,25 +109,121 @@ pub(super) fn area_origin(area: &gtk4::DrawingArea) -> Option<(i32, i32)> {
     Some((point.x() as i32, point.y() as i32))
 }
 
-/// Hand X input focus to our child when focus sits on the parent window
-/// (gtk owns it). Without this there is no keyboard under a WM. Never
-/// steals focus from anywhere else; on teardown focus is left alone.
-pub(super) fn hand_focus_to_child(conn: &RustConnection, host: u32, child: u32) {
+/// The 1x1 child GTK keeps X focus on. A window manager's `WM_TAKE_FOCUS`
+/// makes GTK move focus there, so focus hardly ever sits on the toplevel
+/// itself. GTK names it in `_NET_WM_USER_TIME_WINDOW`; the toplevel stands
+/// in if it does not.
+pub(super) fn gtk_focus_window(conn: &RustConnection, host: u32) -> u32 {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    let named = || {
+        let atom = conn
+            .intern_atom(false, b"_NET_WM_USER_TIME_WINDOW")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        conn.get_property(false, host, atom, AtomEnum::WINDOW, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?
+            .value32()?
+            .next()
+    };
+    named().filter(|window| *window != 0).unwrap_or(host)
+}
+
+/// Move X input focus to whichever side should have the keyboard: our
+/// child when `remote`, GTK otherwise. Focus held by any other window (a
+/// dialog, another application) is never touched.
+pub(super) fn settle_focus(
+    conn: &RustConnection,
+    host: u32,
+    gtk_focus: u32,
+    child: u32,
+    remote: bool,
+) {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt, InputFocus};
-    if child == 0 {
-        return;
-    }
-    let Ok(cookie) = conn.get_input_focus() else {
+    let Some(focus) = conn
+        .get_input_focus()
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.focus)
+    else {
         return;
     };
-    let Ok(focus) = cookie.reply() else {
+    let target = if remote && (focus == host || focus == gtk_focus) {
+        child
+    } else if !remote && focus == child {
+        gtk_focus
+    } else {
         return;
     };
-    if focus.focus == host {
-        let _ = conn.set_input_focus(InputFocus::PARENT, child, x11rb::CURRENT_TIME);
-        let _ = conn.flush();
+    let _ = conn.set_input_focus(InputFocus::PARENT, target, x11rb::CURRENT_TIME);
+    let _ = conn.flush();
+}
+
+/// Ask for every button press on the display. Clicks on the child go to
+/// xfreerdp alone: GTK never sees them, and X lets only one client select
+/// them. Raw events have no such limit.
+pub(super) fn watch_clicks(
+    conn: &RustConnection,
+    host: u32,
+) -> Result<(), x11rb::errors::ReplyError> {
+    use x11rb::protocol::xinput::{ConnectionExt as _, Device, EventMask, XIEventMask};
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    // Before 2.1, raw events stop while another client grabs the pointer,
+    // which xfreerdp does on a click.
+    conn.xinput_xi_query_version(2, 2)?.reply()?;
+    let root = conn.query_tree(host)?.reply()?.root;
+    let mask = EventMask {
+        deviceid: Device::ALL_MASTER.into(),
+        mask: vec![XIEventMask::RAW_BUTTON_PRESS],
+    };
+    conn.xinput_xi_select_events(root, &[mask])?.check()
+}
+
+/// Ask for the pointer entering and leaving our child; returns whether it
+/// is there now.
+pub(super) fn watch_pointer(
+    conn: &RustConnection,
+    host: u32,
+    child: u32,
+) -> Result<bool, x11rb::errors::ReplyError> {
+    use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt, EventMask};
+    let crossings = EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW;
+    let aux = ChangeWindowAttributesAux::new().event_mask(crossings);
+    conn.change_window_attributes(child, &aux)?.check()?;
+    Ok(conn.query_pointer(host)?.reply()?.child == child)
+}
+
+/// Drain the queued events; true when the last click (not the wheel,
+/// buttons 4 and up) landed on our child. Raw events carry no position, and
+/// the pointer may have moved on since, so `inside` follows the crossings
+/// queued in order with them.
+pub(super) fn child_clicked(
+    conn: &RustConnection,
+    child: u32,
+    inside: &Cell<bool>,
+) -> Result<bool, x11rb::errors::ConnectionError> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::NotifyDetail;
+    let mut clicked = false;
+    while let Some(event) = conn.poll_for_event()? {
+        match event {
+            Event::EnterNotify(enter) if enter.event == child => inside.set(true),
+            // INFERIOR: into a window of the child's own.
+            Event::LeaveNotify(leave)
+                if leave.event == child && leave.detail != NotifyDetail::INFERIOR =>
+            {
+                inside.set(false);
+            }
+            Event::XinputRawButtonPress(press) if press.detail <= 3 => clicked = inside.get(),
+            _ => {}
+        }
     }
+    Ok(clicked)
 }
 
 /// The embed container: one X11-backed child area. No controllers — the

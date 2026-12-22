@@ -362,8 +362,9 @@ alert's, so repeated alerts replace each other.
 
 ## Limitations
 
-- Only global shortcuts reach RDP and VNC tabs; there is no per-tab
-  shortcut context for them (doc 11 §Dispatch).
+- Only global shortcuts work in RDP and VNC tabs; there is no per-tab
+  shortcut context for them (doc 11 §Dispatch). A focused RDP desktop
+  takes those too (doc 08 §Keyboard focus).
 - Reconnect is never automatic after `SessionEnded`, by design.
 - The tray answers `ProvideXdgActivationToken` but does not use the
   token, so on Wayland a restored window may not take focus.

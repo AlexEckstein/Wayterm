@@ -17,7 +17,7 @@ activates the window action `win.<id>`:
 
 | Context | Fires when |
 |---|---|
-| `global` | always, while the main window has focus |
+| `global` | always, while the main window has focus, except in a focused RDP desktop |
 | `terminal` | the current tab has a live terminal, and focus is not in a text field or popover |
 | `session_tree` | focus is inside the session tree, but not in a text field or popover |
 | `sftp` | focus is inside the side dock's SFTP panel, but not in a text field or popover |
@@ -28,8 +28,9 @@ text views); a popover owns its keys (the session tree's context menu
 answers `Return` itself). So terminal shortcuts keep working after a click
 on a tab, the side dock or a header button, and stand aside only while
 the user types somewhere else. RDP and VNC tabs have no terminal, so only
-global chords are taken from them; every other key reaches the remote
-session.
+global chords are taken from a VNC tab; every other key reaches the remote
+session. A focused RDP desktop is a separate X window and gets every key,
+global chords included (doc 08 §Keyboard focus).
 
 A key whose shortcut's context is inactive, or whose window action is
 missing or disabled (`toggle_sftp` on a tab without a sidebar), passes
@@ -236,6 +237,7 @@ skipped and reported.
 ## Limitations
 
 - No hotkeys play a macro (doc 12 §Limitations).
-- RDP and VNC tabs take no shortcuts but the global ones.
+- RDP and VNC tabs take no shortcuts but the global ones, and a focused
+  RDP desktop not even those (doc 08 §Keyboard focus).
 - The JSON layout export has no button in the UI; it exists as an API
   (`export_json` / `import_json`) only.
