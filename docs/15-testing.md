@@ -216,11 +216,11 @@ cannot express it, and the suite skips there.
 | key-only | `publickey` | password and kbd-interactive off |
 
 Assertions use `methods_remaining`: a method missing from it was rejected,
-or is not offered by the server. Per mode: the other methods fail, the full chain succeeds, a
-wrong password re-prompts exactly once, and a missing key file fails
-cleanly while the chain continues. An `sshd -t` refusal of a mode is
-reported as a finding, not forced. All three modes passed on OpenSSH
-10.0p2.
+or is not offered by the server. Per mode: the other methods fail, the
+full chain succeeds, a wrong password re-prompts exactly once, and a
+missing key file fails cleanly while the chain continues. An `sshd -t`
+refusal of a mode is reported as a finding, not forced. All three modes
+passed on OpenSSH 10.6p2.
 
 ## VNC
 

@@ -43,9 +43,9 @@ Every protocol uses the same chain, with a secret type per need:
 | `rdp_password` | RDP (doc 08 §RDP) |
 
 A corrected password goes back to the source that supplied the old one
-(`replace`, §Saving and deleting). Storing walks the same list and uses the first source that can; a source
-that cannot store answers `Unavailable` and the walk moves on. Only the
-keyring stores.
+(`replace`, §Saving and deleting). Storing walks the same list and uses
+the first source that can; a source that cannot store answers
+`Unavailable` and the walk moves on. Only the keyring stores.
 
 ## Credential sources
 
