@@ -1,0 +1,911 @@
+//! The chain against an in-process russh server whose methods, passwords,
+//! keys and challenge rounds each test scripts. Agents and key files live
+//! in temp directories, keyrings in memory.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use russh::keys::PublicKey;
+use russh::keys::ssh_key::LineEnding;
+use russh::server::{self, Auth, PublicKeyOffer, Response, VerifiedPublicKey};
+
+use super::identities::tests::{random_key, serve_agent};
+use super::*;
+use crate::store::model::HostKeyPolicy;
+use crate::transport::connection::{AuthMethod, SshConnection};
+use crate::transport::credentials::tests::{
+    FakeKeyring, MockSource, NAME_ONLY_PASSWORD, keyring, logged_line, secret,
+};
+use crate::transport::credentials::{CredentialSource, PromptSource};
+use crate::transport::hostkey::{HostKeyDecision, HostKeyVerifier};
+
+#[test]
+fn method_kinds_display_their_wire_names() {
+    let names: Vec<String> = [
+        AuthMethodKind::Agent,
+        AuthMethodKind::PublicKey,
+        AuthMethodKind::Password,
+        AuthMethodKind::KeyboardInteractive,
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    assert_eq!(
+        names,
+        ["agent", "publickey", "password", "keyboard-interactive"]
+    );
+}
+
+#[test]
+fn auth_config_debug_redacts_secrets() {
+    let creds = manager(vec![MockSource::boxed("keyring", Some(b"hunter2"))]);
+    let config = AuthConfig {
+        credentials: &creds,
+        key_path: Some("/tmp/key".into()),
+        key_passphrase: Some(Zeroizing::new(b"supersecret".to_vec())),
+        try_agent: true,
+        try_password: true,
+        try_keyboard_interactive: true,
+        challenge_responder: Some(Arc::new(|_| None)),
+    };
+    let debug = format!("{config:?}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+    assert!(!debug.contains("supersecret") && !debug.contains("hunter2"));
+}
+
+// ---------------------------------------------------------------------------
+// The scripted server and user
+// ---------------------------------------------------------------------------
+
+const PASSWORD: MethodKind = MethodKind::Password;
+const KEY: MethodKind = MethodKind::PublicKey;
+const KBD: MethodKind = MethodKind::KeyboardInteractive;
+
+/// What happened, in order, on the server and at the user's prompts.
+type Log = Arc<Mutex<Vec<String>>>;
+
+/// One challenge round: its prompts, and the answers that pass it.
+type Round = (Vec<(&'static str, bool)>, Vec<&'static str>);
+
+fn ask(prompt: &'static str, answer: &'static str) -> Round {
+    (vec![(prompt, false)], vec![answer])
+}
+
+#[derive(Clone, Default)]
+struct Script {
+    offers: Vec<MethodKind>,
+    password: &'static str,
+    /// Methods still required after the right password.
+    then: Option<MethodKind>,
+    /// Stop offering a method once it has rejected something.
+    drops_rejected: bool,
+    accepts_key: Option<PublicKey>,
+    rounds: Vec<Round>,
+    /// Ask again within the exchange instead of failing it.
+    repeats_round: bool,
+}
+
+struct Server {
+    script: Script,
+    offers: MethodSet,
+    round: usize,
+    log: Log,
+}
+
+impl Server {
+    fn log(&self, entry: impl Into<String>) {
+        self.log.lock().unwrap().push(entry.into());
+    }
+
+    fn reject(&mut self, method: MethodKind) -> Auth {
+        if self.script.drops_rejected {
+            self.offers.remove(method);
+        }
+        Auth::Reject {
+            proceed_with_methods: Some(self.offers.clone()),
+            partial_success: false,
+        }
+    }
+
+    fn round(&self) -> Auth {
+        let prompts: Vec<_> = self.script.rounds[self.round]
+            .0
+            .iter()
+            .map(|(prompt, echo)| ((*prompt).into(), *echo))
+            .collect();
+        Auth::Partial {
+            name: "".into(),
+            instructions: "".into(),
+            prompts: prompts.into(),
+        }
+    }
+}
+
+impl server::Handler for Server {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.log(format!("password {password}"));
+        if password != self.script.password {
+            return Ok(self.reject(PASSWORD));
+        }
+        Ok(match self.script.then {
+            None => Auth::Accept,
+            Some(method) => {
+                self.offers = MethodSet::from(&[method][..]);
+                Auth::Reject {
+                    proceed_with_methods: Some(self.offers.clone()),
+                    partial_success: true,
+                }
+            }
+        })
+    }
+
+    async fn auth_publickey_offered(
+        &mut self,
+        _: &str,
+        offer: PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        self.log("key");
+        let accepted = self.script.accepts_key.as_ref();
+        if accepted.is_some_and(|key| key.key_data() == offer.public_key.key_data()) {
+            return Ok(Auth::Accept);
+        }
+        Ok(self.reject(KEY))
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        _: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _: &str,
+        _: &str,
+        response: Option<Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let Some(response) = response else {
+            self.round = 0;
+            return Ok(self.round());
+        };
+        let answers: Vec<String> = response
+            .map(|answer| String::from_utf8(answer.to_vec()).unwrap())
+            .collect();
+        self.log(format!("kbd [{}]", answers.join(", ")));
+        if answers != self.script.rounds[self.round].1 {
+            return Ok(if self.script.repeats_round {
+                self.round()
+            } else {
+                self.reject(KBD)
+            });
+        }
+        self.round += 1;
+        Ok(if self.round == self.script.rounds.len() {
+            Auth::Accept
+        } else {
+            self.round()
+        })
+    }
+}
+
+/// A connected, unauthenticated session with a server running `script`.
+async fn connect(script: Script, log: &Log) -> SshConnection {
+    let config = Arc::new(server::Config {
+        methods: MethodSet::from(&script.offers[..]),
+        auth_rejection_time: std::time::Duration::ZERO,
+        keys: vec![random_key()],
+        ..server::Config::default()
+    });
+    let handler = Server {
+        offers: MethodSet::from(&script.offers[..]),
+        script,
+        round: 0,
+        log: Arc::clone(log),
+    };
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    tokio::spawn(async move {
+        if let Ok(session) = server::run_stream(config, theirs, handler).await {
+            let _ = session.await;
+        }
+    });
+    let accept = Arc::new(|_: &_| HostKeyDecision::Accept);
+    let verifier = HostKeyVerifier::new(HostKeyPolicy::Off, accept, None);
+    let client = AppClientHandler::new("server.test".into(), 22, verifier);
+    let handle = russh::client::connect_stream(Default::default(), ours, client)
+        .await
+        .expect("connect to the in-process server");
+    SshConnection::new(handle, "server.test".into(), 22, "user".into())
+}
+
+fn manager(sources: Vec<Box<dyn CredentialSource>>) -> CredentialManager {
+    CredentialManager::for_session("42", sources)
+}
+
+/// One sign-in: the server's script, what the user answers at the
+/// credential prompt and at each dialog (`None` cancels; running out
+/// panics), and the session's sources and keys.
+#[derive(Default)]
+struct Attempt {
+    script: Script,
+    sources: Vec<Box<dyn CredentialSource>>,
+    identities: Identities,
+    prompt: Option<Option<&'static str>>,
+    dialogs: Vec<Option<&'static str>>,
+    kbd_session: bool,
+    agent_session: bool,
+}
+
+impl Attempt {
+    /// The result, and the log: `password x`, `key` and `kbd [x]` as the
+    /// server got them, `prompt` and `dialog <text>` as the user did.
+    async fn run(self) -> (Result<(), TransportError>, Vec<String>) {
+        let log = Log::default();
+        let conn = connect(self.script, &log).await;
+
+        let (prompt, prompted) = (self.prompt, Arc::clone(&log));
+        let mut sources = self.sources;
+        sources.push(Box::new(PromptSource::new(Arc::new(move |_, _| {
+            prompted.lock().unwrap().push("prompt".into());
+            prompt
+                .expect("the user was asked for the password")
+                .map(|answer| secret(answer.as_bytes()))
+        }))));
+        let creds = manager(sources).with_identities(self.identities);
+
+        let (answers, shown) = (Mutex::new(VecDeque::from(self.dialogs)), Arc::clone(&log));
+        let responder: ChallengeResponder = Arc::new(move |prompts| {
+            let texts: Vec<&str> = prompts.iter().map(|p| p.prompt.trim()).collect();
+            let text = texts.join(" + ");
+            shown.lock().unwrap().push(format!("dialog {text}"));
+            let answer = answers.lock().unwrap().pop_front();
+            answer
+                .unwrap_or_else(|| panic!("unexpected dialog: {text}"))
+                .map(|answers| answers.split('|').map(str::to_string).collect())
+        });
+
+        let method = match (self.kbd_session, self.agent_session) {
+            (true, _) => AuthMethod::KeyboardInteractive,
+            (_, true) => AuthMethod::Agent,
+            _ => AuthMethod::Password(String::new()),
+        };
+        let result = conn.authenticate(&method, &creds, Some(responder)).await;
+        let log = log.lock().unwrap().clone();
+        (result, log)
+    }
+}
+
+fn keyring_with(password: &[u8]) -> Arc<FakeKeyring> {
+    let fake = Arc::new(FakeKeyring::default());
+    keyring(&fake)
+        .store("42", "prod-db", "password", &secret(password))
+        .unwrap();
+    fake
+}
+
+fn saved_in(fake: &Arc<FakeKeyring>) -> Option<String> {
+    let found = keyring(fake).lookup("42", "password")?;
+    Some(String::from_utf8(found.to_vec()).unwrap())
+}
+
+fn failure(result: Result<(), TransportError>) -> String {
+    match result {
+        Err(TransportError::AuthFailed(reason)) => reason,
+        other => panic!("expected AuthFailed, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The saved password and keyboard-interactive
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_saved_password_answers_a_keyboard_interactive_only_server() {
+    let (result, log) = Attempt {
+        script: Script {
+            offers: vec![KEY, KBD],
+            // sshd with PAM ends the exchange with a round of no prompts.
+            rounds: vec![ask("Password: ", "right"), (vec![], vec![])],
+            ..Script::default()
+        },
+        sources: vec![Box::new(keyring(&keyring_with(b"right")))],
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(log, ["kbd [right]", "kbd []"]);
+}
+
+/// The password is for the first round only, and only if that round asks
+/// for it alone and hidden.
+#[tokio::test]
+async fn other_prompts_never_get_the_saved_password() {
+    let rounds: [(Vec<Round>, &[&str]); 5] = [
+        (
+            vec![ask("Verification code: ", "123456")],
+            &["dialog Verification code:", "kbd [123456]"],
+        ),
+        (
+            vec![ask("One-time password: ", "123456")],
+            &["dialog One-time password:", "kbd [123456]"],
+        ),
+        (
+            vec![(vec![("Password: ", true)], vec!["123456"])],
+            &["dialog Password:", "kbd [123456]"],
+        ),
+        (
+            vec![(
+                vec![("Password: ", false), ("Code: ", false)],
+                vec!["right", "123456"],
+            )],
+            &["dialog Password: + Code:", "kbd [right, 123456]"],
+        ),
+        (
+            vec![ask("Code: ", "123456"), ask("Password: ", "right")],
+            &[
+                "dialog Code:",
+                "kbd [123456]",
+                "dialog Password:",
+                "kbd [right]",
+            ],
+        ),
+    ];
+    for (rounds, expected) in rounds {
+        let dialogs = match rounds.as_slice() {
+            [(prompts, _)] if prompts.len() == 2 => vec![Some("right|123456")],
+            _ => vec![Some("123456"), Some("right")],
+        };
+        let (result, log) = Attempt {
+            script: Script {
+                offers: vec![KBD],
+                rounds,
+                ..Script::default()
+            },
+            sources: vec![Box::new(keyring(&keyring_with(b"right")))],
+            dialogs,
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        result.unwrap();
+        assert_eq!(log, expected);
+    }
+}
+
+#[tokio::test]
+async fn the_code_after_the_saved_password_is_the_users() {
+    let (result, log) = Attempt {
+        script: Script {
+            offers: vec![KBD],
+            rounds: vec![ask("Password: ", "right"), ask("Code: ", "123456")],
+            ..Script::default()
+        },
+        sources: vec![Box::new(keyring(&keyring_with(b"right")))],
+        dialogs: vec![Some("123456")],
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(log, ["kbd [right]", "dialog Code:", "kbd [123456]"]);
+}
+
+/// Also when the server stops offering the method that rejected it, which
+/// must not read as "never offered".
+#[tokio::test]
+async fn a_rejected_password_is_not_sent_again() {
+    for drops_rejected in [false, true] {
+        let fake = keyring_with(b"stale");
+        let (result, log) = Attempt {
+            script: Script {
+                offers: vec![PASSWORD, KBD],
+                password: "unknown",
+                drops_rejected,
+                rounds: vec![ask("Password: ", "right")],
+                ..Script::default()
+            },
+            sources: vec![Box::new(keyring(&fake))],
+            dialogs: if drops_rejected {
+                vec![Some("right")]
+            } else {
+                vec![Some("typo"), Some("right")]
+            },
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        result.unwrap();
+        let mut expected = vec!["password stale"];
+        if !drops_rejected {
+            expected.extend(["dialog Password (retry):", "password typo"]);
+        }
+        expected.extend(["dialog Password:", "kbd [right]"]);
+        assert_eq!(log, expected);
+        assert_eq!(saved_in(&fake).as_deref(), Some("right"));
+    }
+}
+
+#[tokio::test]
+async fn an_accepted_password_is_not_sent_again_for_the_second_factor() {
+    let fake = keyring_with(b"right");
+    let (result, log) = Attempt {
+        script: Script {
+            offers: vec![PASSWORD],
+            password: "right",
+            then: Some(KBD),
+            rounds: vec![ask("LDAP password: ", "second")],
+            ..Script::default()
+        },
+        sources: vec![Box::new(keyring(&fake))],
+        dialogs: vec![Some("second")],
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(
+        log,
+        ["password right", "dialog LDAP password:", "kbd [second]"]
+    );
+    assert_eq!(saved_in(&fake).as_deref(), Some("right"));
+}
+
+#[tokio::test]
+async fn a_keyboard_interactive_session_asks_the_user() {
+    let (result, log) = Attempt {
+        script: Script {
+            offers: vec![KBD],
+            rounds: vec![ask("Password: ", "right")],
+            ..Script::default()
+        },
+        sources: vec![Box::new(keyring(&keyring_with(b"right")))],
+        dialogs: vec![Some("right")],
+        kbd_session: true,
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(log, ["dialog Password:", "kbd [right]"]);
+}
+
+/// The credential prompt takes the round, so its keyring hint shows; no
+/// second dialog follows.
+#[tokio::test]
+async fn an_unsaved_password_is_asked_for_once() {
+    let (result, log) = Attempt {
+        script: Script {
+            offers: vec![KBD],
+            rounds: vec![ask("Password: ", "right")],
+            ..Script::default()
+        },
+        prompt: Some(Some("right")),
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(log, ["prompt", "kbd [right]"]);
+}
+
+#[tokio::test]
+async fn a_server_that_takes_no_password_is_not_worth_a_prompt() {
+    let (result, log) = Attempt {
+        script: Script {
+            offers: vec![KEY],
+            ..Script::default()
+        },
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    let reason = failure(result);
+    assert!(reason.contains("accepts publickey"), "{reason}");
+    assert!(log.is_empty(), "{log:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Replacing a stale saved password
+// ---------------------------------------------------------------------------
+
+fn password_server() -> Script {
+    Script {
+        offers: vec![PASSWORD, KEY],
+        password: "right",
+        ..Script::default()
+    }
+}
+
+#[tokio::test]
+async fn a_corrected_password_replaces_the_saved_one() {
+    let fake = keyring_with(b"stale");
+    let (result, log) = Attempt {
+        script: password_server(),
+        sources: vec![Box::new(keyring(&fake))],
+        dialogs: vec![Some("right")],
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(
+        log,
+        [
+            "password stale",
+            "dialog Password (retry):",
+            "password right"
+        ]
+    );
+    assert_eq!(saved_in(&fake).as_deref(), Some("right"));
+    assert_eq!(fake.len(), 1);
+}
+
+/// Keyboard-interactive alone: the user gets an exchange of their own, or
+/// the server repeats its prompt within the first one.
+#[tokio::test]
+async fn a_password_corrected_at_a_challenge_replaces_the_saved_one() {
+    for repeats_round in [false, true] {
+        let fake = keyring_with(b"stale");
+        let (result, log) = Attempt {
+            script: Script {
+                offers: vec![KBD],
+                rounds: vec![ask("Password: ", "right"), ask("Code: ", "123456")],
+                repeats_round,
+                ..Script::default()
+            },
+            sources: vec![Box::new(keyring(&fake))],
+            dialogs: vec![Some("right"), Some("123456")],
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        result.unwrap();
+        assert_eq!(
+            log,
+            [
+                "kbd [stale]",
+                "dialog Password:",
+                "kbd [right]",
+                "dialog Code:",
+                "kbd [123456]"
+            ]
+        );
+        assert_eq!(saved_in(&fake).as_deref(), Some("right"));
+    }
+}
+
+#[tokio::test]
+async fn a_second_password_does_not_replace_the_saved_one() {
+    let fake = keyring_with(b"right");
+    let (result, _) = Attempt {
+        script: Script {
+            offers: vec![KBD],
+            rounds: vec![ask("Password: ", "right"), ask("LDAP password: ", "second")],
+            ..Script::default()
+        },
+        sources: vec![Box::new(keyring(&fake))],
+        dialogs: vec![Some("second")],
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(saved_in(&fake).as_deref(), Some("right"));
+}
+
+/// Neither a correction that fails nor one whose second factor does.
+#[tokio::test]
+async fn a_failed_sign_in_leaves_the_saved_password() {
+    let second_factor = Script {
+        then: Some(KBD),
+        rounds: vec![ask("Code: ", "123456")],
+        ..password_server()
+    };
+    for (script, dialogs) in [
+        (password_server(), vec![Some("typo")]),
+        (second_factor, vec![Some("right"), Some("000000")]),
+    ] {
+        let fake = keyring_with(b"stale");
+        let (result, _) = Attempt {
+            script,
+            sources: vec![Box::new(keyring(&fake))],
+            dialogs,
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        failure(result);
+        assert_eq!(saved_in(&fake).as_deref(), Some("stale"));
+    }
+}
+
+#[tokio::test]
+async fn a_password_the_keyring_did_not_supply_is_not_saved() {
+    let typed = (None, Some(Some("typo")));
+    let bitwarden = (Some(MockSource::boxed("bitwarden", Some(b"stale"))), None);
+    for (other_source, prompt) in [typed, bitwarden] {
+        let fake = Arc::new(FakeKeyring::default());
+        let mut sources: Vec<Box<dyn CredentialSource>> = vec![Box::new(keyring(&fake))];
+        sources.extend(other_source);
+        let (result, _) = Attempt {
+            script: password_server(),
+            sources,
+            prompt,
+            dialogs: vec![Some("right")],
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        result.unwrap();
+        assert_eq!(fake.len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn another_tools_item_keeps_its_password() {
+    let fake = Arc::new(FakeKeyring::default());
+    fake.seed(&NAME_ONLY_PASSWORD, b"stale");
+    let (result, _) = Attempt {
+        script: password_server(),
+        sources: vec![Box::new(keyring(&fake))],
+        dialogs: vec![Some("right")],
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(saved_in(&fake).as_deref(), Some("right"));
+    assert_eq!(fake.len(), 2);
+    keyring(&fake).delete_entry("42", "password").unwrap();
+    assert_eq!(saved_in(&fake).as_deref(), Some("stale"));
+}
+
+#[tokio::test]
+async fn a_keyring_that_refuses_the_correction_does_not_fail_the_connect() {
+    let fake = Arc::new(FakeKeyring::read_only("collection is locked"));
+    fake.seed(&NAME_ONLY_PASSWORD, b"stale");
+    let (buffer, guard) = crate::logging::tests::capture(None);
+    let (result, _) = Attempt {
+        script: password_server(),
+        sources: vec![Box::new(keyring(&fake))],
+        dialogs: vec![Some("right")],
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    drop(guard);
+    result.unwrap();
+    let output = buffer.contents();
+    let line = logged_line(&output, "the corrected password was not saved");
+    assert!(
+        line.contains("WARN") && line.contains("session=42"),
+        "{line}"
+    );
+    assert!(line.contains("collection is locked"), "{line}");
+    for hidden in ["stale", "right", "prod-db"] {
+        assert!(!output.contains(hidden), "{output}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys before the prompt
+// ---------------------------------------------------------------------------
+
+/// A runtime dir with an agent holding `agent`, and an ssh dir with
+/// `files`.
+fn identities(dir: &Path, agent: Vec<PrivateKey>, files: &[(&str, &PrivateKey)]) -> Identities {
+    if !agent.is_empty() {
+        serve_agent(&dir.join("run/ssh-agent"), agent);
+    }
+    let ssh: PathBuf = dir.join("ssh");
+    std::fs::create_dir_all(&ssh).unwrap();
+    for (name, key) in files {
+        key.write_openssh_file(ssh.join(name), LineEnding::LF)
+            .unwrap();
+    }
+    Identities::at(None, Some(&dir.join("run")), Some(&ssh))
+}
+
+#[tokio::test]
+async fn a_saved_password_offers_no_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (result, log) = Attempt {
+        script: Script {
+            accepts_key: Some(key.public_key().clone()),
+            ..password_server()
+        },
+        sources: vec![Box::new(keyring(&keyring_with(b"right")))],
+        identities: identities(dir.path(), vec![key.clone()], &[("id_ed25519", &key)]),
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(log, ["password right"]);
+}
+
+#[tokio::test]
+async fn without_a_saved_password_an_agent_key_signs_in_unasked() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = [random_key(), random_key()];
+    let (result, log) = Attempt {
+        script: Script {
+            accepts_key: Some(keys[1].public_key().clone()),
+            ..password_server()
+        },
+        identities: identities(dir.path(), keys.to_vec(), &[]),
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(log, ["key", "key"]);
+}
+
+/// An encrypted file is passed over: unlocking it would be a prompt.
+#[tokio::test]
+async fn without_an_agent_a_default_key_file_signs_in_unasked() {
+    use russh::keys::ssh_key::{Cipher, Kdf};
+    let dir = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let kdf = Kdf::Bcrypt {
+        salt: vec![7; 16],
+        rounds: 1,
+    };
+    let encrypted = random_key()
+        .encrypt_with(Cipher::Aes256Ctr, kdf, 1, "passphrase")
+        .unwrap();
+    let (result, log) = Attempt {
+        script: Script {
+            accepts_key: Some(key.public_key().clone()),
+            ..password_server()
+        },
+        identities: identities(
+            dir.path(),
+            vec![],
+            &[("id_ed25519", &encrypted), ("id_rsa", &key)],
+        ),
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(log, ["key"]);
+}
+
+#[tokio::test]
+async fn three_rejected_keys_are_followed_by_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let many: Vec<PrivateKey> = (0..5).map(|_| random_key()).collect();
+    let (a, b, c) = (random_key(), random_key(), random_key());
+    // A file the agent holds as well counts once.
+    let files = [("id_ed25519", &a), ("id_ecdsa", &b), ("id_rsa", &c)];
+    for (name, agent, files) in [
+        ("agent", many, &files[..]),
+        ("mixed", vec![a.clone()], &files[..]),
+    ] {
+        let (result, log) = Attempt {
+            script: password_server(),
+            identities: identities(&dir.path().join(name), agent, files),
+            prompt: Some(Some("right")),
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        result.unwrap();
+        assert_eq!(log, ["key", "key", "key", "prompt", "password right"]);
+    }
+}
+
+#[tokio::test]
+async fn keys_stop_when_the_server_takes_no_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = identities(dir.path(), vec![random_key(), random_key()], &[]);
+    for (offers, expected) in [
+        (
+            vec![PASSWORD, KEY],
+            &["key", "prompt", "password right"][..],
+        ),
+        (vec![PASSWORD], &["prompt", "password right"][..]),
+    ] {
+        let (result, log) = Attempt {
+            script: Script {
+                offers,
+                drops_rejected: true,
+                ..password_server()
+            },
+            identities: keys.clone(),
+            prompt: Some(Some("right")),
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        result.unwrap();
+        assert_eq!(log, expected);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_prompt_cancels_the_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let kbd = Script {
+        offers: vec![KBD],
+        rounds: vec![ask("Password: ", "right")],
+        ..Script::default()
+    };
+    let keys = identities(dir.path(), vec![random_key()], &[]);
+    for (script, expected) in [
+        (password_server(), &["key", "prompt"][..]),
+        (kbd, &["prompt"][..]),
+    ] {
+        let (result, log) = Attempt {
+            script,
+            identities: keys.clone(),
+            prompt: Some(None),
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        assert!(matches!(result, Err(TransportError::Cancelled)));
+        assert_eq!(log, expected);
+    }
+
+    let (result, _) = Attempt {
+        script: password_server(),
+        sources: vec![Box::new(keyring(&keyring_with(b"stale")))],
+        dialogs: vec![None],
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    assert!(matches!(result, Err(TransportError::Cancelled)));
+}
+
+// ---------------------------------------------------------------------------
+// The agent method
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_agent_session_offers_every_agent_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys: Vec<PrivateKey> = (0..5).map(|_| random_key()).collect();
+    let (result, log) = Attempt {
+        script: Script {
+            accepts_key: Some(keys[4].public_key().clone()),
+            ..password_server()
+        },
+        identities: identities(dir.path(), keys, &[]),
+        agent_session: true,
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(log, ["key"; 5]);
+}
+
+#[tokio::test]
+async fn an_agent_session_without_an_agent_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (result, log) = Attempt {
+        script: password_server(),
+        identities: identities(dir.path(), vec![], &[("id_ed25519", &key)]),
+        agent_session: true,
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    let reason = failure(result);
+    assert!(reason.contains("no SSH agent found"), "{reason}");
+    assert!(
+        log.is_empty(),
+        "key files are not the agent method: {log:?}"
+    );
+}

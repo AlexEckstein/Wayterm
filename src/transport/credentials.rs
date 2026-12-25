@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
+use crate::transport::auth::Identities;
+
 mod chain;
 pub use chain::{
     KEYRING_UNAVAILABLE_HINT, credential_sources, prompt_instructions, prompt_label, prompt_source,
@@ -577,6 +579,7 @@ pub struct SavedSecret {
 pub struct CredentialManager {
     sources: Vec<Box<dyn CredentialSource>>,
     session_id: String,
+    identities: Identities,
 }
 
 impl CredentialManager {
@@ -591,7 +594,19 @@ impl CredentialManager {
         Self {
             sources,
             session_id: session_id.to_string(),
+            identities: Identities::default(),
         }
+    }
+
+    /// Let the session sign in with `identities`; without this it has no
+    /// agent and no default key files.
+    pub fn with_identities(mut self, identities: Identities) -> Self {
+        self.identities = identities;
+        self
+    }
+
+    pub fn identities(&self) -> &Identities {
+        &self.identities
     }
 
     pub fn session_id(&self) -> &str {
@@ -668,4 +683,4 @@ impl fmt::Debug for CredentialManager {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

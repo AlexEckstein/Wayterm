@@ -2,14 +2,17 @@ use std::sync::Mutex;
 
 use super::*;
 
-struct MockSource {
+pub(crate) struct MockSource {
     name: &'static str,
     secret: Option<&'static [u8]>,
     storable: bool,
 }
 
 impl MockSource {
-    fn boxed(name: &'static str, secret: Option<&'static [u8]>) -> Box<dyn CredentialSource> {
+    pub(crate) fn boxed(
+        name: &'static str,
+        secret: Option<&'static [u8]>,
+    ) -> Box<dyn CredentialSource> {
         Box::new(Self {
             name,
             secret,
@@ -94,10 +97,12 @@ fn debug_names_sources_but_never_secrets() {
 /// queried attribute with an equal value; creating with `replace` swaps out
 /// an item with identical attributes.
 #[derive(Default)]
-struct FakeKeyring {
+pub(crate) struct FakeKeyring {
     items: Mutex<Vec<(String, Attributes, Vec<u8>)>>,
     /// Every call fails with this reason (backend unreachable).
     broken: Option<&'static str>,
+    /// Writes fail with this reason (a locked collection).
+    read_only: Option<&'static str>,
 }
 
 impl FakeKeyring {
@@ -108,8 +113,15 @@ impl FakeKeyring {
         })
     }
 
+    pub(crate) fn read_only(reason: &'static str) -> Self {
+        Self {
+            read_only: Some(reason),
+            ..Self::default()
+        }
+    }
+
     /// An item as the real schema (or another libsecret client) writes it.
-    fn seed(&self, attributes: &[(&str, &str)], secret: &[u8]) {
+    pub(crate) fn seed(&self, attributes: &[(&str, &str)], secret: &[u8]) {
         let attributes = attributes
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -118,12 +130,18 @@ impl FakeKeyring {
         self.items.lock().unwrap().push(item);
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.items.lock().unwrap().len()
     }
 
     fn check(&self) -> Result<(), String> {
         self.broken.map_or(Ok(()), |reason| Err(reason.to_string()))
+    }
+
+    fn check_write(&self) -> Result<(), String> {
+        self.check()?;
+        self.read_only
+            .map_or(Ok(()), |reason| Err(reason.to_string()))
     }
 }
 
@@ -150,7 +168,7 @@ impl KeyringBackend for FakeKeyring {
     }
 
     fn create(&self, label: &str, attributes: &Attributes, secret: &[u8]) -> Result<(), String> {
-        self.check()?;
+        self.check_write()?;
         let mut items = self.items.lock().unwrap();
         items.retain(|(_, item, _)| item != attributes);
         items.push((label.to_string(), attributes.clone(), secret.to_vec()));
@@ -158,7 +176,7 @@ impl KeyringBackend for FakeKeyring {
     }
 
     fn overwrite(&self, attributes: &Attributes, secret: &[u8]) -> Result<usize, String> {
-        self.check()?;
+        self.check_write()?;
         let mut items = self.items.lock().unwrap();
         let matching = items
             .iter_mut()
@@ -169,7 +187,7 @@ impl KeyringBackend for FakeKeyring {
     }
 
     fn delete(&self, attributes: &Attributes, session_id: &str) -> Result<usize, String> {
-        self.check()?;
+        self.check_write()?;
         let mut items = self.items.lock().unwrap();
         let before = items.len();
         items.retain(|(_, item, _)| !(matches(item, attributes) && serves(item, session_id)));
@@ -181,18 +199,18 @@ const SCHEMA_ATTR: (&str, &str) = ("xdg:schema", "com.alex-eckstein.wayterm.Sess
 const APP_ATTR: (&str, &str) = ("application", "com.alex-eckstein.wayterm");
 
 /// An item another tool made for session "prod-db": no session id.
-const NAME_ONLY_PASSWORD: [(&str, &str); 4] = [
+pub(crate) const NAME_ONLY_PASSWORD: [(&str, &str); 4] = [
     SCHEMA_ATTR,
     APP_ATTR,
     ("session_name", "prod-db"),
     ("secret_type", "password"),
 ];
 
-fn keyring(fake: &Arc<FakeKeyring>) -> KeyringSource {
+pub(crate) fn keyring(fake: &Arc<FakeKeyring>) -> KeyringSource {
     KeyringSource::with_backend("42", "prod-db", Arc::clone(fake) as Arc<dyn KeyringBackend>)
 }
 
-fn secret(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+pub(crate) fn secret(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(bytes.to_vec())
 }
 
@@ -346,7 +364,7 @@ fn an_unreachable_keyring_is_a_miss_not_a_secret() {
 }
 
 /// The captured line holding `message`, or a panic showing all of them.
-fn logged_line<'a>(output: &'a str, message: &str) -> &'a str {
+pub(crate) fn logged_line<'a>(output: &'a str, message: &str) -> &'a str {
     output
         .lines()
         .find(|line| line.contains(message))

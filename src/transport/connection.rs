@@ -23,8 +23,9 @@ use crate::transport::types::TransportError;
 /// [`CredentialManager`] at connect time (doc 04 §Authentication).
 #[derive(Clone, Debug, Default)]
 pub enum AuthMethod {
-    /// The looked-up password, re-prompted once, then keyboard-interactive.
-    /// The payload is not used: the password never comes from the row.
+    /// The saved password, else the agent's and default keys, else the
+    /// prompt; then keyboard-interactive (doc 04 §Password sessions). The
+    /// payload is not used: the password never comes from the row.
     Password(String),
     Key {
         path: String,
@@ -169,7 +170,7 @@ impl SshConnection {
         responder: Option<ChallengeResponder>,
     ) -> Result<(), TransportError> {
         let (host, port, session) = (&self.host, self.port, creds.session_id());
-        let config = auth_config(method, session, creds, responder).inspect_err(|_| {
+        let config = auth_config(method, creds, responder).inspect_err(|_| {
             tracing::info!(
                 host = %host,
                 port,
@@ -222,21 +223,21 @@ impl fmt::Debug for SshConnection {
     }
 }
 
-/// Turn the preferred method into the chain's inputs, looking secrets up
-/// under `session_id`. A credential prompt the user cancels aborts the
-/// connect with [`TransportError::Cancelled`] instead of falling through to
-/// a failure screen.
-pub(crate) fn auth_config(
+/// Turn the preferred method into the chain's inputs. A key passphrase is
+/// looked up here; a prompt for it the user cancels aborts the connect with
+/// [`TransportError::Cancelled`] instead of falling through to a failure
+/// screen. The chain looks the password up itself, when it needs one.
+pub(crate) fn auth_config<'a>(
     method: &AuthMethod,
-    session_id: &str,
-    creds: &CredentialManager,
+    creds: &'a CredentialManager,
     responder: Option<ChallengeResponder>,
-) -> Result<AuthConfig, TransportError> {
+) -> Result<AuthConfig<'a>, TransportError> {
     let mut config = AuthConfig {
+        credentials: creds,
         key_path: None,
         key_passphrase: None,
-        password: None,
         try_agent: false,
+        try_password: false,
         try_keyboard_interactive: false,
         challenge_responder: responder,
     };
@@ -250,18 +251,14 @@ pub(crate) fn auth_config(
                 // missing or corrupt one.
                 None if key_needs_passphrase(path) => Some(
                     creds
-                        .lookup(session_id, "key_passphrase")
+                        .lookup(creds.session_id(), "key_passphrase")
                         .ok_or(TransportError::Cancelled)?,
                 ),
                 None => None,
             };
         }
         AuthMethod::Password(_) => {
-            config.password = Some(
-                creds
-                    .lookup(session_id, "password")
-                    .ok_or(TransportError::Cancelled)?,
-            );
+            config.try_password = true;
             config.try_keyboard_interactive = true;
         }
         AuthMethod::KeyboardInteractive => config.try_keyboard_interactive = true,
@@ -403,12 +400,10 @@ mod tests {
 
     /// Answers only `secret_type` prompts for [`SESSION`], with `secret`.
     fn creds_for(secret_type: &'static str, secret: &'static [u8]) -> CredentialManager {
-        CredentialManager::new(vec![Box::new(PromptSource::new(Arc::new(
-            move |session_id, asked| {
-                (session_id == SESSION && asked == secret_type)
-                    .then(|| Zeroizing::new(secret.to_vec()))
-            },
-        )))])
+        let prompt = PromptSource::new(Arc::new(move |session_id, asked| {
+            (session_id == SESSION && asked == secret_type).then(|| Zeroizing::new(secret.to_vec()))
+        }));
+        CredentialManager::for_session(SESSION, vec![Box::new(prompt)])
     }
 
     fn no_creds() -> CredentialManager {
@@ -442,13 +437,14 @@ mod tests {
 
     #[test]
     fn agent_and_none_enable_only_what_they_name() {
-        let agent = auth_config(&AuthMethod::Agent, SESSION, &no_creds(), None).unwrap();
+        let creds = no_creds();
+        let agent = auth_config(&AuthMethod::Agent, &creds, None).unwrap();
         assert!(agent.try_agent && !agent.try_keyboard_interactive);
-        assert!(agent.key_path.is_none() && agent.password.is_none());
+        assert!(agent.key_path.is_none() && !agent.try_password);
 
-        let none = auth_config(&AuthMethod::None, SESSION, &no_creds(), None).unwrap();
+        let none = auth_config(&AuthMethod::None, &creds, None).unwrap();
         assert!(!none.try_agent && !none.try_keyboard_interactive);
-        assert!(none.key_path.is_none() && none.password.is_none());
+        assert!(none.key_path.is_none() && !none.try_password);
     }
 
     #[test]
@@ -457,7 +453,8 @@ mod tests {
             path: "/tmp/key".into(),
             passphrase: Some("inline-pass".into()),
         };
-        let config = auth_config(&method, SESSION, &no_creds(), None).unwrap();
+        let creds = no_creds();
+        let config = auth_config(&method, &creds, None).unwrap();
         assert_eq!(config.key_path.as_deref(), Some("/tmp/key"));
         assert_eq!(
             config.key_passphrase.as_deref(),
@@ -473,68 +470,44 @@ mod tests {
             return;
         };
         let path = encrypted.to_string_lossy().into_owned();
-        let config = auth_config(
-            &key(&path),
-            SESSION,
-            &creds_for("key_passphrase", b"cm-pass"),
-            None,
-        );
+        let creds = creds_for("key_passphrase", b"cm-pass");
+        let config = auth_config(&key(&path), &creds, None);
         assert_eq!(
             config.unwrap().key_passphrase.as_deref(),
             Some(&b"cm-pass".to_vec())
         );
-        let cancelled = auth_config(&key(&path), SESSION, &cancelling_creds(), None);
+        let cancelling = cancelling_creds();
+        let cancelled = auth_config(&key(&path), &cancelling, None);
         assert!(matches!(cancelled, Err(TransportError::Cancelled)));
 
         let plain_dir = tempfile::tempdir().unwrap();
         let plain = generate_test_key(plain_dir.path(), "").unwrap();
-        let creds = creds_for("key_passphrase", b"cm-pass");
-        let config = auth_config(&key(plain.to_string_lossy()), SESSION, &creds, None).unwrap();
+        let config = auth_config(&key(plain.to_string_lossy()), &creds, None).unwrap();
         assert!(
             config.key_passphrase.is_none(),
             "unencrypted key: no prompt"
         );
 
-        let config = auth_config(&key("/nonexistent-wayterm-key"), SESSION, &creds, None).unwrap();
+        let config = auth_config(&key("/nonexistent-wayterm-key"), &creds, None).unwrap();
         assert!(config.key_passphrase.is_none(), "unreadable key: no prompt");
     }
 
     #[test]
-    fn password_comes_from_the_credential_lookup() {
+    fn a_password_is_not_looked_up_before_the_chain_needs_it() {
+        let creds = cancelling_creds();
         let method = AuthMethod::Password("ignored".into());
-        let config = auth_config(
-            &method,
-            SESSION,
-            &creds_for("password", b"cm-password"),
-            None,
-        )
-        .unwrap();
-        assert_eq!(config.password.as_deref(), Some(&b"cm-password".to_vec()));
-        assert!(config.try_keyboard_interactive);
-
-        let cancelled = auth_config(&method, SESSION, &cancelling_creds(), None);
-        assert!(matches!(cancelled, Err(TransportError::Cancelled)));
-    }
-
-    #[test]
-    fn lookups_key_on_the_given_session_id() {
-        let method = AuthMethod::Password(String::new());
-        let creds = creds_for("password", b"cm-password");
-        let other = auth_config(&method, "43", &creds, None);
-        assert!(matches!(other, Err(TransportError::Cancelled)));
+        let config = auth_config(&method, &creds, None).unwrap();
+        assert!(config.try_password && config.try_keyboard_interactive);
+        assert!(!config.try_agent && config.key_path.is_none());
     }
 
     #[test]
     fn keyboard_interactive_keeps_the_responder() {
         let responder: ChallengeResponder = Arc::new(|_| Some(vec!["answer".into()]));
-        let config = auth_config(
-            &AuthMethod::KeyboardInteractive,
-            SESSION,
-            &no_creds(),
-            Some(responder),
-        )
-        .unwrap();
+        let creds = no_creds();
+        let config =
+            auth_config(&AuthMethod::KeyboardInteractive, &creds, Some(responder)).unwrap();
         assert!(config.try_keyboard_interactive && config.challenge_responder.is_some());
-        assert!(config.password.is_none());
+        assert!(!config.try_password);
     }
 }
