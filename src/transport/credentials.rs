@@ -139,6 +139,9 @@ trait KeyringBackend: Send + Sync {
         attributes: &Attributes,
         session_id: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, String>;
+    /// Whether an item [`Self::find`] would answer from exists, told from
+    /// its attributes: the secret is never read.
+    fn exists(&self, attributes: &Attributes, session_id: &str) -> Result<bool, String>;
     /// Create or replace the item with exactly these attributes.
     fn create(&self, label: &str, attributes: &Attributes, secret: &[u8]) -> Result<(), String>;
     /// Delete every matching item whose attributes `doomed` picks; returns
@@ -190,6 +193,17 @@ impl KeyringBackend for Oo7Backend {
                 }
             }
             Ok(None)
+        })
+    }
+
+    fn exists(&self, attributes: &Attributes, session_id: &str) -> Result<bool, String> {
+        Self::run(|keyring| async move {
+            for item in keyring.search_items(attributes).await? {
+                if serves(&item.attributes().await?, session_id) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
     }
 
@@ -249,6 +263,24 @@ impl KeyringSource {
     /// while available) from "backend unreachable".
     pub fn available(&self) -> bool {
         self.backend.probe().is_ok()
+    }
+
+    /// Whether a lookup would find a secret, told without reading it.
+    pub fn contains(&self, session_id: &str, secret_type: &str) -> Result<bool, CredentialError> {
+        if session_id == LIVE_CONNECT_SESSION_ID {
+            return Ok(false);
+        }
+        let name = self.name_fallback(session_id).map(KeyedBy::Name);
+        for key in std::iter::once(KeyedBy::Id(session_id)).chain(name) {
+            let found = self
+                .backend
+                .exists(&search_attributes(key, secret_type), session_id)
+                .map_err(CredentialError::Unavailable)?;
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Delete the session's `secret_type` entries: those keyed on the id,

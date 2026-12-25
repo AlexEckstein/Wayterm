@@ -9,9 +9,10 @@
 //! Types with a terminal also show the Terminal group: the session's
 //! backend and color scheme overrides.
 //!
-//! For the password method the SSH group also takes a password, kept only
-//! long enough to hand to the keyring when "Save password to keyring" is
-//! checked — the session row never holds it (doc 05).
+//! For the password and key methods the SSH group also takes the password
+//! or key passphrase (`secret`), kept only long enough to hand to the
+//! keyring when its save box is checked — the session row never holds it
+//! (doc 05).
 //!
 //! The tmux entry shows the full remote name (`wayterm-<suffix>`), which
 //! is what `tmux list-sessions` prints; the row stores the bare suffix.
@@ -21,22 +22,23 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use zeroize::Zeroizing;
 
 use crate::store::model::{
-    AuthMethod, DEFAULT_SERIAL_BAUD, Folder, RDP_COLOR_DEPTH_DEFAULT, RDP_COLOR_DEPTHS,
-    SERIAL_DATA_BITS, SERIAL_DATA_BITS_DEFAULT, SERIAL_FLOW_CONTROL_DEFAULT, SERIAL_FLOW_CONTROLS,
-    SERIAL_PARITIES, SERIAL_PARITY_DEFAULT, SERIAL_STOP_BITS, SERIAL_STOP_BITS_DEFAULT,
-    SessionConfig, SessionType, vocab_index,
+    DEFAULT_SERIAL_BAUD, Folder, RDP_COLOR_DEPTH_DEFAULT, RDP_COLOR_DEPTHS, SERIAL_DATA_BITS,
+    SERIAL_DATA_BITS_DEFAULT, SERIAL_FLOW_CONTROL_DEFAULT, SERIAL_FLOW_CONTROLS, SERIAL_PARITIES,
+    SERIAL_PARITY_DEFAULT, SERIAL_STOP_BITS, SERIAL_STOP_BITS_DEFAULT, SessionConfig, SessionType,
+    vocab_index,
 };
-use crate::transport::credentials::CredentialError;
 use crate::ui::dialogs::tunnels::editor::RuleEditor;
 use crate::ui::dialogs::tunnels::model::{ForwardRuleDraft, V2_NOTE, drafts_from_rules};
 use crate::ui::icons::{IconPicker, session_type_icon};
 use crate::ui::widgets::{Modal, button_row, dim_label, error_label, release_wheel, set_margins};
 
 mod model;
+mod secret;
 pub use model::*;
+pub use secret::{ForgetSecretFn, SecretActions, SecretSavedFn, StoreSecretFn};
+use secret::{KEY_PASSPHRASE, PASSWORD, SecretChange, SecretRows, SshSecret};
 
 // ---------------------------------------------------------------------------
 // GTK layer
@@ -58,47 +60,9 @@ const BACKEND_TOOLTIP: &str = "The terminal this session's tabs open in; Default
 const SCHEME_TOOLTIP: &str = "This session's colors; Default follows the backend's scheme \
                               in Settings. A text or background color set there still applies.";
 
-const SAVE_PASSWORD_LABEL: &str = "Save password to keyring";
-const SAVE_PASSWORD_LABEL_EMPTY: &str = "Save password to keyring (enter password to enable)";
-
-// ---------------------------------------------------------------------------
-// Store-on-save decisions (display-free)
-// ---------------------------------------------------------------------------
-
-/// The password entry and its checkbox show for the password method only.
-fn password_rows_visible(auth_index: u32) -> bool {
-    auth_index == auth_index_for(Some(&AuthMethod::Password))
-}
-
-/// The checkbox's sensitivity and label: it needs a typed password.
-fn save_password_state(password_typed: bool) -> (bool, &'static str) {
-    if password_typed {
-        (true, SAVE_PASSWORD_LABEL)
-    } else {
-        (false, SAVE_PASSWORD_LABEL_EMPTY)
-    }
-}
-
-/// Store on save only for an SSH session on the password method, with the
-/// box checked and a password typed.
-fn should_store_password(type_index: u32, auth_index: u32, checked: bool, password: &str) -> bool {
-    session_type_from_index(type_index).stores_password_on_save()
-        && password_rows_visible(auth_index)
-        && checked
-        && !password.is_empty()
-}
-
-/// The inline line shown when the keyring refuses the password.
-fn store_error_message(err: &CredentialError) -> String {
-    format!("Could not store password: {err}")
-}
-
 /// Persists the saved session: its id, or `None` when saving failed (the
 /// callback reports why).
 pub type SaveSessionFn = Box<dyn Fn(&SessionConfig) -> Option<i64>>;
-/// Stores a typed password for `(session_id, session_name)`.
-pub type StorePasswordFn =
-    Box<dyn Fn(i64, &str, &Zeroizing<Vec<u8>>) -> Result<(), CredentialError>>;
 
 /// Labelled rows in a two-column grid.
 struct FormGrid {
@@ -222,9 +186,7 @@ struct Widgets {
     port: gtk4::SpinButton,
     username: gtk4::Entry,
     auth: gtk4::DropDown,
-    password_rows: gtk4::Box,
-    password: gtk4::PasswordEntry,
-    save_password: gtk4::CheckButton,
+    secrets: [SecretRows; 2],
     icon: IconPicker,
     tmux: gtk4::CheckButton,
     tmux_name: gtk4::Entry,
@@ -288,34 +250,22 @@ impl Widgets {
         }
     }
 
-    /// Show the password rows for the password method.
+    /// Show the secret the chosen auth method uses.
     fn apply_auth(&self) {
-        self.password_rows
-            .set_visible(password_rows_visible(self.auth.selected()));
-    }
-
-    /// The checkbox follows whether a password is typed; clearing the
-    /// password unchecks it.
-    fn apply_password_typed(&self) {
-        let typed = !self.password.text().is_empty();
-        let (sensitive, label) = save_password_state(typed);
-        self.save_password.set_sensitive(sensitive);
-        self.save_password.set_label(Some(label));
-        if !typed {
-            self.save_password.set_active(false);
+        for secret in &self.secrets {
+            secret
+                .rows
+                .set_visible(secret.secret.shows_for(self.auth.selected()));
         }
     }
 
-    /// The typed password when it should go to the keyring on save.
-    fn password_to_store(&self) -> Option<Zeroizing<Vec<u8>>> {
-        let password = Zeroizing::new(self.password.text().to_string());
-        should_store_password(
-            self.session_type.selected(),
-            self.auth.selected(),
-            self.save_password.is_active(),
-            &password,
-        )
-        .then(|| Zeroizing::new(password.as_bytes().to_vec()))
+    /// What OK does to the keyring; the auth methods exclude each other,
+    /// so there is one change at most.
+    fn secret_change(&self) -> Option<(&'static SshSecret, SecretChange)> {
+        let (type_index, auth_index) = (self.session_type.selected(), self.auth.selected());
+        self.secrets
+            .iter()
+            .find_map(|rows| Some((rows.secret, rows.change(type_index, auth_index)?)))
     }
 
     fn fill(&self, config: &SessionConfig, folders: &[Folder]) {
@@ -430,21 +380,18 @@ impl SessionDialog {
     /// invalid forward draft keeps the dialog open with the error inline,
     /// and the jump choice resolves through [`resolve_jump`] on save.
     ///
-    /// OK saves through `save`; then, when "Save password to keyring" is
-    /// checked, the typed password goes to `store_password` with the saved
-    /// id. A refused store leaves the session saved and the dialog open on
-    /// the reason, with OK turned into Close.
-    pub fn run(
-        self,
-        save: SaveSessionFn,
-        store_password: StorePasswordFn,
-    ) -> Option<SessionConfig> {
+    /// OK saves through `save`, then hands the keyring change, if there is
+    /// one, to `secrets` with the saved id. A refused change leaves the
+    /// session saved and the dialog open on the reason, with OK turned into
+    /// Close.
+    pub fn run(self, save: SaveSessionFn, secrets: SecretActions) -> Option<SessionConfig> {
+        let checks = self.check_saved_secrets(&secrets.is_saved);
         let ok = gtk4::Button::with_label("OK");
         let cancel = self.modal.button("Cancel", || None);
-        let password_error = error_label();
-        password_error.set_visible(false);
-        set_margins(&password_error, 12);
-        self.vbox.append(&password_error);
+        let keyring_error = error_label();
+        keyring_error.set_visible(false);
+        set_margins(&keyring_error, 12);
+        self.vbox.append(&keyring_error);
         let saved = Rc::new(Cell::new(false));
         {
             let (window, result, widgets, base, folders, peers) = (
@@ -455,7 +402,6 @@ impl SessionDialog {
                 self.folders.clone(),
                 self.peers.clone(),
             );
-            let password_error = password_error.clone();
             ok.connect_clicked(move |ok| {
                 if saved.get() {
                     window.close();
@@ -467,22 +413,24 @@ impl SessionDialog {
                 }
                 let fields = widgets.fields(&base);
                 let mut config = config_from_fields(&fields, &folders, &peers);
-                let secret = widgets.password_to_store();
+                let change = widgets.secret_change();
                 let Some(id) = save(&config) else {
                     window.close();
                     return;
                 };
                 config.id = id;
-                let stored = secret.map(|secret| store_password(id, &config.name, &secret));
+                let changed = change.map_or(Ok(()), |(secret, change)| {
+                    secrets.apply(secret, &change, id, &config.name, &base.name)
+                });
                 *result.borrow_mut() = Some(config);
-                match stored {
-                    Some(Err(err)) => {
+                match changed {
+                    Err(message) => {
                         saved.set(true);
-                        password_error.set_text(&store_error_message(&err));
-                        password_error.set_visible(true);
+                        keyring_error.set_text(&message);
+                        keyring_error.set_visible(true);
                         ok.set_label("Close");
                     }
-                    _ => window.close(),
+                    Ok(()) => window.close(),
                 }
             });
             self.modal.window.set_default_widget(Some(&ok));
@@ -490,7 +438,26 @@ impl SessionDialog {
         let buttons = button_row(&[&cancel, &ok]);
         set_margins(&buttons, 12);
         self.vbox.append(&buttons);
-        self.modal.run()
+        let answer = self.modal.run();
+        // One still waiting would keep the closed dialog's widgets alive.
+        for check in checks {
+            check.abort();
+        }
+        answer
+    }
+
+    /// Look the edited SSH session's secrets up in the keyring; a new
+    /// session has none.
+    fn check_saved_secrets(&self, is_saved: &SecretSavedFn) -> Vec<gtk4::glib::JoinHandle<()>> {
+        let base = &self.base;
+        if base.id == 0 || !base.session_type.stores_password_on_save() {
+            return Vec::new();
+        }
+        self.widgets
+            .secrets
+            .iter()
+            .filter_map(|secret| secret.check_saved(is_saved, base.id, &base.name))
+            .collect()
     }
 
     /// The widgets, with the pickers built around `config`'s values (the
@@ -520,27 +487,10 @@ impl SessionDialog {
         form.add("Icon:", icon.widget());
 
         let mut ssh = FormGrid::new(6);
-        // Password (password method only): never stored on the row, only
-        // in the keyring when the box is checked.
-        let password = gtk4::PasswordEntry::builder()
-            .show_peek_icon(true)
-            .hexpand(true)
-            .activates_default(true)
-            .placeholder_text("only saved to the keyring")
-            .build();
-        let password_label = gtk4::Label::builder()
-            .label("Password:")
-            .halign(gtk4::Align::End)
-            .build();
-        let password_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-        password_line.append(&password_label);
-        password_line.append(&password);
-        let save_password = gtk4::CheckButton::with_label(SAVE_PASSWORD_LABEL_EMPTY);
-        save_password.set_sensitive(false);
-        let password_rows = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        password_rows.append(&password_line);
-        password_rows.append(&save_password);
-        ssh.span(&password_rows);
+        let secrets = [&PASSWORD, &KEY_PASSPHRASE].map(SecretRows::new);
+        for secret in &secrets {
+            ssh.span(&secret.rows);
+        }
 
         let tmux = gtk4::CheckButton::with_label(TMUX_LABEL);
         ssh.span(&tmux);
@@ -672,9 +622,7 @@ impl SessionDialog {
             port,
             username,
             auth,
-            password_rows,
-            password,
-            save_password,
+            secrets,
             icon,
             tmux,
             tmux_name,
@@ -744,11 +692,6 @@ impl SessionDialog {
             .auth
             .connect_notify_local(Some("selected"), move |_, _| for_auth.apply_auth());
         widgets.apply_auth();
-        let for_password = widgets.clone();
-        widgets
-            .password
-            .connect_changed(move |_| for_password.apply_password_typed());
-        widgets.apply_password_typed();
 
         let tmux_follow = TmuxNameFollow::default();
         let (follow, entry) = (tmux_follow.clone(), widgets.tmux_name.clone());
@@ -801,7 +744,185 @@ mod tests;
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
 #[cfg(test)]
 pub(in crate::ui) mod gtk_tests {
+    use std::cell::RefCell;
+    use std::ops::ControlFlow;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use gtk4::glib;
+
+    use super::secret::Saved;
     use super::*;
+    use crate::transport::credentials::CredentialError;
+
+    /// What the dialog asked its callbacks for, in order.
+    type Calls = Rc<RefCell<Vec<String>>>;
+
+    /// Edit session 7, "prod" on the key method, to its end: `step` drives
+    /// the widgets from inside the nested loop until it breaks, which must
+    /// have closed the dialog. Stores are refused.
+    fn run_edit(
+        is_saved: SecretSavedFn,
+        step: impl Fn(&Widgets, &gtk4::ApplicationWindow) -> ControlFlow<()> + 'static,
+    ) -> (Option<SessionConfig>, Vec<String>) {
+        let stored = SessionConfig {
+            id: 7,
+            name: "prod".into(),
+            auth_method: Some(crate::store::model::AuthMethod::Key),
+            ..Default::default()
+        };
+        let dialog = SessionDialog::edit(&gtk4::Window::new(), &stored, &[], &[]);
+        let (widgets, window) = (dialog.widgets.clone(), dialog.modal.window.clone());
+        let ticks = Cell::new(0);
+        glib::timeout_add_local(Duration::from_millis(10), move || {
+            ticks.set(ticks.get() + 1);
+            assert!(ticks.get() < 1000, "the dialog never got there");
+            match step(&widgets, &window) {
+                ControlFlow::Continue(()) => glib::ControlFlow::Continue,
+                ControlFlow::Break(()) => glib::ControlFlow::Break,
+            }
+        });
+        let calls = Calls::default();
+        let (for_save, for_store, for_forget) = (calls.clone(), calls.clone(), calls.clone());
+        let answer = dialog.run(
+            Box::new(move |config| {
+                for_save.borrow_mut().push(format!("save {}", config.name));
+                Some(config.id)
+            }),
+            SecretActions {
+                is_saved,
+                store: Box::new(move |id, name, secret_type, secret| {
+                    let secret = String::from_utf8_lossy(secret);
+                    let call = format!("store {id} {name} {secret_type} {secret}");
+                    for_store.borrow_mut().push(call);
+                    Err(CredentialError::StoreError("locked".into()))
+                }),
+                forget: Box::new(move |id, name, secret_type| {
+                    let call = format!("forget {id} {name} {secret_type}");
+                    for_forget.borrow_mut().push(call);
+                    Ok(())
+                }),
+            },
+        );
+        (answer, calls.take())
+    }
+
+    fn click_ok(window: &gtk4::ApplicationWindow) -> gtk4::Button {
+        let ok = window.default_widget().and_downcast::<gtk4::Button>();
+        let ok = ok.expect("OK is the default widget");
+        ok.emit_clicked();
+        ok
+    }
+
+    fn placeholder(rows: &SecretRows) -> String {
+        rows.entry.placeholder_text().unwrap_or_default().into()
+    }
+
+    pub(in crate::ui) fn a_saved_secret_shows_and_is_forgotten_on_ok_only() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = runtime.enter();
+        let ui_thread = std::thread::current().id();
+        for confirm in [false, true] {
+            let is_saved: SecretSavedFn = Arc::new(move |id, name, secret_type| {
+                assert_ne!(std::thread::current().id(), ui_thread);
+                // The keyring's oo7 backend needs it on the calling thread.
+                tokio::runtime::Handle::current();
+                (id, name, secret_type) == (7, "prod", "key_passphrase")
+            });
+            let (answer, calls) = run_edit(is_saved, move |w, window| {
+                let [password, passphrase] = &w.secrets;
+                assert!(!password.rows.get_visible());
+                assert!(passphrase.rows.get_visible());
+                if !passphrase.forget.get_visible() {
+                    return ControlFlow::Continue(());
+                }
+                assert_eq!(placeholder(passphrase), SshSecret::placeholder(Saved::Yes));
+                assert!(!password.forget.get_visible());
+                w.name.set_text("renamed");
+                for (label, saved) in [
+                    ("Keep", Saved::ForgetOnOk),
+                    ("Forget", Saved::Yes),
+                    ("Keep", Saved::ForgetOnOk),
+                ] {
+                    passphrase.forget.emit_clicked();
+                    assert_eq!(passphrase.forget.label().as_deref(), Some(label));
+                    assert_eq!(placeholder(passphrase), SshSecret::placeholder(saved));
+                }
+                if confirm {
+                    click_ok(window);
+                } else {
+                    window.close();
+                }
+                ControlFlow::Break(())
+            });
+            assert_eq!(answer.is_some(), confirm);
+            let expected: &[&str] = if confirm {
+                &["save renamed", "forget 7 prod key_passphrase"]
+            } else {
+                &[]
+            };
+            assert_eq!(calls, expected);
+        }
+    }
+
+    pub(in crate::ui) fn a_refused_passphrase_store_keeps_the_dialog_open() {
+        let (answer, calls) = run_edit(Arc::new(|_, _, _| false), |w, window| {
+            let passphrase = &w.secrets[1];
+            assert!(!passphrase.save.is_sensitive());
+            passphrase.entry.set_text("test-secret");
+            assert!(passphrase.save.is_sensitive());
+            passphrase.save.set_active(true);
+            let ok = click_ok(window);
+            assert!(window.is_visible(), "the reason stays on screen");
+            assert_eq!(ok.label().as_deref(), Some("Close"));
+            ok.emit_clicked();
+            ControlFlow::Break(())
+        });
+        assert!(answer.is_some(), "the session stays saved");
+        assert_eq!(
+            calls,
+            ["save prod", "store 7 prod key_passphrase test-secret"]
+        );
+    }
+
+    /// Closed before the keyring answers, and run without a tokio runtime
+    /// to ask on.
+    pub(in crate::ui) fn the_keyring_check_may_never_answer() {
+        let shows_nothing_saved = |w: &Widgets| {
+            for rows in &w.secrets {
+                assert_eq!(placeholder(rows), SshSecret::placeholder(Saved::Unknown));
+                assert!(!rows.forget.get_visible());
+            }
+        };
+        let close = move |w: &Widgets, window: &gtk4::ApplicationWindow| {
+            shows_nothing_saved(w);
+            window.close();
+            ControlFlow::Break(())
+        };
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let unasked: SecretSavedFn = Arc::new(|_, _, _| panic!("asked without a runtime"));
+        assert_eq!(run_edit(unasked, close).1, [""; 0]);
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = runtime.enter();
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let blocked: SecretSavedFn = Arc::new(move |_, _, _| {
+            let _ = gate.lock().unwrap().recv();
+            true
+        });
+        let closed: Rc<RefCell<Option<Widgets>>> = Rc::default();
+        let keep = closed.clone();
+        run_edit(blocked, move |w, window| {
+            *keep.borrow_mut() = Some(w.clone());
+            close(w, window)
+        });
+        drop(release);
+        drop(_guard);
+        drop(runtime);
+        while glib::MainContext::default().iteration(false) {}
+        shows_nothing_saved(closed.borrow().as_ref().expect("the step ran"));
+    }
 
     pub(in crate::ui) fn tmux_group_entry_follows_name_until_user_edits() {
         let revealed = |g: &gtk4::Revealer| g.reveals_child();

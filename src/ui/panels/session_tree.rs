@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, pango};
@@ -14,7 +15,9 @@ use crate::store::SessionStore;
 use crate::store::model::SessionConfig;
 use crate::transport::credentials::{CredentialError, KeyringSource};
 use crate::ui::dialogs::folder::FolderDialog;
-use crate::ui::dialogs::session::{SessionDialog, collect_folders, collect_peer_sessions};
+use crate::ui::dialogs::session::{
+    SecretActions, SessionDialog, collect_folders, collect_peer_sessions,
+};
 use crate::ui::icons::{FOLDER_ICON, resolve_icon, session_type_icon};
 use crate::ui::tabs::credential_manager;
 use crate::ui::widgets::{confirm, data, prompt_text, set_data, window_of};
@@ -635,15 +638,35 @@ impl SessionTree {
             id
         });
         let store = self.store.clone();
-        let store_password = Box::new(move |id: i64, name: &str, secret: &_| {
-            credential_manager(id, name, Some(&store)).store(
-                &id.to_string(),
-                name,
-                "password",
-                secret,
-            )
-        });
-        dialog.run(save, store_password);
+        let secrets = SecretActions {
+            is_saved: Arc::new(|id, name, secret_type| {
+                let id = id.to_string();
+                KeyringSource::new(&id, name)
+                    .contains(&id, secret_type)
+                    .unwrap_or_else(|err| {
+                        tracing::debug!(
+                            session = %id,
+                            secret_type,
+                            error = %err,
+                            "cannot tell whether a secret is saved"
+                        );
+                        false
+                    })
+            }),
+            store: Box::new(move |id, name, secret_type, secret| {
+                credential_manager(id, name, Some(&store)).store(
+                    &id.to_string(),
+                    name,
+                    secret_type,
+                    secret,
+                )
+            }),
+            forget: Box::new(|id, name, secret_type| {
+                let id = id.to_string();
+                KeyringSource::new(&id, name).delete_entry(&id, secret_type)
+            }),
+        };
+        dialog.run(save, secrets);
     }
 
     fn parent(&self) -> Option<gtk4::Window> {

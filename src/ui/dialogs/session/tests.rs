@@ -1265,76 +1265,113 @@ fn nested_folders_are_pickable_and_marked_by_depth() {
     assert_eq!(config.folder_id, Some(three));
 }
 
-// --- Save password to keyring ----------------------------------------------
+// --- Saving and forgetting keyring secrets ---------------------------------
 
-mod save_password {
+mod secrets {
+    use zeroize::Zeroizing;
+
     use crate::transport::credentials::CredentialError;
+    use crate::ui::dialogs::session::secret::Saved;
     use crate::ui::dialogs::session::{
-        SAVE_PASSWORD_LABEL, SAVE_PASSWORD_LABEL_EMPTY, TYPE_INDEX_RDP, TYPE_INDEX_SSH,
-        password_rows_visible, save_password_state, should_store_password, store_error_message,
+        KEY_PASSPHRASE, PASSWORD, SecretChange, SshSecret, TYPE_INDEX_RDP, TYPE_INDEX_SSH,
     };
 
     // AUTH_LABELS order: password, key, agent, keyboard-interactive, none.
-    const PASSWORD: u32 = 0;
-    const KEY: u32 = 1;
+    const PASSWORD_AUTH: u32 = 0;
+    const KEY_AUTH: u32 = 1;
+    const TYPED: &str = "test-secret-XYZ";
+
+    fn store() -> Option<SecretChange> {
+        let secret = Zeroizing::new(TYPED.as_bytes().to_vec());
+        Some(SecretChange::Store(secret))
+    }
 
     #[test]
-    fn rows_show_for_the_password_method_only() {
-        assert!(password_rows_visible(PASSWORD));
-        for other in 1..5 {
-            assert!(!password_rows_visible(other), "auth index {other}");
+    fn each_secret_shows_for_its_own_method() {
+        for auth in 0..5 {
+            assert_eq!(PASSWORD.shows_for(auth), auth == PASSWORD_AUTH, "{auth}");
+            assert_eq!(KEY_PASSPHRASE.shows_for(auth), auth == KEY_AUTH, "{auth}");
         }
     }
 
     #[test]
-    fn checkbox_is_disabled_until_a_password_is_typed() {
+    fn the_save_box_is_disabled_until_a_secret_is_typed() {
+        for (secret, typed, label) in [
+            (
+                &PASSWORD,
+                false,
+                "Save password to keyring (enter password to enable)",
+            ),
+            (&PASSWORD, true, "Save password to keyring"),
+            (
+                &KEY_PASSPHRASE,
+                false,
+                "Save passphrase to keyring (enter passphrase to enable)",
+            ),
+            (&KEY_PASSPHRASE, true, "Save passphrase to keyring"),
+        ] {
+            assert_eq!(secret.save_state(typed), (typed, label.to_string()));
+        }
+    }
+
+    #[test]
+    fn the_placeholder_says_what_the_keyring_holds() {
         assert_eq!(
-            save_password_state(false),
-            (false, SAVE_PASSWORD_LABEL_EMPTY)
+            SshSecret::placeholder(Saved::Unknown),
+            "only saved to the keyring"
         );
-        assert_eq!(save_password_state(true), (true, SAVE_PASSWORD_LABEL));
         assert_eq!(
-            SAVE_PASSWORD_LABEL_EMPTY,
-            "Save password to keyring (enter password to enable)"
+            SshSecret::placeholder(Saved::Yes),
+            "saved in the keyring; type to replace"
+        );
+        assert_eq!(
+            SshSecret::placeholder(Saved::ForgetOnOk),
+            "removed from the keyring on OK"
         );
     }
 
     #[test]
-    fn store_only_for_checked_ssh_password_with_text() {
-        assert!(should_store_password(
-            TYPE_INDEX_SSH,
-            PASSWORD,
-            true,
-            "test-secret-XYZ"
-        ));
-        assert!(!should_store_password(
-            TYPE_INDEX_SSH,
-            PASSWORD,
-            false,
-            "test-secret-XYZ"
-        ));
-        assert!(!should_store_password(TYPE_INDEX_SSH, PASSWORD, true, ""));
-        assert!(!should_store_password(
-            TYPE_INDEX_SSH,
-            KEY,
-            true,
-            "test-secret-XYZ"
-        ));
-        assert!(!should_store_password(
-            TYPE_INDEX_RDP,
-            PASSWORD,
-            true,
-            "test-secret-XYZ"
-        ));
+    fn a_secret_is_stored_only_when_checked_typed_and_shown() {
+        for (secret, own, other) in [
+            (&PASSWORD, PASSWORD_AUTH, KEY_AUTH),
+            (&KEY_PASSPHRASE, KEY_AUTH, PASSWORD_AUTH),
+        ] {
+            let change = |type_index, auth, save, typed| {
+                secret.change(type_index, auth, save, typed, Saved::Yes)
+            };
+            assert!(change(TYPE_INDEX_SSH, own, true, TYPED) == store());
+            assert!(change(TYPE_INDEX_SSH, own, false, TYPED).is_none());
+            assert!(change(TYPE_INDEX_SSH, own, true, "").is_none());
+            assert!(change(TYPE_INDEX_SSH, other, true, TYPED).is_none());
+            assert!(change(TYPE_INDEX_RDP, own, true, TYPED).is_none());
+        }
     }
 
     #[test]
-    fn store_failure_names_the_reason() {
+    fn forget_applies_unless_replaced_or_hidden() {
+        let change = |type_index, auth, save, typed| {
+            KEY_PASSPHRASE.change(type_index, auth, save, typed, Saved::ForgetOnOk)
+        };
+        let forget = Some(SecretChange::Forget);
+        assert!(change(TYPE_INDEX_SSH, KEY_AUTH, false, "") == forget);
+        assert!(change(TYPE_INDEX_SSH, KEY_AUTH, false, TYPED) == forget);
+        assert!(change(TYPE_INDEX_SSH, KEY_AUTH, true, TYPED) == store());
+        assert!(change(TYPE_INDEX_SSH, PASSWORD_AUTH, false, "").is_none());
+        assert!(change(TYPE_INDEX_RDP, KEY_AUTH, false, "").is_none());
+    }
+
+    #[test]
+    fn a_refused_change_names_the_secret_and_the_reason() {
         let err = CredentialError::Unavailable("no credential source supports storing".into());
         assert_eq!(
-            store_error_message(&err),
+            PASSWORD.error_message(&store().unwrap(), &err),
             "Could not store password: credential source unavailable: \
              no credential source supports storing"
+        );
+        let err = CredentialError::StoreError("locked".into());
+        assert_eq!(
+            KEY_PASSPHRASE.error_message(&SecretChange::Forget, &err),
+            "Could not remove passphrase: credential store error: locked"
         );
     }
 }

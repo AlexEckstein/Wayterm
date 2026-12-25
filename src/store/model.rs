@@ -62,8 +62,8 @@ impl SessionType {
         }
     }
 
-    /// Whether the session dialog offers to save a typed password to the
-    /// keyring (doc 05, "Store on save").
+    /// Whether the session dialog offers to save a typed password or key
+    /// passphrase to the keyring (doc 05 §Saving and deleting).
     pub fn stores_password_on_save(&self) -> bool {
         match self {
             Self::SSH => true,

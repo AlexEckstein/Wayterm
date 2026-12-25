@@ -57,6 +57,9 @@ mod gtk_tests {
         super::dialogs::session::gtk_tests::jump_picker_and_forward_editor();
         super::dialogs::session::gtk_tests::terminal_overrides_prefill_and_follow_the_type();
         super::dialogs::session::gtk_tests::fields_scroll_and_spins_leave_the_wheel();
+        super::dialogs::session::gtk_tests::a_saved_secret_shows_and_is_forgotten_on_ok_only();
+        super::dialogs::session::gtk_tests::a_refused_passphrase_store_keeps_the_dialog_open();
+        super::dialogs::session::gtk_tests::the_keyring_check_may_never_answer();
         super::dialogs::tunnels::gtk_tests::rows_status_and_toggle();
         super::panels::session_tree::gtk_tests::context_menu_is_reused_and_parented_cleanly();
         super::panels::session_tree::gtk_tests::rows_nest_expand_and_select();

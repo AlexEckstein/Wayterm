@@ -149,6 +149,14 @@ impl KeyringBackend for FakeKeyring {
             .map(|(_, _, secret)| Zeroizing::new(secret.clone())))
     }
 
+    fn exists(&self, attributes: &Attributes, session_id: &str) -> Result<bool, String> {
+        self.check()?;
+        let items = self.items.lock().unwrap();
+        Ok(items
+            .iter()
+            .any(|(_, item, _)| matches(item, attributes) && serves(item, session_id)))
+    }
+
     fn create(&self, label: &str, attributes: &Attributes, secret: &[u8]) -> Result<(), String> {
         self.check()?;
         let mut items = self.items.lock().unwrap();
@@ -379,6 +387,11 @@ fn the_placeholder_session_id_never_reaches_the_keyring() {
     );
     assert!(source.lookup(LIVE_CONNECT_SESSION_ID, "password").is_none());
     assert!(
+        !source
+            .contains(LIVE_CONNECT_SESSION_ID, "password")
+            .unwrap()
+    );
+    assert!(
         source
             .delete_entry(LIVE_CONNECT_SESSION_ID, "password")
             .is_ok()
@@ -475,6 +488,53 @@ fn storing_after_a_rename_replaces_the_old_entry() {
     assert_eq!(&*source.lookup("42", "key_passphrase").unwrap(), b"phrase");
     assert_eq!(&*source.lookup("43", "password").unwrap(), b"theirs");
     assert_eq!(fake.len(), 3);
+}
+
+/// `contains` answers as a lookup would, over the same items.
+#[test]
+fn contains_follows_the_lookup_rules() {
+    let fake = Arc::new(FakeKeyring::default());
+    let source = keyring(&fake);
+    let has = |source: &KeyringSource, id: &str, secret_type: &str| {
+        let found = source.contains(id, secret_type).unwrap();
+        assert_eq!(found, source.lookup(id, secret_type).is_some());
+        found
+    };
+    assert!(!has(&source, "42", "password"));
+
+    source
+        .store("42", "prod-db", "password", &secret(b"mine"))
+        .unwrap();
+    assert!(has(&source, "42", "password"));
+    assert!(!has(&source, "42", "key_passphrase"), "other secret type");
+    assert!(!has(&source, "43", "password"), "other session");
+
+    let namesake = KeyringSource::with_backend(
+        "77",
+        "prod-db",
+        Arc::clone(&fake) as Arc<dyn KeyringBackend>,
+    );
+    assert!(
+        !has(&namesake, "77", "password"),
+        "session 42 owns the item"
+    );
+    let name_only = [
+        SCHEMA_ATTR,
+        APP_ATTR,
+        ("session_name", "prod-db"),
+        ("secret_type", "password"),
+    ];
+    fake.seed(&name_only, b"by-name");
+    assert!(has(&namesake, "77", "password"));
+}
+
+#[test]
+fn contains_reports_an_unreachable_keyring() {
+    let source = keyring(&FakeKeyring::broken("no Secret Service on the bus"));
+    assert!(matches!(
+        source.contains("42", "password"),
+        Err(CredentialError::Unavailable(_))
+    ));
 }
 
 #[test]
