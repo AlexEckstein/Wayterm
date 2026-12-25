@@ -21,6 +21,11 @@ Code: `src/transport/credentials.rs` (sources, the chain),
    or "Passphrase: " for a key passphrase); always last. Cancelling it
    aborts the connect cleanly.
 
+An SSH password session tries keys that need no typing between the saved
+sources and the prompt (doc 04 §Password sessions), so
+`CredentialManager` also exposes the two halves: `lookup_saved`, which
+remembers the source that answered, and `ask`.
+
 The chain is built per connect from the Settings rows, so a toggle applies
 to the next connect. Nothing is cached across connects: a secret stays in
 memory only for the dial that asked for it (a TTL cache was rejected for
@@ -32,12 +37,13 @@ Every protocol uses the same chain, with a secret type per need:
 
 | Secret type | Asked for by |
 |---|---|
-| `password` | SSH password method (doc 04 §Authentication) |
+| `password` | SSH password sessions (doc 04 §Password sessions) |
 | `key_passphrase` | an encrypted SSH key |
 | `vnc_password` | VNC (doc 08 §VNC) |
 | `rdp_password` | RDP (doc 08 §RDP) |
 
-Storing walks the same list and uses the first source that can; a source
+A corrected password goes back to the source that supplied the old one
+(`replace`, §Saving and deleting). Storing walks the same list and uses the first source that can; a source
 that cannot store answers `Unavailable` and the walk moves on. Only the
 keyring stores.
 
@@ -106,6 +112,15 @@ runs `bw status --nointeraction` without `BW_SESSION` and keeps only the
   `password`. A refused store is shown inline ("Could not store password:
   …") and the session stays saved. No other secret type has a save
   control.
+- **Replace a stale password.** When the keyring supplied an SSH password,
+  the server rejected it, and the user typed one that signed in, the entry
+  is updated. Its item is overwritten in place, so a session renamed since
+  keeps a single entry. An item that was found by session name belongs to
+  another tool and stays as it is: the new password is stored under the
+  session's id, which wins the next lookup. A password is never saved
+  this way when none was saved before, when Bitwarden supplied it, or when
+  authentication fails. A keyring failure is logged and never fails the
+  connect.
 - **Delete with the session.** Deleting a session deletes its keyring
   entries for every secret type. A keyring failure is logged and never
   blocks the delete.
@@ -126,4 +141,7 @@ one entry. The Bitwarden source keys on the session name instead.
   tool under the session's id or name) or Bitwarden answers.
 - Bitwarden is read-only and matches one exact item name, so sessions
   that share a name resolve the same item, whatever host each points at.
-- A secret typed at the prompt is not offered for saving.
+- A secret typed at the prompt is not offered for saving; it only replaces
+  a saved SSH password the server rejected.
+- Deleting a session whose corrected password was stored beside another
+  tool's item removes Wayterm's entry and leaves that item.
