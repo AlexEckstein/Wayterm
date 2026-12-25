@@ -58,7 +58,7 @@ CREATE TABLE sessions (
     host_key_policy TEXT,                 -- NULL = the global setting
 
     -- SSH
-    key_path        TEXT,
+    key_path        TEXT,                 -- as entered; a leading ~/ is the home directory
     tmux_enabled    INTEGER DEFAULT 0,
     tmux_session_name TEXT,               -- bare suffix; the transport prepends 'wayterm-'
     ssh_options     TEXT,                 -- JSON SshOptions

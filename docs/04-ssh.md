@@ -342,6 +342,10 @@ method enables, falling through on failure:
 | `keyboard-interactive` | each `InfoRequest` round goes to the challenge dialog, one field per prompt, masked when `echo` is false, up to 32 rounds |
 | `none` | nothing: authentication fails |
 
+A leading `~/` in `key_path` is resolved against the home directory at
+connect time, for a jump host's key too; the row keeps the path as entered,
+and `~user/` and `$VARS` are not expanded.
+
 The RSA signature hash is negotiated (`best_supported_rsa_hash`), never
 hardcoded.
 

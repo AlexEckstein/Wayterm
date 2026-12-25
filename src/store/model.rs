@@ -1,6 +1,8 @@
 //! The session data model (doc 09). Serde spellings are the database
 //! contract, locked by the tests — changing one is a schema break.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 /// `sessions.type`: `ssh`, `rdp`, `vnc`, `serial`, `local`.
@@ -276,6 +278,15 @@ impl SessionConfig {
 /// row stores the bare suffix).
 pub fn strip_tmux_prefix(name: &str) -> &str {
     name.strip_prefix(TMUX_NAME_PREFIX).unwrap_or(name)
+}
+
+/// A key path with its leading `~/` resolved against `home`; any other
+/// path, `~user/` included, is returned as it is.
+pub fn expand_tilde(path: &str, home: Option<&Path>) -> String {
+    match (path.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
+        _ => path.to_string(),
+    }
 }
 
 /// One `folders` row (doc 09).

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::{ImportReport, Parsed, read_source};
-use crate::store::model::{AuthMethod, SessionConfig, SshOptions};
+use crate::store::model::{AuthMethod, SessionConfig, SshOptions, expand_tilde};
 
 /// `Include` nesting limit.
 const MAX_INCLUDE_DEPTH: usize = 5;
@@ -442,13 +442,6 @@ fn split_args(text: &str) -> Vec<String> {
     args
 }
 
-fn expand_tilde(path: &str, home: Option<&Path>) -> String {
-    match (path.strip_prefix("~/"), home) {
-        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
-        _ => path.to_string(),
-    }
-}
-
 /// Whether an `IdentityFile` path holds an OpenSSH `%` token or `${…}`
 /// variable: neither is expanded, so the file cannot be loaded.
 fn unexpanded(path: &str) -> bool {
@@ -535,13 +528,5 @@ mod tests {
         for (pattern, name, want) in cases {
             assert_eq!(wildcard_match(pattern, name), want, "{pattern} vs {name}");
         }
-    }
-
-    #[test]
-    fn tilde_expands_against_home() {
-        let home = Path::new("/home/u");
-        assert_eq!(expand_tilde("~/.ssh/id", Some(home)), "/home/u/.ssh/id");
-        assert_eq!(expand_tilde("/abs/id", Some(home)), "/abs/id");
-        assert_eq!(expand_tilde("~/.ssh/id", None), "~/.ssh/id");
     }
 }

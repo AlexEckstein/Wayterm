@@ -535,3 +535,19 @@ fn pre_per_type_field_json_round_trips_with_per_type_fields_preserved() {
         "SessionConfig wire format changed — that is a schema break"
     );
 }
+
+#[test]
+fn only_a_leading_home_tilde_expands() {
+    let home = Path::new("/home/u");
+    assert_eq!(expand_tilde("~/.ssh/id", Some(home)), "/home/u/.ssh/id");
+    for kept in [
+        "/abs/id",
+        "~other/.ssh/id",
+        "$HOME/.ssh/id",
+        "keys/~/id",
+        "~",
+    ] {
+        assert_eq!(expand_tilde(kept, Some(home)), kept);
+    }
+    assert_eq!(expand_tilde("~/.ssh/id", None), "~/.ssh/id");
+}
