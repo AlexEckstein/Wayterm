@@ -157,6 +157,17 @@ impl KeyringBackend for FakeKeyring {
         Ok(())
     }
 
+    fn overwrite(&self, attributes: &Attributes, secret: &[u8]) -> Result<usize, String> {
+        self.check()?;
+        let mut items = self.items.lock().unwrap();
+        let matching = items
+            .iter_mut()
+            .filter(|(_, item, _)| matches(item, attributes));
+        Ok(matching
+            .map(|(_, _, stored)| *stored = secret.to_vec())
+            .count())
+    }
+
     fn delete(&self, attributes: &Attributes, session_id: &str) -> Result<usize, String> {
         self.check()?;
         let mut items = self.items.lock().unwrap();
@@ -168,6 +179,14 @@ impl KeyringBackend for FakeKeyring {
 
 const SCHEMA_ATTR: (&str, &str) = ("xdg:schema", "com.alex-eckstein.wayterm.Session");
 const APP_ATTR: (&str, &str) = ("application", "com.alex-eckstein.wayterm");
+
+/// An item another tool made for session "prod-db": no session id.
+const NAME_ONLY_PASSWORD: [(&str, &str); 4] = [
+    SCHEMA_ATTR,
+    APP_ATTR,
+    ("session_name", "prod-db"),
+    ("secret_type", "password"),
+];
 
 fn keyring(fake: &Arc<FakeKeyring>) -> KeyringSource {
     KeyringSource::with_backend("42", "prod-db", Arc::clone(fake) as Arc<dyn KeyringBackend>)
@@ -399,6 +418,69 @@ fn store_writes_one_labelled_item_and_replaces_it() {
     assert_eq!(label, "Wayterm — prod-db (password)");
     assert_eq!(attributes, &store_attributes("42", "prod-db", "password"));
     assert_eq!(stored, b"second");
+}
+
+/// A renamed session's entry still carries the old name: replacing must
+/// not leave the stale entry beside a new one.
+#[test]
+fn replace_overwrites_the_entry_of_a_renamed_session() {
+    let fake = Arc::new(FakeKeyring::default());
+    let source = keyring(&fake);
+    source
+        .store("42", "old-name", "password", &secret(b"stale"))
+        .unwrap();
+    source
+        .store("43", "staging", "password", &secret(b"theirs"))
+        .unwrap();
+    source.replace("42", "password", &secret(b"new")).unwrap();
+    assert_eq!(fake.len(), 2);
+    assert_eq!(&*source.lookup("42", "password").unwrap(), b"new");
+    assert_eq!(&*source.lookup("43", "password").unwrap(), b"theirs");
+}
+
+#[test]
+fn replace_leaves_an_item_found_by_name_and_outranks_it() {
+    let fake = Arc::new(FakeKeyring::default());
+    fake.seed(&NAME_ONLY_PASSWORD, b"theirs");
+    let source = keyring(&fake);
+    source.replace("42", "password", &secret(b"new")).unwrap();
+    assert_eq!(&*source.lookup("42", "password").unwrap(), b"new");
+    let items = fake.items.lock().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].2, b"theirs");
+}
+
+#[test]
+fn a_saved_secret_is_looked_up_without_asking_and_replaced_where_it_was() {
+    let fake = Arc::new(FakeKeyring::default());
+    let prompt = || PromptSource::new(Arc::new(|_, _| Some(secret(b"typed"))));
+    let mgr =
+        CredentialManager::for_session("42", vec![Box::new(keyring(&fake)), Box::new(prompt())]);
+    assert!(mgr.lookup_saved("password").is_none());
+    assert_eq!(&*mgr.ask("password").unwrap(), b"typed");
+
+    // Bitwarden's stays: it is read-only, and nothing moves to the keyring.
+    let mgr = CredentialManager::for_session(
+        "42",
+        vec![
+            Box::new(keyring(&fake)),
+            MockSource::boxed("bitwarden", Some(b"vault")),
+            Box::new(prompt()),
+        ],
+    );
+    let saved = mgr.lookup_saved("password").unwrap();
+    assert_eq!(&*saved.secret, b"vault");
+    assert!(matches!(
+        mgr.replace(&saved, "password", &secret(b"new")),
+        Err(CredentialError::Unavailable(_))
+    ));
+    assert_eq!(fake.len(), 0);
+
+    fake.seed(&NAME_ONLY_PASSWORD, b"stale");
+    let saved = mgr.lookup_saved("password").unwrap();
+    assert_eq!(&*saved.secret, b"stale");
+    mgr.replace(&saved, "password", &secret(b"new")).unwrap();
+    assert_eq!(&*mgr.lookup_saved("password").unwrap().secret, b"new");
 }
 
 #[test]

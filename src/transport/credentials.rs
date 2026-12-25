@@ -38,6 +38,25 @@ pub trait CredentialSource: Send + Sync {
         )))
     }
 
+    /// Whether a lookup asks the user.
+    fn interactive(&self) -> bool {
+        false
+    }
+
+    /// Replace the secret a lookup found here. Sources that cannot store
+    /// report [`CredentialError::Unavailable`].
+    fn replace(
+        &self,
+        _session_id: &str,
+        _secret_type: &str,
+        _secret: &Zeroizing<Vec<u8>>,
+    ) -> Result<(), CredentialError> {
+        Err(CredentialError::Unavailable(format!(
+            "{} cannot replace credentials",
+            self.source_name()
+        )))
+    }
+
     /// Name for diagnostics — never a secret.
     fn source_name(&self) -> &str;
 }
@@ -67,6 +86,10 @@ impl PromptSource {
 impl CredentialSource for PromptSource {
     fn lookup(&self, session_id: &str, secret_type: &str) -> Option<Zeroizing<Vec<u8>>> {
         (self.prompt)(session_id, secret_type)
+    }
+
+    fn interactive(&self) -> bool {
+        true
     }
 
     fn source_name(&self) -> &str {
@@ -141,6 +164,8 @@ trait KeyringBackend: Send + Sync {
     ) -> Result<Option<Zeroizing<Vec<u8>>>, String>;
     /// Create or replace the item with exactly these attributes.
     fn create(&self, label: &str, attributes: &Attributes, secret: &[u8]) -> Result<(), String>;
+    /// Give every matching item a new secret; returns how many there were.
+    fn overwrite(&self, attributes: &Attributes, secret: &[u8]) -> Result<usize, String>;
     /// Delete every matching item that [`serves`] `session_id`; returns
     /// how many there were.
     fn delete(&self, attributes: &Attributes, session_id: &str) -> Result<usize, String>;
@@ -193,6 +218,16 @@ impl KeyringBackend for Oo7Backend {
         Self::run(
             |keyring| async move { keyring.create_item(label, attributes, secret, true).await },
         )
+    }
+
+    fn overwrite(&self, attributes: &Attributes, secret: &[u8]) -> Result<usize, String> {
+        Self::run(|keyring| async move {
+            let items = keyring.search_items(attributes).await?;
+            for item in &items {
+                item.set_secret(secret).await?;
+            }
+            Ok(items.len())
+        })
     }
 
     fn delete(&self, attributes: &Attributes, session_id: &str) -> Result<usize, String> {
@@ -331,6 +366,24 @@ impl CredentialSource for KeyringSource {
                 secret,
             )
             .map_err(CredentialError::StoreError)
+    }
+
+    /// Overwrites in place: a renamed session's entry still carries the old
+    /// name, so storing anew would leave two entries under one id. When the
+    /// lookup hit an item by name, that item is another tool's and stays;
+    /// the new entry wins over it, being keyed on the id.
+    fn replace(
+        &self,
+        session_id: &str,
+        secret_type: &str,
+        secret: &Zeroizing<Vec<u8>>,
+    ) -> Result<(), CredentialError> {
+        let by_id = search_attributes(KeyedBy::Id(session_id), secret_type);
+        match self.backend.overwrite(&by_id, secret) {
+            Ok(0) => self.store(session_id, &self.session_name, secret_type, secret),
+            Ok(_) => Ok(()),
+            Err(reason) => Err(CredentialError::StoreError(reason)),
+        }
     }
 
     fn source_name(&self) -> &str {
@@ -514,6 +567,12 @@ fn kill(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// A secret found without asking the user, and the source that had it.
+pub struct SavedSecret {
+    pub secret: Zeroizing<Vec<u8>>,
+    source: usize,
+}
+
 /// Sources in priority order; the first hit wins.
 pub struct CredentialManager {
     sources: Vec<Box<dyn CredentialSource>>,
@@ -537,6 +596,38 @@ impl CredentialManager {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// The session's secret from the sources that do not ask the user.
+    pub fn lookup_saved(&self, secret_type: &str) -> Option<SavedSecret> {
+        self.sources
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| !source.interactive())
+            .find_map(|(index, source)| {
+                Some(SavedSecret {
+                    secret: source.lookup(&self.session_id, secret_type)?,
+                    source: index,
+                })
+            })
+    }
+
+    /// Ask the user for the session's secret; `None` when they cancelled.
+    pub fn ask(&self, secret_type: &str) -> Option<Zeroizing<Vec<u8>>> {
+        self.sources
+            .iter()
+            .filter(|source| source.interactive())
+            .find_map(|source| source.lookup(&self.session_id, secret_type))
+    }
+
+    /// Replace `saved` with `secret` in the source it came from.
+    pub fn replace(
+        &self,
+        saved: &SavedSecret,
+        secret_type: &str,
+        secret: &Zeroizing<Vec<u8>>,
+    ) -> Result<(), CredentialError> {
+        self.sources[saved.source].replace(&self.session_id, secret_type, secret)
     }
 
     pub fn lookup(&self, session_id: &str, secret_type: &str) -> Option<Zeroizing<Vec<u8>>> {
