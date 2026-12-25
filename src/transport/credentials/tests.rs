@@ -157,11 +157,15 @@ impl KeyringBackend for FakeKeyring {
         Ok(())
     }
 
-    fn delete(&self, attributes: &Attributes, session_id: &str) -> Result<usize, String> {
+    fn delete(
+        &self,
+        attributes: &Attributes,
+        doomed: &dyn Fn(&Attributes) -> bool,
+    ) -> Result<usize, String> {
         self.check()?;
         let mut items = self.items.lock().unwrap();
         let before = items.len();
-        items.retain(|(_, item, _)| !(matches(item, attributes) && serves(item, session_id)));
+        items.retain(|(_, item, _)| !(matches(item, attributes) && doomed(item)));
         Ok(before - items.len())
     }
 }
@@ -447,6 +451,30 @@ fn delete_entry_removes_by_id_then_by_name() {
 
     // Nothing left to delete is not an error.
     assert!(source.delete_entry("42", "password").is_ok());
+}
+
+/// The backend's replace is by equal attributes, the session name included.
+#[test]
+fn storing_after_a_rename_replaces_the_old_entry() {
+    let fake = Arc::new(FakeKeyring::default());
+    let source = keyring(&fake);
+    source
+        .store("42", "prod-db", "password", &secret(b"old"))
+        .unwrap();
+    source
+        .store("42", "prod-db", "key_passphrase", &secret(b"phrase"))
+        .unwrap();
+    source
+        .store("43", "prod-db", "password", &secret(b"theirs"))
+        .unwrap();
+
+    source
+        .store("42", "renamed", "password", &secret(b"new"))
+        .unwrap();
+    assert_eq!(&*source.lookup("42", "password").unwrap(), b"new");
+    assert_eq!(&*source.lookup("42", "key_passphrase").unwrap(), b"phrase");
+    assert_eq!(&*source.lookup("43", "password").unwrap(), b"theirs");
+    assert_eq!(fake.len(), 3);
 }
 
 #[test]

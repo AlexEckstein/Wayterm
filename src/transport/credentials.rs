@@ -141,9 +141,13 @@ trait KeyringBackend: Send + Sync {
     ) -> Result<Option<Zeroizing<Vec<u8>>>, String>;
     /// Create or replace the item with exactly these attributes.
     fn create(&self, label: &str, attributes: &Attributes, secret: &[u8]) -> Result<(), String>;
-    /// Delete every matching item that [`serves`] `session_id`; returns
+    /// Delete every matching item whose attributes `doomed` picks; returns
     /// how many there were.
-    fn delete(&self, attributes: &Attributes, session_id: &str) -> Result<usize, String>;
+    fn delete(
+        &self,
+        attributes: &Attributes,
+        doomed: &dyn Fn(&Attributes) -> bool,
+    ) -> Result<usize, String>;
 }
 
 /// The Secret Service over D-Bus, or the portal-backed file keyring when
@@ -195,11 +199,15 @@ impl KeyringBackend for Oo7Backend {
         )
     }
 
-    fn delete(&self, attributes: &Attributes, session_id: &str) -> Result<usize, String> {
+    fn delete(
+        &self,
+        attributes: &Attributes,
+        doomed: &dyn Fn(&Attributes) -> bool,
+    ) -> Result<usize, String> {
         Self::run(|keyring| async move {
             let mut deleted = 0;
             for item in keyring.search_items(attributes).await? {
-                if serves(&item.attributes().await?, session_id) {
+                if doomed(&item.attributes().await?) {
                     item.delete().await?;
                     deleted += 1;
                 }
@@ -249,15 +257,16 @@ impl KeyringSource {
         if session_id == LIVE_CONNECT_SESSION_ID {
             return Ok(());
         }
+        let served = |item: &Attributes| serves(item, session_id);
         let by_id = search_attributes(KeyedBy::Id(session_id), secret_type);
         let deleted = self
             .backend
-            .delete(&by_id, session_id)
+            .delete(&by_id, &served)
             .map_err(CredentialError::StoreError)?;
         if let (0, Some(name)) = (deleted, self.name_fallback(session_id)) {
             let by_name = search_attributes(KeyedBy::Name(name), secret_type);
             self.backend
-                .delete(&by_name, session_id)
+                .delete(&by_name, &served)
                 .map_err(CredentialError::StoreError)?;
         }
         Ok(())
@@ -330,7 +339,17 @@ impl CredentialSource for KeyringSource {
                 &store_attributes(session_id, session_name, secret_type),
                 secret,
             )
-            .map_err(CredentialError::StoreError)
+            .map_err(CredentialError::StoreError)?;
+        // The backend replaces an item only when every attribute matches,
+        // so one stored under an earlier session name would stay and could
+        // answer the next lookup.
+        self.backend
+            .delete(
+                &search_attributes(KeyedBy::Id(session_id), secret_type),
+                &|item| item.get("session_name").map(String::as_str) != Some(session_name),
+            )
+            .map_err(CredentialError::StoreError)?;
+        Ok(())
     }
 
     fn source_name(&self) -> &str {

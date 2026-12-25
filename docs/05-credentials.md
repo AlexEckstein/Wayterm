@@ -64,7 +64,9 @@ another session's id: sessions may share a name — an import adds a second
 "prod" without asking — and a stored item carries its session's name, so
 without that rule the namesake would be handed the first session's secret,
 and send it to whatever host it points at. Deleting follows the same rule.
-An unreachable keyring is a miss, and the next source answers.
+Storing replaces the session's entry of that type, also one stored before
+the session was renamed. An unreachable keyring is a miss, and the next
+source answers.
 
 ### Bitwarden
 
