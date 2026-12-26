@@ -21,8 +21,12 @@ jobs:
     outputs:
       has_rust: ${{ steps.detect.outputs.has_rust }}
       has_lock: ${{ steps.detect.outputs.has_lock }}
+      lock_changed: ${{ steps.lock.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # a PR's merge commit and its parents, for the Cargo.lock diff
+          fetch-depth: 2
       - name: Which components exist
         id: detect
         run: |
@@ -35,6 +39,17 @@ jobs:
             echo "has_lock=true"  >> "$GITHUB_OUTPUT"
           else
             echo "has_lock=false" >> "$GITHUB_OUTPUT"
+          fi
+      # HEAD is the PR merged into its base, so HEAD^1 is the base. A diff
+      # that fails counts as a change.
+      - name: Whether the PR changes Cargo.lock
+        id: lock
+        if: github.event_name == 'pull_request'
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- Cargo.lock; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true"  >> "$GITHUB_OUTPUT"
           fi
 
   docs:
@@ -231,6 +246,36 @@ jobs:
 
       - name: Tests without default features
         run: cargo test --no-default-features
+
+  # Skipped by `if:`, not a `paths:` filter: a skipped job passes a required
+  # check, a filtered-out workflow leaves it pending.
+  audit-pr:
+    name: Cargo audit (PR)
+    runs-on: ubuntu-latest
+    needs: [detect]
+    if: >-
+      github.event_name == 'pull_request' &&
+      needs.detect.outputs.has_lock == 'true' &&
+      needs.detect.outputs.lock_changed == 'true'
+    permissions:
+      contents: read
+    env:
+      CARGO_AUDIT_VERSION: 0.23.0
+      CARGO_AUDIT_SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fetch cargo-audit
+        run: |
+          name=cargo-audit-x86_64-unknown-linux-musl-v$CARGO_AUDIT_VERSION
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o cargo-audit.tgz \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$CARGO_AUDIT_VERSION/$name.tgz"
+          echo "$CARGO_AUDIT_SHA256  cargo-audit.tgz" | sha256sum -c -
+          tar -xzf cargo-audit.tgz --strip-components=1 "$name/cargo-audit"
+      # Vulnerabilities fail; unmaintained, unsound and yanked crates only warn.
+      - name: Audit Cargo.lock
+        run: |
+          "$RUNNER_TEMP/cargo-audit" audit
 
   audit:
     name: Cargo audit (weekly advisory sweep)

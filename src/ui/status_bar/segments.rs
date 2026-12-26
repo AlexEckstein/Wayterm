@@ -144,7 +144,7 @@ impl Uptime {
     }
 
     pub fn now_secs(&self) -> u64 {
-        self.secs + self.at.elapsed().as_secs()
+        self.secs.saturating_add(self.at.elapsed().as_secs())
     }
 }
 
@@ -549,7 +549,8 @@ pub fn memory_segment(heading: &str, memory: &Memory) -> Option<Segment> {
         return None;
     }
     let used = memory.used();
-    let percent = (used * 100 + memory.total / 2) / memory.total;
+    let total = u128::from(memory.total);
+    let percent = ((u128::from(used) * 100 + total / 2) / total) as u64;
     let swap = if memory.swap_total == 0 {
         "Swap: none".to_string()
     } else {

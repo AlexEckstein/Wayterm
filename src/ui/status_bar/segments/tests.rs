@@ -1,5 +1,7 @@
 //! Unit tests for the display-free segments of the status bar.
 
+use std::time::Duration;
+
 use crate::store::model::SessionType;
 use crate::transport::bandwidth::Rate;
 use crate::transport::disks::{Filesystem, Group, Usage};
@@ -703,4 +705,37 @@ fn a_vnc_tab_to_another_machine_is_marked_in_every_state() {
         ..connected_tab()
     };
     assert_eq!(unencrypted_segment(&home), None);
+}
+
+#[test]
+fn the_largest_figures_a_host_can_send_are_shown() {
+    let uptime = Uptime::measured(u64::MAX);
+    assert_eq!(uptime.boot_clock, "", "before the calendar starts");
+    let earlier = Uptime {
+        at: uptime.at - Duration::from_secs(5),
+        ..uptime
+    };
+    assert_eq!(earlier.now_secs(), u64::MAX);
+    uptime_segment("db", u64::MAX, "");
+
+    let memory = Memory {
+        total: u64::MAX,
+        available: 0,
+        swap_total: u64::MAX,
+        swap_free: u64::MAX,
+    };
+    let segment = memory_segment("db", &memory).unwrap();
+    assert_eq!(segment.text, "RAM 100%");
+
+    let filesystems = ["/", "/home"].map(|mount| Filesystem {
+        usage: Usage {
+            size: u64::MAX,
+            used: u64::MAX,
+            available: u64::MAX,
+        },
+        ..filesystem(mount, 0, 0, 0)
+    });
+    let segment = disk_segment("db", &filesystems, &[]).unwrap();
+    assert_eq!(segment.text, "Disk 16384.0 PB / 16384.0 PB");
+    assert_eq!(format_rate(u64::MAX), "18446744 Tbit/s");
 }

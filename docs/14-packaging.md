@@ -171,9 +171,11 @@ A release goes out like this:
    host (§Limitations); the Arch package's file list and `.PKGINFO` are
    read, and its binary launched under Xvfb on an Arch host; the RPM's
    file list and requirements are read from the `rpm` job's log.
-4. The annotated tag `v<version>` is pushed; a published tag is never
+4. `cargo audit` on the release commit reports no vulnerability: an
+   advisory can be newer than the last CI run.
+5. The annotated tag `v<version>` is pushed; a published tag is never
    moved.
-5. The workflow publishes the Release, the notes get their lead
+6. The workflow publishes the Release, the notes get their lead
    paragraph, and the assets are verified from the published release.
 
 ## Limitations

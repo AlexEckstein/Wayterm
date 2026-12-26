@@ -53,6 +53,8 @@ mod gtk_tests {
     #[ignore = "needs a display; run under xvfb-run"]
     fn widgets() {
         gtk4::init().expect("gtk init");
+        super::dialogs::auth::gtk_tests::server_text_is_plain_wrapped_and_scrolls();
+        super::dialogs::auth::gtk_tests::only_a_servers_dialog_carries_the_note();
         super::dialogs::session::gtk_tests::tmux_group_entry_follows_name_until_user_edits();
         super::dialogs::session::gtk_tests::jump_picker_and_forward_editor();
         super::dialogs::session::gtk_tests::terminal_overrides_prefill_and_follow_the_type();
