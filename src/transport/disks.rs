@@ -16,6 +16,10 @@ const MOUNTS_END: &str = "wayterm-mounts";
 const DF: &str = "wayterm-df:";
 const END: &str = "wayterm-disks:";
 const LATE: &str = "wayterm-disks-late:";
+/// The most entries, and bytes of text in them, that one mount table or one
+/// group's `df` may hold: the host decides when they end.
+const MAX_ENTRIES: usize = 4096;
+const MAX_TEXT: usize = 1024 * 1024;
 
 /// Not storage, or always full: memory-backed, overlays, read-only images
 /// and the desktop's FUSE bridges. The script never runs `df` on them (an
@@ -80,8 +84,9 @@ impl Group {
     }
 }
 
-/// A group whose `df` had not finished when the next round was due, so its
-/// figures are from `last_read` (never, when `None`).
+/// A group whose `df` had not finished when the next round was due, or
+/// printed more than the limits allow, so its figures are from `last_read`
+/// (never, when `None`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Late {
     pub group: Group,
@@ -116,11 +121,12 @@ impl Usage {
     /// `df`'s Use%: used over what a user could fill (the reserved blocks
     /// excluded), rounded up.
     pub fn percent(&self) -> u8 {
-        let usable = self.used + self.available;
+        let used = u128::from(self.used);
+        let usable = used + u128::from(self.available);
         if usable == 0 {
             return 0;
         }
-        self.used.saturating_mul(100).div_ceil(usable).min(100) as u8
+        (used * 100).div_ceil(usable) as u8
     }
 }
 
@@ -129,9 +135,9 @@ impl std::ops::Add for Usage {
 
     fn add(self, other: Usage) -> Usage {
         Usage {
-            size: self.size + other.size,
-            used: self.used + other.used,
-            available: self.available + other.available,
+            size: self.size.saturating_add(other.size),
+            used: self.used.saturating_add(other.used),
+            available: self.available.saturating_add(other.available),
         }
     }
 }
@@ -162,11 +168,14 @@ pub fn pool_usage(filesystems: &[Filesystem], pool: &str) -> Usage {
     let datasets = filesystems
         .iter()
         .filter(|f| f.pool.as_deref() == Some(pool));
-    let (used, available) = datasets.fold((0, 0), |(used, available), f| {
-        (used + f.usage.used, available.max(f.usage.available))
+    let (used, available) = datasets.fold((0u64, 0u64), |(used, available), f| {
+        (
+            used.saturating_add(f.usage.used),
+            available.max(f.usage.available),
+        )
     });
     Usage {
-        size: used + available,
+        size: used.saturating_add(available),
         used,
         available,
     }
@@ -233,11 +242,12 @@ pub fn parse_df(line: &str) -> Option<(String, Usage)> {
         fields.push(&rest[..end]);
         rest = rest[end..].trim_start();
     }
-    let kib = |field: &str| field.parse::<u64>().ok().map(|k| k * 1024);
+    let kib = |field: &str| field.parse::<u64>().ok()?.checked_mul(1024);
+    let available = fields[3].parse::<i64>().ok()?.max(0) as u64;
     let usage = Usage {
         size: kib(fields[1])?,
         used: kib(fields[2])?,
-        available: fields[3].parse::<i64>().ok()?.max(0) as u64 * 1024,
+        available: available.checked_mul(1024)?,
     };
     (!rest.is_empty()).then(|| (rest.to_string(), usage))
 }
@@ -282,12 +292,55 @@ pub fn real_filesystems(
     filesystems
 }
 
+/// A list the host fills, dropped whole once it passes [`MAX_ENTRIES`] or
+/// [`MAX_TEXT`].
+#[derive(Debug)]
+struct Capped<T> {
+    items: Vec<T>,
+    text: usize,
+    overflowed: bool,
+}
+
+impl<T> Default for Capped<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            text: 0,
+            overflowed: false,
+        }
+    }
+}
+
+impl<T> Capped<T> {
+    /// Add `item`, which holds `text` bytes of strings.
+    fn push(&mut self, item: T, text: usize) {
+        if self.overflowed {
+            return;
+        }
+        self.text += text;
+        if self.items.len() == MAX_ENTRIES || self.text > MAX_TEXT {
+            self.items = Vec::new();
+            self.overflowed = true;
+        } else {
+            self.items.push(item);
+        }
+    }
+
+    /// The finished list, `None` if it was dropped, and start the next.
+    fn take(&mut self) -> Option<Vec<T>> {
+        let list = std::mem::take(self);
+        (!list.overflowed).then_some(list.items)
+    }
+}
+
 /// Builds [`Disks`] from the script's lines: the mount table of the last
 /// round, and each group's last finished `df`. The groups' lines may come
-/// interleaved, since their jobs run side by side.
+/// interleaved, since their jobs run side by side. A mount table past the
+/// limits leaves no filesystems until the next; a `df` past them leaves its
+/// group late.
 #[derive(Debug, Default)]
 pub struct Collector {
-    table: Vec<Mount>,
+    table: Capped<Mount>,
     mounts: Vec<Mount>,
     local: GroupReads,
     network: GroupReads,
@@ -295,7 +348,7 @@ pub struct Collector {
 
 #[derive(Debug, Default)]
 struct GroupReads {
-    pending: Vec<Reading>,
+    pending: Capped<Reading>,
     read: Vec<Reading>,
     last_read: Option<Instant>,
     late: bool,
@@ -316,9 +369,11 @@ impl Collector {
     pub fn line(&mut self, line: &str) -> Option<Disks> {
         let line = line.trim_end_matches(['\n', '\r']);
         if let Some(mount) = line.strip_prefix(MOUNT) {
-            self.table.extend(parse_mount(mount));
+            let mount = parse_mount(mount)?;
+            let text = mount.device.len() + mount.path.len() + mount.kind.len();
+            self.table.push(mount, text);
         } else if line.trim() == MOUNTS_END {
-            self.mounts = std::mem::take(&mut self.table);
+            self.mounts = self.table.take().unwrap_or_default();
         } else if let Some(rest) = line.strip_prefix(DF) {
             let (group, df) = rest.split_once(' ')?;
             let (path, usage) = parse_df(df)?;
@@ -328,12 +383,16 @@ impl Collector {
                 path,
                 usage,
             };
-            self.group(Group::parse(group)?).pending.push(reading);
+            let text = reading.device.len() + reading.path.len();
+            self.group(Group::parse(group)?).pending.push(reading, text);
         } else if let Some(group) = line.strip_prefix(END) {
             let reads = self.group(Group::parse(group.trim())?);
-            reads.read = std::mem::take(&mut reads.pending);
-            reads.last_read = Some(Instant::now());
-            reads.late = false;
+            let read = reads.pending.take();
+            reads.late = read.is_none();
+            if let Some(read) = read {
+                reads.read = read;
+                reads.last_read = Some(Instant::now());
+            }
             return Some(self.disks());
         } else if let Some(group) = line.strip_prefix(LATE) {
             self.group(Group::parse(group.trim())?).late = true;
