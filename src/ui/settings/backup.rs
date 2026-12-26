@@ -17,7 +17,7 @@ use crate::transfer::{
     ImportError, ImportReport, ImportSource, Parsed, WarningKind, apply_import, export_json,
     parse_source, read_source,
 };
-use crate::ui::widgets::{confirm, confirm_with, set_margins};
+use crate::ui::widgets::{confirm, confirm_with};
 
 /// Settings row: set once the first-run import offer has been shown.
 pub const IMPORT_OFFERED_KEY: &str = "import_offered";
@@ -117,8 +117,11 @@ fn warning_list(report: &ImportReport) -> gtk4::ScrolledWindow {
         .accepts_tab(false)
         .wrap_mode(gtk4::WrapMode::WordChar)
         .pixels_below_lines(4)
+        .top_margin(6)
+        .bottom_margin(6)
+        .left_margin(6)
+        .right_margin(6)
         .build();
-    set_margins(&text, 6);
     text.buffer().set_text(&warning_lines(report));
     gtk4::ScrolledWindow::builder()
         .child(&text)
@@ -307,7 +310,8 @@ impl Ctx {
                 let dialog = confirm_with(
                     parent.as_ref(),
                     &message,
-                    &detail,
+                    // The title may be cut short, or not shown at all.
+                    &format!("{message}\n\n{detail}"),
                     &list,
                     "Import",
                     on_accept,
