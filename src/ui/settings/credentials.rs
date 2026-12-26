@@ -131,7 +131,7 @@ pub fn page(store: Rc<SessionStore>) -> gtk4::Widget {
     if settings.bitwarden_bin != DEFAULT_BITWARDEN_BIN {
         bin.set_text(&settings.bitwarden_bin);
     }
-    let keyring_status = status_label(keyring_status_text(false));
+    let keyring_status = status_label("Keyring: checking…");
     let bitwarden_status = status_label("Bitwarden: checking…");
     let bitwarden_row = super::row(&[bitwarden_status.upcast_ref()]);
     bitwarden_row.set_visible(settings.bitwarden_enabled);
@@ -205,11 +205,18 @@ fn status_label(text: &str) -> gtk4::Label {
 fn probe_keyring_into(label: &gtk4::Label) {
     let label = label.clone();
     glib::MainContext::default().spawn_local(async move {
-        let available = gtk4::gio::spawn_blocking(probe_keyring)
-            .await
-            .unwrap_or(false);
+        let available = on_runtime_pool(probe_keyring).await;
         label.set_text(keyring_status_text(available));
     });
+}
+
+/// Run `probe` on tokio's blocking pool: the keyring needs a runtime on its
+/// thread, which GLib's pool threads lack.
+async fn on_runtime_pool(probe: impl FnOnce() -> bool + Send + 'static) -> bool {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => runtime.spawn_blocking(probe).await.unwrap_or(false),
+        Err(_) => false,
+    }
 }
 
 /// Run `<bin> status` off the UI thread and show the one-line result.
@@ -280,11 +287,17 @@ mod tests {
         assert_eq!(bitwarden_bin(Some(" /usr/bin/bw ")), "/usr/bin/bw");
     }
 
+    #[tokio::test]
+    async fn the_keyring_probe_runs_inside_the_runtime() {
+        let in_runtime = || tokio::runtime::Handle::try_current().is_ok();
+        assert!(on_runtime_pool(in_runtime).await);
+        assert!(!on_runtime_pool(|| panic!("probe failed")).await);
+    }
+
     #[test]
     fn status_texts() {
         assert_eq!(keyring_status_text(true), "Keyring: available");
         assert_eq!(keyring_status_text(false), "Keyring: unavailable");
-        assert_eq!(keyring_status_text(probe_keyring()), "Keyring: unavailable");
         let detected = |state: Option<&str>| BitwardenStatus::Detected {
             state: state.map(str::to_string),
         };

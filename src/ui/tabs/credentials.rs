@@ -3,6 +3,7 @@
 //! display-free, in `transport::credentials`.
 
 use crate::store::SessionStore;
+use crate::transport::auth::Identities;
 use crate::transport::credentials::{
     CredentialManager, KeyringSource, PromptSource, credential_sources, prompt_instructions,
     prompt_source,
@@ -11,7 +12,8 @@ use crate::ui::dialogs::auth::{self, ChallengePrompt};
 use crate::ui::settings::credentials::CredentialSettings;
 
 /// Keyring first, then Bitwarden when enabled, then a one-field challenge
-/// dialog (doc 05), for saved session `session_id`. The
+/// dialog (doc 05), for saved session `session_id`, which may also sign in
+/// with the user's agent and default keys (doc 04 §Keys and agents). The
 /// settings come from `store`; without one (a page opened with no store)
 /// Bitwarden stays off.
 // used by ui::tabs::vnc, ui::tabs::rdp and ui::panels::session_tree
@@ -37,6 +39,7 @@ pub(crate) fn credential_manager(
             Box::new(prompt),
         ),
     )
+    .with_identities(Identities::from_env())
 }
 
 /// The challenge dialog with one masked field.
@@ -72,5 +75,12 @@ mod tests {
                 .contains(r#"["keyring", "bitwarden", "prompt"]"#)
         );
         assert!(debug(credential_manager(42, "prod", None)).contains(r#"["keyring", "prompt"]"#));
+    }
+
+    /// Names the paths only; nothing is opened.
+    #[test]
+    fn the_manager_may_use_the_users_default_keys() {
+        let identities = format!("{:?}", credential_manager(42, "prod", None).identities());
+        assert!(identities.contains(".ssh/id_ed25519"), "{identities}");
     }
 }

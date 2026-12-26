@@ -32,22 +32,21 @@
 //! 2. the full chain then reaches `Success`.
 //!
 //! `Failed::methods_remaining` is the lever: it lists exactly the methods the
-//! chain never ATTEMPTED, so a method's absence from that list proves it was
-//! tried and failed. That makes per-method rejection assertable without adding
-//! a hook to the chain, and it is why the "wrong password / wrong key" cases
-//! assert an EMPTY list: every method was attempted and every one failed.
+//! session does not USE, so a method absent from that list was used and did
+//! not sign in. With valid credentials, as in the rejection cases, that is
+//! the server's doing; the "wrong password / wrong key" cases assert an
+//! EMPTY list: every method failed.
 
 mod common;
 
 use std::sync::{Arc, Mutex};
 
-use zeroize::Zeroizing;
-
-use common::connect_raw_to;
+use common::{connect_raw_to, password_creds};
 use wayterm::transport::auth::{
     AuthConfig, AuthMethodKind, AuthOutcome, ChallengePrompt, ChallengeResponder,
     authenticate_chain,
 };
+use wayterm::transport::credentials::CredentialManager;
 
 const MODE_PASSWORD: &str = "password-only";
 const MODE_KBD_INTERACTIVE: &str = "kbd-interactive-only";
@@ -135,18 +134,21 @@ fn password_responder(answer: &str, seen: Option<Arc<Mutex<Vec<String>>>>) -> Ch
     })
 }
 
-fn auth_config(
+/// `creds` answers the password lookup when `try_password` is set.
+fn auth_config<'a>(
+    creds: &'a CredentialManager,
     key_path: Option<&str>,
-    password: Option<&str>,
+    try_password: bool,
     try_agent: bool,
     try_keyboard_interactive: bool,
     challenge_responder: Option<ChallengeResponder>,
-) -> AuthConfig {
+) -> AuthConfig<'a> {
     AuthConfig {
+        credentials: creds,
         key_path: key_path.map(str::to_string),
         key_passphrase: None,
-        password: password.map(|p| Zeroizing::new(p.as_bytes().to_vec())),
         try_agent,
+        try_password,
         try_keyboard_interactive,
         challenge_responder,
     }
@@ -173,7 +175,7 @@ fn assert_failed(
             assert_eq!(
                 methods_remaining, expected,
                 "{context}: methods_remaining mismatch (this list is exactly the \
-                 methods the chain never attempted)"
+                 methods the session does not use)"
             );
             (reason, methods_remaining)
         }
@@ -215,7 +217,8 @@ async fn password_only_rejects_key_even_when_installed() {
     };
 
     let mut handle = connect_raw_to(&f.host, f.port).await;
-    let config = auth_config(Some(&f.key_path), None, false, false, None);
+    let creds = CredentialManager::new(vec![]);
+    let config = auth_config(&creds, Some(&f.key_path), false, false, false, None);
 
     let outcome = authenticate_chain(&mut handle, &f.user, &config)
         .await
@@ -257,9 +260,11 @@ async fn password_only_chain_falls_through_to_password() {
     };
 
     let mut handle = connect_raw_to(&f.host, f.port).await;
+    let creds = password_creds(&f.password);
     let config = auth_config(
+        &creds,
         Some(&f.key_path),
-        Some(&f.password),
+        true,
         false,
         true,
         Some(password_responder(&f.password, None)),
@@ -288,9 +293,11 @@ async fn password_only_wrong_password_fails_cleanly_after_one_retry() {
 
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut handle = connect_raw_to(&f.host, f.port).await;
+    let creds = password_creds("definitely-wrong-password");
     let config = auth_config(
+        &creds,
         Some(&f.key_path),
-        Some("definitely-wrong-password"),
+        true,
         true,
         true,
         Some(password_responder(
@@ -325,7 +332,7 @@ async fn password_only_wrong_password_fails_cleanly_after_one_retry() {
 // ---------------------------------------------------------------------------
 
 /// Server gate: the password is CORRECT and the server still refuses it
-/// (`PasswordAuthentication no`). `KeyboardInteractive` is absent from
+/// (`PasswordAuthentication no`). `KeyboardInteractive` is in
 /// `methods_remaining` precisely because it was not attempted here — it is the
 /// next link, which the next test proves succeeds.
 #[tokio::test]
@@ -338,9 +345,11 @@ async fn kbd_interactive_only_rejects_password_even_when_correct() {
     };
 
     let mut handle = connect_raw_to(&f.host, f.port).await;
+    let creds = password_creds(&f.password);
     let config = auth_config(
+        &creds,
         None,
-        Some(&f.password),
+        true,
         false,
         false,
         Some(password_responder(&f.password, None)),
@@ -352,7 +361,7 @@ async fn kbd_interactive_only_rejects_password_even_when_correct() {
 
     // PublicKey is in the list because no key is configured here — it is the
     // one method that genuinely was never attempted. Password's ABSENCE is the
-    // assertion: it was attempted, and the server refused it anyway.
+    // assertion: the session uses it, and the server does not take it.
     let (reason, _) = assert_failed(
         outcome,
         "password attempt against a keyboard-interactive-only server",
@@ -369,11 +378,11 @@ async fn kbd_interactive_only_rejects_password_even_when_correct() {
 }
 
 /// Proves the final link (agent → key → password → keyboard-interactive)
-/// actually engages: key rejected, password rejected, then the PAM challenge
-/// round is answered by the challenge closure and auth completes. Nothing but
-/// keyboard-interactive can succeed on this server, so `Success` is
-/// keyboard-interactive; the prompt log additionally proves the closure
-/// answered a SERVER-SENT challenge rather than only the synthetic retry.
+/// actually engages: the key is rejected, the server does not offer the
+/// password method, and the PAM challenge round completes authentication.
+/// Nothing but keyboard-interactive can succeed on this server, so `Success`
+/// is keyboard-interactive; the empty prompt log proves the looked-up
+/// password answered the challenge, with no "Password (retry)" before it.
 #[tokio::test]
 async fn kbd_interactive_only_chain_reaches_keyboard_interactive() {
     let Some(f) = gate(
@@ -385,9 +394,11 @@ async fn kbd_interactive_only_chain_reaches_keyboard_interactive() {
 
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut handle = connect_raw_to(&f.host, f.port).await;
+    let creds = password_creds(&f.password);
     let config = auth_config(
+        &creds,
         Some(&f.key_path),
-        Some(&f.password),
+        true,
         false,
         true,
         Some(password_responder(&f.password, Some(Arc::clone(&seen)))),
@@ -404,9 +415,8 @@ async fn kbd_interactive_only_chain_reaches_keyboard_interactive() {
 
     let prompts = seen.lock().expect("prompt log poisoned").clone();
     assert!(
-        prompts.iter().any(|p| !p.contains("retry")),
-        "expected the closure to answer a server-sent keyboard-interactive \
-         challenge (PAM), saw only: {prompts:?}"
+        prompts.is_empty(),
+        "the looked-up password answers the PAM round, yet the user was asked: {prompts:?}"
     );
 }
 
@@ -414,9 +424,9 @@ async fn kbd_interactive_only_chain_reaches_keyboard_interactive() {
 // Mode (c): key-only — nothing but publickey is acceptable.
 // ---------------------------------------------------------------------------
 
-/// Server gate: BOTH of the trailing links are configured and attempted, yet
-/// neither is in `methods_remaining`, so the failure can only mean "attempted
-/// and rejected by the server". The chain must not skip them silently.
+/// Server gate: BOTH of the trailing links are configured, yet neither is in
+/// `methods_remaining`; their credentials are valid, so the failure means "the
+/// server does not take them".
 #[tokio::test]
 async fn key_only_rejects_password_and_keyboard_interactive() {
     let Some(f) = gate(
@@ -427,9 +437,11 @@ async fn key_only_rejects_password_and_keyboard_interactive() {
     };
 
     let mut handle = connect_raw_to(&f.host, f.port).await;
+    let creds = password_creds(&f.password);
     let config = auth_config(
+        &creds,
         None,
-        Some(&f.password),
+        true,
         false,
         true,
         Some(password_responder(&f.password, None)),
@@ -454,9 +466,11 @@ async fn key_only_chain_succeeds_with_key() {
     };
 
     let mut handle = connect_raw_to(&f.host, f.port).await;
+    let creds = password_creds(&f.password);
     let config = auth_config(
+        &creds,
         Some(&f.key_path),
-        Some(&f.password),
+        true,
         false,
         true,
         Some(password_responder(&f.password, None)),
@@ -482,9 +496,11 @@ async fn key_only_wrong_key_path_reports_failed_cleanly() {
     };
 
     let mut handle = connect_raw_to(&f.host, f.port).await;
+    let creds = password_creds(&f.password);
     let config = auth_config(
+        &creds,
         Some(WRONG_KEY_PATH),
-        Some(&f.password),
+        true,
         true,
         true,
         Some(password_responder(&f.password, None)),
