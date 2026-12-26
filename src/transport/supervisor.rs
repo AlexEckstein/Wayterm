@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use russh::client::{self, Config, Handle};
-use russh::{Preferred, compression};
+use russh::{Preferred, compression, kex};
 
 use crate::store::model::{SessionHostKey, SshOptions};
 use crate::transport::auth::ChallengeResponder;
@@ -256,26 +256,36 @@ impl Keepalive {
 const COMPRESSED: &[compression::Name] = &[compression::ZLIB_LEGACY, compression::NONE];
 const UNCOMPRESSED: &[compression::Name] = &[compression::NONE];
 
+/// russh's key exchanges with DH groups 16 and 18 put back ahead of the
+/// weaker group 14 (doc 04 §Key exchange).
+fn key_exchanges() -> Vec<kex::Name> {
+    let mut offer = Preferred::DEFAULT.kex.to_vec();
+    let group14 = offer.iter().position(|name| *name == kex::DH_G14_SHA256);
+    let at = group14.unwrap_or(offer.len());
+    offer.splice(at..at, [kex::DH_G16_SHA512, kex::DH_G18_SHA512]);
+    offer
+}
+
 /// The russh client config for one dial to `params`, direct or through a
-/// jump host: the hop's keepalives and compression offer, and the host-key
-/// algorithms in the order its known_hosts entries ask for (doc 04 §Host
-/// key verification).
+/// jump host: the hop's keepalives and compression offer, the key
+/// exchanges, and the host-key algorithms in the order its known_hosts
+/// entries ask for (doc 04 §Host key verification).
 pub(crate) fn client_config(params: &ConnectParams, auth: &HopAuth) -> Arc<Config> {
     let compression = if auth.compression {
         COMPRESSED
     } else {
         UNCOMPRESSED
     };
-    Arc::new(Config {
-        keepalive_interval: auth.keepalive.interval,
-        keepalive_max: auth.keepalive.max,
-        preferred: Preferred {
-            key: auth.verifier.key_preference(&params.host, params.port),
-            compression: compression.into(),
-            ..Preferred::default()
-        },
-        ..Config::default()
-    })
+    let mut config = Config::default();
+    config.keepalive_interval = auth.keepalive.interval;
+    config.keepalive_max = auth.keepalive.max;
+    config.preferred = Preferred {
+        kex: key_exchanges().into(),
+        key: auth.verifier.key_preference(&params.host, params.port),
+        compression: compression.into(),
+        ..Preferred::default()
+    };
+    Arc::new(config)
 }
 
 impl ConnectionSupervisor<SshConnection> {

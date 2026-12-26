@@ -107,6 +107,8 @@ Highlights:
   compressing session uncompressed. The measured saving is over 50% on
   repeated lines, at most 5% when the server declined, and absent for a
   session that never offered compression (`tests/compression.rs`).
+- **Key exchange:** an in-process russh server that speaks only DH group
+  16, or only group 18, still connects (`tests/key_exchange.rs`).
 - **Jumped sessions:** an in-process russh server playing both hops: a
   target dialed by `dial_with_jump` survives the supervisor's release
   poll, and dropping it releases the bastion (`tests/jump_bastion.rs`).

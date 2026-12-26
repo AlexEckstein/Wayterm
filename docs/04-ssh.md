@@ -125,6 +125,16 @@ The status bar shows it for the current tab (doc 03 §Status bar). It
 covers the whole connection, so the SFTP sidebar's transfers and the
 forwards count into the terminal tab's figure.
 
+## Key exchange
+
+A dial offers russh's default key exchanges, in russh's order, plus
+`diffie-hellman-group16-sha512` and `diffie-hellman-group18-sha512` just
+before `diffie-hellman-group14-sha256` (`key_exchanges`). russh stopped
+offering groups 15 to 18 because of what they cost a server, not because
+they are weak, and OpenSSH's client still offers 16 and 18. Without them a
+server that speaks nothing else could not be reached, and one whose only
+other choice is group 14 would fall back to that weaker group.
+
 ## Server figures
 
 While an SSH tab is the one shown and connected (doc 03 §Status bar),
@@ -283,6 +293,10 @@ was cancelled or superseded. The prompt never touches the store, which is
 main-thread only. On a jumped connection each hop has its own row's set,
 so a key accepted on the jump hop is saved to the jump session and one on
 the target to the target.
+
+A later rekey asks nothing: russh ends the connection if the server then
+presents any key but the one accepted at first
+(`Handler::check_server_key_rekey`, left at its default).
 
 russh's own `check_known_hosts_path` is not used: it compares the
 presented key only with recorded keys of its type, so a known host showing
@@ -532,6 +546,11 @@ same rule editor, so both accept exactly the same input.
 - **russh 0.66:** `AuthResult::Failure` and the keyboard-interactive
   `Failure` carry `remaining_methods` and `partial_success`. A failure
   that lists no method ends the session.
+- **russh 0.67:** `client::Config` and `server::Config` are
+  `#[non_exhaustive]`, so they are built from `default()` field by field.
+  Channels a server opens are refused by default; Wayterm accepts none.
+  The receive window refills as a channel is read, so every channel opened
+  must be read or dropped.
 - **russh 0.65:** `known_hosts::learn_known_hosts_path` appends an entry
   (lookups are Wayterm's own, §Host key verification), and
   `Preferred::DEFAULT.key` is the host-key algorithm list that
