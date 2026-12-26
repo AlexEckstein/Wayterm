@@ -219,3 +219,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CutStream<S> {
         self.inner.is_write_vectored()
     }
 }
+
+#[cfg(test)]
+mod tests;
