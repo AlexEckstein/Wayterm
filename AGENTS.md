@@ -109,6 +109,7 @@ Do not disable or bypass checks to get green. Do not push with
 ## Repository layout
 
 ```
+SECURITY.md      ← supported versions, private vulnerability reporting
 docs/            ← design docs 01–16, one per feature (doc 01 is the map)
 src/terminal/    ← TerminalBackend, VteBackend, GhosttyBackend, FakeBackend (doc 02)
 src/transport/   ← Transport, SSHTransport, SshConnection, supervisor, auth,
