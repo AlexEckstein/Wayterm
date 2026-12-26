@@ -63,14 +63,6 @@ jobs:
   appimage:
     runs-on: ubuntu-latest
     needs: [deb]
-    env:
-      # pkg2appimage publishes only a `continuous` tag. The asset name
-      # carries the commit, but an asset can be replaced under its name, so
-      # the checksum is what pins the tool.
-      PKG2APPIMAGE_URL: https://github.com/AppImageCommunity/pkg2appimage/releases/download/continuous/pkg2appimage-1eceb30-x86_64.AppImage
-      PKG2APPIMAGE_SHA256: 6f74ec26ba14d2d8f1857d150704f9d585dae30b1ca30ce46f375c157b71d07d
-      # No FUSE on the runner.
-      APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -84,31 +76,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            imagemagick desktop-file-utils file wget binutils
+            imagemagick desktop-file-utils file binutils
 
-      - name: Fetch pkg2appimage
-        run: |
-          curl -fsSL -o pkg2appimage "$PKG2APPIMAGE_URL"
-          echo "$PKG2APPIMAGE_SHA256  pkg2appimage" | sha256sum -c -
-          chmod +x pkg2appimage
-
-      # pkg2appimage exports LD_LIBRARY_PATH for its own older libraries,
-      # and the host's glib-compile-schemas cannot load against them.
       - name: Build AppImage
-        run: |
-          rm -rf wayterm out
-          shim="$RUNNER_TEMP/shim"
-          mkdir -p "$shim"
-          printf '#!/bin/sh\nexec env -u LD_LIBRARY_PATH /usr/bin/glib-compile-schemas "$@"\n' \
-            > "$shim/glib-compile-schemas"
-          chmod +x "$shim/glib-compile-schemas"
-          PATH="$shim:$PATH" WAYTERM_DEB="$(readlink -f dist/*.deb)" \
-            ./pkg2appimage packaging/appimage/wayterm.yml
+        run: packaging/appimage/build.sh dist/*.deb
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: appimage
-          path: out/*.AppImage
+          path: target/appimage/out/*.AppImage
           if-no-files-found: error
           overwrite: true
 

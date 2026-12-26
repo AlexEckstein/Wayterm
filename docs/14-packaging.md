@@ -74,18 +74,32 @@ adds nothing to the package's `Depends`.
 
 ### AppImage
 
-`packaging/appimage/wayterm.yml` is a pkg2appimage recipe built from the
-`.deb`: pkg2appimage resolves the runtime libraries (GTK 4, VTE) from the
-Ubuntu resolute (26.04) archive, the release the `.deb` is built on, and
-the recipe copies the desktop file and the 256 px icon to the AppImage
-root. It also removes the bundled `libGLESv2`: that library must match the
-host's `libGLdispatch`, which the image leaves out like the rest of
-libglvnd, and a mismatched pair crashes GTK at startup. The host's copy is
-used instead.
+`packaging/appimage/build.sh` builds it from the `.deb`, on the Ubuntu
+release the `.deb` was built on, and puts it in `target/appimage/out/`:
+
+- pkg2appimage and `AppRun`, the image's entry point, are pinned by
+  checksum in the script and checked before use.
+- `apt-get` resolves and downloads the runtime libraries (GTK 4, VTE and
+  their dependencies) from the running release's archive, with its
+  `-updates` and `-security` suites. It checks the archive's signature
+  against the Ubuntu keyring and every package against the signed index.
+  It runs in a private state directory, needs no root, and leaves out the
+  packages an AppImage takes from its host, which pkg2appimage lists.
+- pkg2appimage gets those files and nothing else: its downloads go
+  through a `wget` stand-in that hands it the checked `AppRun` and
+  refuses any other URL. The list of libraries to leave out is the one
+  inside the pinned tool.
+
+An input that is missing or does not match fails the build.
+
+The recipe, `packaging/appimage/wayterm.yml`, copies the desktop file and
+the 256 px icon to the AppImage root. It also removes the bundled
+`libGLESv2`: that library must match the host's `libGLdispatch`, which the
+image leaves out like the rest of libglvnd, and a mismatched pair crashes
+GTK at startup. The host's copy is used instead.
 
 ```sh
-WAYTERM_DEB=$PWD/target/debian/wayterm_<ver>_amd64.deb \
-  ./pkg2appimage packaging/appimage/wayterm.yml
+packaging/appimage/build.sh target/debian/wayterm_<ver>_amd64.deb
 ```
 
 ### Arch package
@@ -147,7 +161,7 @@ file transfers). Inside the sandbox the keyring source uses the portal
 `.deb` with `cargo-deb` on `ubuntu-latest` (Ubuntu 26.04, as CI uses),
 where `build.rs` downloads the pinned Zig and builds libghostty-vt for a
 baseline CPU (doc 02 §libghostty-vt pin),
-builds the AppImage from it with a pkg2appimage pinned by checksum,
+builds the AppImage from it out of verified inputs (§AppImage),
 builds the Arch package with `makepkg` in an `archlinux:latest`
 container and the RPM with `rpmbuild` in a `fedora:latest` one, and
 attaches all four to the GitHub Release for that tag. A manual run (`workflow_dispatch`) builds the artifacts without releasing. The
@@ -202,6 +216,9 @@ A release goes out like this:
   the image's name carries it), so it does not run on Ubuntu 24.04 or
   Debian 13. The `.deb` uses the system's libraries and needs only
   what its `Depends` names (libc6 2.39 at 0.1.0).
-- The recipe names its archive (`resolute`) while the workflow follows
-  `ubuntu-latest`: when GitHub moves `ubuntu-latest` to a newer Ubuntu,
-  the recipe must move with it.
+- `AppRun` and pkg2appimage are published only under `continuous` tags.
+  When upstream replaces or removes either file, the AppImage job fails
+  until its checksum, or its address, is reviewed and updated.
+- The bundled libraries are the archive's versions on the day of the
+  build, so two builds of one commit can differ, and a security fix in one
+  of them reaches AppImage users only with the next release.
