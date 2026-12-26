@@ -10,7 +10,7 @@ use russh::keys::PublicKey;
 use russh::keys::ssh_key::LineEnding;
 use russh::server::{self, Auth, PublicKeyOffer, Response, VerifiedPublicKey};
 
-use super::identities::tests::{random_key, serve_agent};
+use super::identities::tests::{random_key, random_rsa_key, serve_agent};
 use super::*;
 use crate::store::model::HostKeyPolicy;
 use crate::transport::connection::{AuthMethod, SshConnection};
@@ -81,6 +81,13 @@ struct Script {
     /// Stop offering a method once it has rejected something.
     drops_rejected: bool,
     accepts_key: Option<PublicKey>,
+    /// The hash an accepted RSA key must be offered with.
+    rsa_hash: Option<HashAlg>,
+    /// What `server-sig-algs` says of RSA; by default it is not sent.
+    rsa_sig_algs: Option<Vec<Option<HashAlg>>>,
+    /// Sent with every round.
+    name: &'static str,
+    instructions: &'static str,
     rounds: Vec<Round>,
     /// Ask again within the exchange instead of failing it.
     repeats_round: bool,
@@ -115,8 +122,8 @@ impl Server {
             .map(|(prompt, echo)| ((*prompt).into(), *echo))
             .collect();
         Auth::Partial {
-            name: "".into(),
-            instructions: "".into(),
+            name: self.script.name.into(),
+            instructions: self.script.instructions.into(),
             prompts: prompts.into(),
         }
     }
@@ -147,9 +154,15 @@ impl server::Handler for Server {
         _: &str,
         offer: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        self.log("key");
+        self.log(match offer.algorithm {
+            Algorithm::Rsa { .. } => offer.algorithm.as_str(),
+            _ => "key",
+        });
         let accepted = self.script.accepts_key.as_ref();
-        if accepted.is_some_and(|key| key.key_data() == offer.public_key.key_data()) {
+        let wrong_hash =
+            matches!(offer.algorithm, Algorithm::Rsa { hash } if *hash != self.script.rsa_hash);
+        if !wrong_hash && accepted.is_some_and(|key| key.key_data() == offer.public_key.key_data())
+        {
             return Ok(Auth::Accept);
         }
         Ok(self.reject(KEY))
@@ -199,6 +212,21 @@ async fn connect(script: Script, log: &Log) -> SshConnection {
     config.methods = MethodSet::from(&script.offers[..]);
     config.auth_rejection_time = std::time::Duration::ZERO;
     config.keys = vec![random_key()];
+    // russh sends its key preference as `server-sig-algs`, to a client that
+    // asks for the extension.
+    let mut client_config = russh::client::Config::default();
+    match &script.rsa_sig_algs {
+        Some(hashes) => {
+            let rsa = hashes.iter().map(|hash| Algorithm::Rsa { hash: *hash });
+            config.preferred.key = [Algorithm::Ed25519].into_iter().chain(rsa).collect();
+        }
+        None => {
+            let kex = client_config.preferred.kex.iter().copied();
+            client_config.preferred.kex = kex
+                .filter(|name| *name != russh::kex::EXTENSION_SUPPORT_AS_CLIENT)
+                .collect();
+        }
+    }
     let config = Arc::new(config);
     let handler = Server {
         offers: MethodSet::from(&script.offers[..]),
@@ -215,7 +243,7 @@ async fn connect(script: Script, log: &Log) -> SshConnection {
     let accept = Arc::new(|_: &_| HostKeyDecision::Accept);
     let verifier = HostKeyVerifier::new(HostKeyPolicy::Off, accept, None);
     let client = AppClientHandler::new("server.test".into(), 22, verifier);
-    let handle = russh::client::connect_stream(Default::default(), ours, client)
+    let handle = russh::client::connect_stream(Arc::new(client_config), ours, client)
         .await
         .expect("connect to the in-process server");
     SshConnection::new(handle, "server.test".into(), 22, "user".into())
@@ -237,11 +265,14 @@ struct Attempt {
     dialogs: Vec<Option<&'static str>>,
     kbd_session: bool,
     agent_session: bool,
+    /// The key file of a key session.
+    key_path: Option<PathBuf>,
 }
 
 impl Attempt {
     /// The result, and the log: `password x`, `key` and `kbd [x]` as the
-    /// server got them, `prompt` and `dialog <text>` as the user did.
+    /// server got them, `prompt` and `dialog <text>` as the user did, the
+    /// latter `own dialog <text>` when it is not the server that asks.
     async fn run(self) -> (Result<(), TransportError>, Vec<String>) {
         let log = Log::default();
         let conn = connect(self.script, &log).await;
@@ -257,19 +288,35 @@ impl Attempt {
         let creds = manager(sources).with_identities(self.identities);
 
         let (answers, shown) = (Mutex::new(VecDeque::from(self.dialogs)), Arc::clone(&log));
-        let responder: ChallengeResponder = Arc::new(move |prompts| {
-            let texts: Vec<&str> = prompts.iter().map(|p| p.prompt.trim()).collect();
+        let responder: ChallengeResponder = Arc::new(move |challenge| {
+            let (dialog, name) = match &challenge.asker {
+                Asker::Wayterm => ("own dialog", None),
+                Asker::Server { name } => ("dialog", name.as_deref()),
+            };
+            let prompts = challenge.prompts.iter().map(|p| p.prompt.trim());
+            let texts: Vec<&str> = name
+                .into_iter()
+                .chain(challenge.instructions.as_deref())
+                .chain(prompts)
+                .collect();
             let text = texts.join(" + ");
-            shown.lock().unwrap().push(format!("dialog {text}"));
+            shown.lock().unwrap().push(format!("{dialog} {text}"));
             let answer = answers.lock().unwrap().pop_front();
             answer
                 .unwrap_or_else(|| panic!("unexpected dialog: {text}"))
-                .map(|answers| answers.split('|').map(str::to_string).collect())
+                .map(|answers| {
+                    let own = |answer: &str| Zeroizing::new(answer.to_string());
+                    answers.split('|').map(own).collect()
+                })
         });
 
-        let method = match (self.kbd_session, self.agent_session) {
-            (true, _) => AuthMethod::KeyboardInteractive,
-            (_, true) => AuthMethod::Agent,
+        let method = match (self.kbd_session, self.agent_session, self.key_path) {
+            (true, ..) => AuthMethod::KeyboardInteractive,
+            (_, true, _) => AuthMethod::Agent,
+            (.., Some(path)) => AuthMethod::Key {
+                path: path.to_str().unwrap().into(),
+                passphrase: None,
+            },
             _ => AuthMethod::Password(String::new()),
         };
         let result = conn.authenticate(&method, &creds, Some(responder)).await;
@@ -421,7 +468,7 @@ async fn a_rejected_password_is_not_sent_again() {
         result.unwrap();
         let mut expected = vec!["password stale"];
         if !drops_rejected {
-            expected.extend(["dialog Password (retry):", "password typo"]);
+            expected.extend(["own dialog Password (retry):", "password typo"]);
         }
         expected.extend(["dialog Password:", "kbd [right]"]);
         assert_eq!(log, expected);
@@ -471,6 +518,78 @@ async fn a_keyboard_interactive_session_asks_the_user() {
     .await;
     result.unwrap();
     assert_eq!(log, ["dialog Password:", "kbd [right]"]);
+}
+
+#[tokio::test]
+async fn a_round_shows_the_servers_name_and_instructions() {
+    let (result, log) = Attempt {
+        script: Script {
+            offers: vec![KBD],
+            name: "Example\u{1b} 2FA",
+            instructions: "Open the app.\r\n",
+            rounds: vec![ask("Code\u{202e}: ", "123456")],
+            ..Script::default()
+        },
+        dialogs: vec![Some("123456")],
+        kbd_session: true,
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(
+        log,
+        ["dialog Example 2FA + Open the app. + Code:", "kbd [123456]"]
+    );
+}
+
+#[tokio::test]
+async fn too_many_prompts_fail_the_method_without_a_dialog() {
+    for kbd_session in [false, true] {
+        let (result, log) = Attempt {
+            script: Script {
+                offers: vec![KBD],
+                rounds: vec![(vec![("Password: ", false); 17], vec![])],
+                ..Script::default()
+            },
+            sources: vec![Box::new(keyring(&keyring_with(b"right")))],
+            kbd_session,
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        let reason = failure(result);
+        assert!(reason.contains("17 prompts"), "{reason}");
+        assert!(log.is_empty(), "{log:?}");
+    }
+}
+
+/// Whether the saved password answers is decided on the prompt as sent.
+#[tokio::test]
+async fn cleaning_a_prompt_does_not_change_who_answers_it() {
+    let hidden_code: &str =
+        Box::leak(format!("Password{0} and one-time code{0}:", " .".repeat(1000)).into_boxed_str());
+    for (prompt, automatic) in [
+        ("\u{1b}Password:\u{7} ", true),
+        ("Welcome.\r\nPassword: ", true),
+        (hidden_code, false),
+        ("New\u{1b}password: ", false),
+    ] {
+        let (result, log) = Attempt {
+            script: Script {
+                offers: vec![KBD],
+                rounds: vec![ask(prompt, "right")],
+                ..Script::default()
+            },
+            sources: vec![Box::new(keyring(&keyring_with(b"right")))],
+            dialogs: vec![Some("right")],
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        result.unwrap();
+        assert_eq!(log.len() == 1, automatic, "{log:?}");
+    }
 }
 
 /// The credential prompt takes the round, so its keyring hint shows; no
@@ -536,7 +655,7 @@ async fn a_corrected_password_replaces_the_saved_one() {
         log,
         [
             "password stale",
-            "dialog Password (retry):",
+            "own dialog Password (retry):",
             "password right"
         ]
     );
@@ -935,4 +1054,144 @@ async fn an_agent_session_without_an_agent_says_so() {
         log.is_empty(),
         "key files are not the agent method: {log:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// RSA signatures (doc 04 §RSA signatures)
+// ---------------------------------------------------------------------------
+
+const SHA256: Option<HashAlg> = Some(HashAlg::Sha256);
+const SHA512: Option<HashAlg> = Some(HashAlg::Sha512);
+
+/// A server that takes `key` signed with `hash`.
+fn rsa_server(
+    key: &PrivateKey,
+    hash: Option<HashAlg>,
+    sig_algs: Option<Vec<Option<HashAlg>>>,
+) -> Script {
+    Script {
+        offers: vec![KEY],
+        accepts_key: Some(key.public_key().clone()),
+        rsa_hash: hash,
+        rsa_sig_algs: sig_algs,
+        ..Script::default()
+    }
+}
+
+/// A key session and an agent session with the one RSA key.
+async fn sign_in_with_rsa(
+    key: &PrivateKey,
+    script: Script,
+) -> [(Result<(), TransportError>, Vec<String>); 2] {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("key");
+    key.write_openssh_file(&path, LineEnding::LF).unwrap();
+    let key_session = Attempt {
+        script: script.clone(),
+        key_path: Some(path),
+        ..Attempt::default()
+    };
+    let agent_session = Attempt {
+        script,
+        identities: identities(dir.path(), vec![key.clone()], &[]),
+        agent_session: true,
+        ..Attempt::default()
+    };
+    [key_session.run().await, agent_session.run().await]
+}
+
+#[tokio::test]
+async fn an_rsa_key_signs_with_the_sha2_hash_the_server_takes() {
+    let Some(key) = random_rsa_key() else { return };
+    let both = &["rsa-sha2-512", "rsa-sha2-256"][..];
+    for (hash, sig_algs, offered) in [
+        (SHA512, Some(vec![SHA256, SHA512, None]), &both[..1]),
+        (SHA256, Some(vec![SHA256, None]), &both[1..]),
+        (SHA512, None, &both[..1]),
+        (SHA256, None, both),
+    ] {
+        for (result, log) in sign_in_with_rsa(&key, rsa_server(&key, hash, sig_algs)).await {
+            result.unwrap();
+            assert_eq!(log, offered);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_rsa_key_is_never_offered_with_sha1() {
+    let Some(key) = random_rsa_key() else { return };
+    for (sig_algs, offered, why) in [
+        (
+            Some(vec![None]),
+            &[][..],
+            "takes RSA keys only with SHA-1 signatures",
+        ),
+        (
+            None,
+            &["rsa-sha2-512", "rsa-sha2-256"][..],
+            "does not say which RSA signatures it takes",
+        ),
+    ] {
+        for (result, log) in sign_in_with_rsa(&key, rsa_server(&key, None, sig_algs)).await {
+            let reason = failure(result);
+            assert!(reason.contains(why), "{reason}");
+            assert_eq!(log, offered);
+        }
+    }
+}
+
+/// Second hashes neither take another key's turn nor the password's.
+#[tokio::test]
+async fn every_key_is_offered_before_an_rsa_key_is_offered_again() {
+    let Some(rsa) = random_rsa_key() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let (ed25519, file) = (random_key(), random_key());
+    let agent = vec![rsa.clone(), ed25519.clone()];
+
+    let (result, log) = Attempt {
+        script: rsa_server(&ed25519, None, None),
+        identities: identities(&dir.path().join("agent"), agent.clone(), &[]),
+        agent_session: true,
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(log, ["rsa-sha2-512", "key"]);
+
+    for (files, third) in [(&[("id_ed25519", &file)][..], "key"), (&[], "rsa-sha2-256")] {
+        let (result, log) = Attempt {
+            script: password_server(),
+            identities: identities(&dir.path().join(third), agent.clone(), files),
+            prompt: Some(Some("right")),
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        result.unwrap();
+        assert_eq!(
+            log,
+            ["rsa-sha2-512", "key", third, "prompt", "password right"]
+        );
+    }
+}
+
+/// A key the server cannot take leaves its turn to the others, and the
+/// reason to a server that takes nothing else.
+#[tokio::test]
+async fn a_password_session_skips_rsa_keys_for_a_sha1_only_server() {
+    let Some(rsa) = random_rsa_key() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let files = [("id_ed25519", &key), ("id_rsa", &rsa)];
+    let (result, log) = Attempt {
+        script: rsa_server(&rsa, None, Some(vec![None])),
+        identities: identities(dir.path(), vec![], &files),
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    let reason = failure(result);
+    assert!(reason.contains("only with SHA-1 signatures"), "{reason}");
+    assert_eq!(log, ["key"]);
 }

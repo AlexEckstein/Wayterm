@@ -81,7 +81,8 @@ Disk, Bandwidth, Uptime, Time connected, Compression saving), all on by
 default. It writes `status_bar_items` and reaches the bar at once, for
 every tab; there is no per-session choice. A hidden CPU, RAM, disk,
 bandwidth or uptime segment is not read from the host at all (doc 03
-§Status bar, doc 04 §Server figures).
+§Status bar, doc 04 §Server figures). The "Unencrypted" mark of a VNC tab
+has no switch, as it is a warning (doc 08 §No encryption).
 
 The font picker lists monospace families and sets the family only: a
 terminal's rows hold no face, so Bold could not be kept. Numeric controls

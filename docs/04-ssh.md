@@ -221,6 +221,20 @@ host segment restarts the shown tab's script with the new flags.
   any dataset reports, since a quota only lowers it. Each dataset is as
   full as its pool, and the total counts the pool once.
 
+The host decides how much the script prints and which numbers, so neither
+is trusted:
+
+- An unterminated line over 4 KiB is dropped.
+- A mount table or one group's `df` holds at most 4096 entries and 1 MiB
+  of text (`disks::MAX_ENTRIES`, `MAX_TEXT`), and past either it is
+  dropped whole, never cut short: a total over some of the filesystems
+  would be wrong. Without its mount table a round has no filesystems, so
+  the disk segment hides; without its `df` lines a group keeps its last
+  figures and counts as late. The next round starts afresh.
+- A line whose size in bytes, or whose CPU times summed, do not fit 64
+  bits is dropped like any other malformed one. Sums across filesystems
+  saturate, and shares and rates are worked out in 128 bits.
+
 The stream holds the connection only while its channel opens, so it
 never keeps a released connection alive. Switching tabs, a drop or a
 disconnect drops the receiver; the stream then closes its channel, and
@@ -316,7 +330,10 @@ the type.
   (`HostKeyVerifier::key_preference`, as OpenSSH orders
   `HostKeyAlgorithms`) — so a server that still holds a recorded key
   presents that one. Without this a host recorded by another client under
-  one type would be reported as changed for presenting another.
+  one type would be reported as changed for presenting another. An RSA key
+  is an `ssh-rsa` one in known_hosts whatever hash signs with it, but the
+  offer names only `rsa-sha2-512` and `rsa-sha2-256`: SHA-1 signatures are
+  not accepted.
 - **Recording.** A new known_hosts entry (an unknown host only) goes in as
   `host` or `[host]:port` and the key, the name as the session spells it.
   A name that would read in the file as anything but one plain name is
@@ -354,15 +371,14 @@ method enables, falling through on failure:
 | `password` | §Password sessions |
 | `key` | the key at `key_path`; a passphrase is looked up only if the key is encrypted |
 | `agent` | every key the agent holds (§Keys and agents) |
-| `keyboard-interactive` | each `InfoRequest` round goes to the challenge dialog, one field per prompt, masked when `echo` is false, up to 32 rounds; a round with no prompts is answered without a dialog |
+| `keyboard-interactive` | each `InfoRequest` round goes to the challenge dialog, one field per prompt, masked when `echo` is false, up to 32 rounds (§Challenges); a round with no prompts is answered without a dialog |
 | `none` | nothing: authentication fails |
 
 A leading `~/` in `key_path` is resolved against the home directory at
 connect time, for a jump host's key too; the row keeps the path as entered,
 and `~user/` and `$VARS` are not expanded.
 
-The RSA signature hash is negotiated (`best_supported_rsa_hash`), never
-hardcoded.
+An RSA key never signs with SHA-1 (§RSA signatures).
 
 The result is `Success`, `Cancelled` (any prompt dismissed: the connect
 aborts cleanly, no error screen) or `Failed { reason, methods_remaining }`,
@@ -373,9 +389,30 @@ be read. Unreachable host, host key rejected, auth failure and cancel are
 distinct outcomes in the UI. Secrets are `Zeroizing`, never logged, never
 in SQLite; failure reasons name the method and never contain a credential.
 
+### Challenges
+
 The challenge dialog (`src/ui/dialogs/auth.rs`) is one UI for password
 prompts, key passphrases and keyboard-interactive rounds; answers are
-never logged or trimmed.
+never logged or trimmed. Its heading says who asks, since a server words
+its prompts as it likes and may ask for a key's passphrase or a vault's
+master password:
+
+- **Wayterm** (the credential prompt, doc 05, and "Password (retry): "):
+  "Wayterm asks, to sign in to “<session>”:".
+- **The server** (a keyboard-interactive round): "user@host asks:", with
+  the account of the hop that is asking, a note that the text below is the
+  server's and that it receives the answers, then the round's name and
+  instructions, if any, and its prompts. The heading and note stay in
+  place while the rest scrolls.
+
+A server's texts are cleaned before they reach GTK
+(`Challenge::from_server`, `src/transport/auth/challenge.rs`): control
+characters and the bidirectional embedding, override and isolate characters
+are removed, though line breaks stay in instructions and prompts, because
+servers send menus and notices that way. A name longer than 100 characters,
+or instructions or a prompt longer than 1000, lose their middle. A round
+with more than 16 prompts fails the method without a dialog. All of it is
+shown as plain text, never as markup.
 
 ### Password sessions
 
@@ -386,7 +423,8 @@ Then:
 1. **The saved password** (keyring, then Bitwarden, doc 05), if there is
    one, is used directly: no key is offered.
 2. **Keys**, only without a saved password: the agent's, then the default
-   key files (§Keys and agents). At most 3 are offered, and none once the
+   key files (§Keys and agents). At most 3 offers are made, an RSA key's
+   second hash (§RSA signatures) counting as one, and none once the
    server stops listing `publickey`, so that the password and its retry
    still fit in sshd's `MaxAuthTries` (6). Encrypted key files are skipped,
    since unlocking one is a prompt too.
@@ -404,7 +442,7 @@ this holds:
 - the round has exactly one prompt, with `echo` false;
 - the prompt contains "password" and no word that marks a one-time code or
   a password change ("One-time password", "TOTP password", "Password &
-  verification code", "New password").
+  verification code", "New password"), judged on the text as sent.
 
 Every other round goes to the challenge dialog. When an exchange the
 password answered fails, one more runs with the user answering every
@@ -440,6 +478,22 @@ agent alone.
 `Identities` holds the sockets and paths. It travels with the session's
 `CredentialManager` and is empty by default, so only the app's own
 managers reach the user's agent and `~/.ssh`; tests never do.
+
+### RSA signatures
+
+An RSA key signs with SHA-512 or SHA-256, never with SHA-1 (`ssh-rsa`),
+as in OpenSSH since 8.8. The server's `server-sig-algs` extension decides
+(`plan_offers`), whichever method offers the key:
+
+| `server-sig-algs` | An RSA key is offered with |
+|---|---|
+| lists a SHA-2 RSA hash | the strongest listed |
+| lists only `ssh-rsa` | nothing: it is skipped, and the failure reason says so |
+| not sent, or names no RSA hash | `rsa-sha2-512`, then `rsa-sha2-256` |
+
+The second offer of the last row comes after every key has had its first
+one, since sshd counts each against `MaxAuthTries`, and the failure reason
+then says that the server may want SHA-1.
 
 ## Tmux session persistence
 
@@ -541,8 +595,8 @@ same rule editor, so both accept exactly the same input.
 
 - **russh 0.64:** keyboard-interactive is client-driven
   (`authenticate_keyboard_interactive_start`/`_respond`, responses
-  `Success | Failure | InfoRequest { prompts }`); agent auth via
-  `AgentClient::connect_uds` → `request_identities` →
+  `Success | Failure | InfoRequest { name, instructions, prompts }`);
+  agent auth via `AgentClient::connect_uds` → `request_identities` →
   `authenticate_publickey_with`.
 - **russh 0.66:** `AuthResult::Failure` and the keyboard-interactive
   `Failure` carry `remaining_methods` and `partial_success`. A failure
@@ -580,6 +634,16 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   that wants a key **and** a password refuses it.
 - The password prompt is recognised by its English wording; a localised
   one goes to the challenge dialog.
+- RSA over SHA-1 (`ssh-rsa`) is neither made nor accepted, and there is no
+  setting to allow it. A server that signs its key exchange with nothing
+  else, such as OpenSSH before 7.2 with only an RSA host key or an old
+  network device, cannot be connected to: the error lists `ssh-rsa` as all
+  it offers. If it also has a host key of another type, that one is
+  asked for instead, which reads as changed when known_hosts holds only the
+  RSA key. An RSA user key cannot sign in to such a server either.
+- The name and instructions of a keyboard-interactive round are shown only
+  with its prompts: not when the round has none, nor when the session's
+  password answers it.
 - Host certificates are rejected; there is no CA support, so
   `@cert-authority` lines in known_hosts are skipped.
 - A host that replaced its key with one of another type is reported as
@@ -636,6 +700,9 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   stays on the host until the mount answers, one per group each time the
   tab is shown while it hangs. A group never read since the tab was shown
   shows no filesystems until its `df` finishes.
+- A host with more than 4096 mounts, or 1 MiB of mount points and device
+  names, shows no disk segment. A group whose `df` alone passes the limits
+  reads in the tooltip as one whose `df` has not finished.
 - The shown SSH tab holds one exec channel for its figures, on top of its
   shell and SFTP, which counts against the server's `MaxSessions` (10 by
   default).

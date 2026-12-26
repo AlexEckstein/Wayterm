@@ -22,7 +22,7 @@ pub fn parse(text: &str) -> Parsed {
     for section in sections(text) {
         let lowered = section.name.to_ascii_lowercase();
         if SECRET_SECTIONS.contains(&lowered.as_str()) {
-            report.warnings.push(format!(
+            report.warn(format!(
                 "[{}] section skipped: secrets are never imported",
                 section.name
             ));
@@ -49,13 +49,13 @@ pub fn parse(text: &str) -> Parsed {
                 }
                 Err(reason) => {
                     report.skipped += 1;
-                    report.warnings.push(format!("{name}: {reason}, skipped"));
+                    report.warn(format!("{name}: {reason}, skipped"));
                 }
             }
         }
     }
     if ssh_partial > 0 {
-        report.warnings.push(format!(
+        report.warn(format!(
             "{ssh_partial} MobaXterm SSH session(s): only host, port and user imported \
              (key, agent, gateway and terminal settings are not)"
         ));

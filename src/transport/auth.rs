@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use russh::client::{AuthResult, Handle, KeyboardInteractiveAuthResponse};
-use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, load_secret_key};
+use russh::keys::{
+    Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, load_secret_key,
+};
 use russh::{MethodKind, MethodSet};
 use zeroize::Zeroizing;
 
@@ -15,10 +17,12 @@ use crate::transport::connection::AppClientHandler;
 use crate::transport::credentials::CredentialManager;
 use crate::transport::types::TransportError;
 
+mod challenge;
 mod identities;
 mod password;
+pub use challenge::{Asker, Challenge, ChallengePrompt, ChallengeResponder};
 pub use identities::Identities;
-use password::SessionPassword;
+use password::{SessionPassword, asks_password};
 
 /// An auth method, as reported in [`AuthOutcome::Failed`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,17 +58,6 @@ pub enum AuthOutcome {
     Cancelled,
 }
 
-/// One prompt of a keyboard-interactive round.
-#[derive(Clone, Debug)]
-pub struct ChallengePrompt {
-    pub prompt: String,
-    pub echo: bool,
-}
-
-/// Answers server challenges (the GTK dialog, or a test closure). `None`
-/// means the user cancelled. Also used for the one wrong-password re-prompt.
-pub type ChallengeResponder = Arc<dyn Fn(&[ChallengePrompt]) -> Option<Vec<String>> + Send + Sync>;
-
 /// What the chain may try; absent fields skip their method.
 pub struct AuthConfig<'a> {
     /// Where the password comes from when the chain gets to it, and which
@@ -75,6 +68,7 @@ pub struct AuthConfig<'a> {
     pub try_agent: bool,
     pub try_password: bool,
     pub try_keyboard_interactive: bool,
+    /// Answers the server's rounds, and the one wrong-password re-prompt.
     pub challenge_responder: Option<ChallengeResponder>,
 }
 
@@ -180,14 +174,56 @@ enum Step {
     Cancelled,
 }
 
-/// The server's preferred RSA hash, or `None` for non-RSA keys — never a
-/// hardcoded algorithm (doc 04).
-async fn rsa_hash(handle: &Handle<AppClientHandler>) -> Result<Option<HashAlg>, String> {
-    handle
-        .best_supported_rsa_hash()
-        .await
-        .map(Option::flatten)
-        .map_err(|e| format!("best_supported_rsa_hash: {e}"))
+/// Which keys to offer, in order, each with the hash an RSA key signs with:
+/// never SHA-1 (doc 04 §RSA signatures).
+struct Offers<K> {
+    attempts: Vec<(K, Option<HashAlg>)>,
+    /// Why an RSA key may have failed, to end the failure reason with.
+    note: &'static str,
+}
+
+const SHA1_ONLY: &str =
+    "; the server takes RSA keys only with SHA-1 signatures (ssh-rsa), which Wayterm does not make";
+const SHA2_UNCONFIRMED: &str = "; the server does not say which RSA signatures it takes, and \
+     Wayterm does not make SHA-1 ones (ssh-rsa)";
+
+async fn plan_offers<K: Clone>(
+    handle: &Handle<AppClientHandler>,
+    keys: Vec<K>,
+    algorithm: fn(&K) -> Algorithm,
+) -> Result<Offers<K>, String> {
+    let is_rsa = |key: &&K| algorithm(key).is_rsa();
+    let (hashes, note): (&[HashAlg], _) = if !keys.iter().any(|key| is_rsa(&key)) {
+        (&[], "")
+    } else {
+        let best = handle.best_supported_rsa_hash().await;
+        match best.map_err(|e| format!("best_supported_rsa_hash: {e}"))? {
+            Some(Some(HashAlg::Sha256)) => (&[HashAlg::Sha256], ""),
+            Some(Some(_)) => (&[HashAlg::Sha512], ""),
+            Some(None) => {
+                tracing::info!("RSA keys skipped{SHA1_ONLY}");
+                (&[], SHA1_ONLY)
+            }
+            None => (&[HashAlg::Sha512, HashAlg::Sha256], SHA2_UNCONFIRMED),
+        }
+    };
+    let mut attempts: Vec<_> = keys
+        .iter()
+        .filter(|key| !is_rsa(key) || !hashes.is_empty())
+        .map(|key| {
+            (
+                key.clone(),
+                hashes.first().copied().filter(|_| is_rsa(&key)),
+            )
+        })
+        .collect();
+    // Second hashes come last: the server counts every attempt, and may
+    // hang up before a key that has not had its first.
+    for hash in hashes.iter().skip(1) {
+        let rsa = keys.iter().filter(is_rsa);
+        attempts.extend(rsa.map(|key| (key.clone(), Some(*hash))));
+    }
+    Ok(Offers { attempts, note })
 }
 
 /// Try each key the agent holds; `Ok(false)` if all are rejected.
@@ -197,8 +233,8 @@ async fn try_agent_auth(
     identities: &Identities,
 ) -> Result<bool, String> {
     let mut agent = identities.open_agent().await?;
-    for key in agent.keys {
-        let hash_alg = rsa_hash(handle).await?;
+    let offers = plan_offers(handle, agent.keys, PublicKey::algorithm).await?;
+    for (key, hash_alg) in offers.attempts {
         if let Ok(result) = handle
             .authenticate_publickey_with(username, key, hash_alg, &mut agent.client)
             .await
@@ -207,7 +243,10 @@ async fn try_agent_auth(
             return Ok(true);
         }
     }
-    Ok(false)
+    if offers.note.is_empty() {
+        return Ok(false);
+    }
+    Err(format!("no identity accepted by server{}", offers.note))
 }
 
 async fn try_key_auth(
@@ -222,15 +261,36 @@ async fn try_key_auth(
         passphrase.as_deref().map(String::as_str),
     )
     .map_err(|e| format!("load key {key_path}: {e}"))?;
-    Ok(offer_key(handle, username, key).await?.success())
+    let offers = plan_offers(handle, vec![Arc::new(key)], |key| key.algorithm()).await?;
+    if offers.attempts.is_empty() {
+        return Err(format!("key not offered{}", offers.note));
+    }
+    for (key, hash_alg) in offers.attempts {
+        match offer_key(handle, username, key, hash_alg).await? {
+            AuthResult::Success => return Ok(true),
+            AuthResult::Failure {
+                partial_success: true,
+                ..
+            } => return Ok(false),
+            AuthResult::Failure {
+                remaining_methods, ..
+            } if !remaining_methods.contains(&MethodKind::PublicKey) => break,
+            AuthResult::Failure { .. } => {}
+        }
+    }
+    if offers.note.is_empty() {
+        return Ok(false);
+    }
+    Err(format!("server rejected key{}", offers.note))
 }
 
 async fn offer_key(
     handle: &mut Handle<AppClientHandler>,
     username: &str,
-    key: PrivateKey,
+    key: Arc<PrivateKey>,
+    hash_alg: Option<HashAlg>,
 ) -> Result<AuthResult, String> {
-    let key = PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash(handle).await?);
+    let key = PrivateKeyWithHashAlg::new(key, hash_alg);
     handle
         .authenticate_publickey(username, key)
         .await
@@ -285,7 +345,7 @@ async fn keyboard_interactive_exchange(
         password.exchange_started();
     }
     for _ in 0..MAX_ROUNDS {
-        let prompts = match response {
+        let (name, instructions, prompts) = match response {
             KeyboardInteractiveAuthResponse::Success => {
                 if let Some(password) = &mut password {
                     password.exchange_accepted();
@@ -295,30 +355,31 @@ async fn keyboard_interactive_exchange(
             KeyboardInteractiveAuthResponse::Failure {
                 remaining_methods, ..
             } => return Ok(Exchange::Rejected(remaining_methods)),
-            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => prompts,
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => (name, instructions, prompts),
         };
-        let prompts: Vec<ChallengePrompt> = prompts
-            .into_iter()
-            .map(|p| ChallengePrompt {
-                prompt: p.prompt,
-                echo: p.echo,
-            })
-            .collect();
+        let challenge = Challenge::from_server(&name, &instructions, &prompts)?;
         // russh cannot abort a round mid-flow, so a cancel stops answering.
         let answers = if prompts.is_empty() {
             // Nothing to ask (sshd with PAM ends its exchange this way), but
             // the server waits for the empty answer (RFC 4256 §3.4).
             Some(Vec::new())
         } else if let Some(password) = &mut password {
-            password.answer_round(&prompts, responder)
+            password.answer_round(&challenge, asks_password(&prompts), responder)
         } else {
-            responder(&prompts)
+            responder(&challenge)
         };
-        let Some(answers) = answers else {
+        let Some(mut answers) = answers else {
             return Ok(Exchange::Cancelled);
         };
+        // russh takes plain strings and does not wipe them. Moved rather
+        // than copied, so there is no second copy.
+        let answers = answers.iter_mut().map(|a| std::mem::take(&mut **a));
         response = handle
-            .authenticate_keyboard_interactive_respond(answers)
+            .authenticate_keyboard_interactive_respond(answers.collect())
             .await
             .map_err(|e| format!("kbd-interactive respond: {e}"))?;
     }

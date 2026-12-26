@@ -1,7 +1,7 @@
 //! The status bar: segments for the connection state, the endpoint, the
 //! host's CPU, memory, disks, bandwidth and uptime, the time connected and
-//! what compression saves, each with a tooltip that adds detail (doc 03
-//! §Status bar). [`segments`] decides what each shows and [`settings`]
+//! what compression saves, and a mark on an unencrypted VNC tab, each with
+//! a tooltip that adds detail (doc 03 §Status bar). [`segments`] decides what each shows and [`settings`]
 //! which are shown; [`StatusBar`] only renders it. Which tab drives it is
 //! the window's business.
 
@@ -162,9 +162,9 @@ impl Part {
 }
 
 /// A separator shows only between two shown segments of one side.
-fn separate(side: &[(Item, Part)]) {
+fn separate<'a>(side: impl Iterator<Item = &'a Part>) {
     let mut before = false;
-    for (_, part) in side {
+    for part in side {
         let shown = part.area.is_visible();
         part.separator.set_visible(shown && before);
         before |= shown;
@@ -191,11 +191,13 @@ fn part(item: Item) -> Part {
 
 /// The shown segments of [`Item::LEFT`] on the left and [`Item::RIGHT`]
 /// on the right, the state led by a coloured dot, ticking every second
-/// while connected.
+/// while connected. The unencrypted mark ends the left side; no setting
+/// hides it.
 pub struct StatusBar {
     container: gtk4::Box,
     dot: gtk4::Label,
     left: Vec<(Item, Part)>,
+    unencrypted: Part,
     right: Vec<(Item, Part)>,
     timer: RefCell<Option<glib::SourceId>>,
     live_source: RefCell<Option<LiveSource>>,
@@ -213,6 +215,13 @@ impl StatusBar {
             items.iter().map(|&item| (item, part(item))).collect()
         };
         let (left, right) = (parts(&Item::LEFT), parts(&Item::RIGHT));
+        let unencrypted = Part::new(
+            Some("channel-insecure-symbolic"),
+            EllipsizeMode::None,
+            0.0,
+            Vec::new(),
+            false,
+        );
 
         let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         container.add_css_class("wayterm-status-bar");
@@ -222,6 +231,7 @@ impl StatusBar {
             }
             part.append_to(&container);
         }
+        unencrypted.append_to(&container);
         let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         container.append(&spacer);
@@ -237,6 +247,7 @@ impl StatusBar {
             container,
             dot,
             left,
+            unencrypted,
             right,
             timer: RefCell::default(),
             live_source: RefCell::default(),
@@ -278,7 +289,9 @@ impl StatusBar {
             "<span foreground=\"{}\">●</span>",
             state_color(state).hex()
         ));
+        self.unencrypted.show(unencrypted_segment(&tab).as_ref());
         let (left, right) = (self.left.clone(), self.right.clone());
+        let unencrypted = self.unencrypted.clone();
         let refresh = move || {
             let live = source.as_ref().map(|source| source()).unwrap_or_default();
             let items = shown_items();
@@ -287,8 +300,9 @@ impl StatusBar {
                     let segment = items.shows(*item).then(|| item.segment(&tab, &live));
                     part.show(segment.flatten().as_ref());
                 }
-                separate(side);
             }
+            separate(left.iter().map(|(_, part)| part).chain([&unencrypted]));
+            separate(right.iter().map(|(_, part)| part));
         };
         refresh();
         if connected {

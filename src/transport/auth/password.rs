@@ -2,20 +2,23 @@
 //! password first, else keys that need no typing, else the user; and the
 //! saved entry replaced once a corrected password has worked.
 
-use russh::client::{AuthResult, Handle};
+use std::sync::Arc;
+
+use russh::client::{AuthResult, Handle, Prompt};
 use russh::keys::ssh_key::public::KeyData;
-use russh::keys::{PublicKey, load_secret_key};
+use russh::keys::{Algorithm, PrivateKey, PublicKey, load_secret_key};
 use russh::{MethodKind, MethodSet};
 use zeroize::Zeroizing;
 
 use super::{
-    AuthConfig, AuthMethodKind, ChallengePrompt, ChallengeResponder, Step, offer_key, rsa_hash,
+    AuthConfig, AuthMethodKind, Challenge, ChallengeResponder, Step, offer_key, plan_offers,
 };
 use crate::transport::connection::AppClientHandler;
 use crate::transport::credentials::{CredentialError, CredentialManager, SavedSecret};
 
-/// Keys offered before the password: sshd counts each against
-/// `MaxAuthTries` (6), which the password and its retry must fit in too.
+/// Key offers made before the password, a second hash for an RSA key
+/// included: sshd counts each against `MaxAuthTries` (6), which the
+/// password and its retry must fit in too.
 const MAX_KEYS: usize = 3;
 
 type Secret = Zeroizing<Vec<u8>>;
@@ -33,6 +36,24 @@ pub(super) struct SessionPassword<'a> {
     /// What the user typed in its place, once the server accepted it.
     correction: Option<Secret>,
     exchange: ExchangeLog,
+    /// Why an RSA key may have failed ([`super::Offers::note`]).
+    key_note: &'static str,
+}
+
+/// A key to offer: one the agent signs with, or a default key file's.
+#[derive(Clone)]
+enum Candidate {
+    Agent(PublicKey),
+    File(Arc<PrivateKey>),
+}
+
+impl Candidate {
+    fn algorithm(&self) -> Algorithm {
+        match self {
+            Self::Agent(key) => key.algorithm(),
+            Self::File(key) => key.algorithm(),
+        }
+    }
 }
 
 /// The single-password rounds of the current keyboard-interactive exchange.
@@ -63,6 +84,7 @@ impl<'a> SessionPassword<'a> {
             stale: false,
             correction: None,
             exchange: ExchangeLog::default(),
+            key_note: "",
         }
     }
 
@@ -96,8 +118,9 @@ impl<'a> SessionPassword<'a> {
             self.try_password(handle, username).await
         } else {
             Err(format!(
-                "not offered by the server, which accepts {}",
-                method_names(&self.offered)
+                "not offered by the server, which accepts {}{}",
+                method_names(&self.offered),
+                self.key_note
             ))
         }
     }
@@ -120,7 +143,7 @@ impl<'a> SessionPassword<'a> {
     }
 
     /// Offer the agent's keys, then the default key files, up to
-    /// [`MAX_KEYS`] and while the server takes keys.
+    /// [`MAX_KEYS`] offers and while the server takes keys.
     async fn try_keys(
         &mut self,
         handle: &mut Handle<AppClientHandler>,
@@ -139,54 +162,55 @@ impl<'a> SessionPassword<'a> {
             }
             new
         };
-        let mut budget = MAX_KEYS;
-
-        if let Ok(mut agent) = identities.open_agent().await {
+        let mut keys = Vec::new();
+        let mut agent = identities.open_agent().await.ok();
+        if let Some(agent) = &mut agent {
             unused.retain(|method| *method != AuthMethodKind::Agent);
-            for key in agent.keys {
-                if budget == 0 {
-                    return false;
-                }
-                if !is_new(&key) {
-                    continue;
-                }
-                budget -= 1;
-                let Ok(hash_alg) = rsa_hash(handle).await else {
-                    return false;
-                };
-                let result = handle
-                    .authenticate_publickey_with(username, key, hash_alg, &mut agent.client)
-                    .await;
-                match result.map(|result| self.note(result)) {
-                    Ok(Sent::Accepted) => return true,
-                    Ok(Sent::Partial) => return false,
-                    Ok(Sent::Rejected) if !self.offers(MethodKind::PublicKey) => return false,
-                    // An `Err` is the agent declining to sign.
-                    Ok(Sent::Rejected) | Err(_) => {}
-                }
-            }
+            let held = std::mem::take(&mut agent.keys).into_iter();
+            keys.extend(held.filter(&mut is_new).map(Candidate::Agent));
         }
         for path in identities.key_files() {
-            if budget == 0 {
-                return false;
-            }
             // Missing, unreadable or encrypted: not a key to try unasked.
-            let Ok(key) = load_secret_key(path, None) else {
-                continue;
-            };
-            if !is_new(key.public_key()) {
-                continue;
+            if let Ok(key) = load_secret_key(path, None)
+                && is_new(key.public_key())
+            {
+                keys.push(Candidate::File(Arc::new(key)));
             }
-            budget -= 1;
-            unused.retain(|method| *method != AuthMethodKind::PublicKey);
-            match offer_key(handle, username, key).await {
-                Ok(result) => match self.note(result) {
-                    Sent::Accepted => return true,
-                    Sent::Partial => return false,
-                    Sent::Rejected if !self.offers(MethodKind::PublicKey) => return false,
-                    Sent::Rejected => {}
-                },
-                Err(_) => return false,
+        }
+
+        let Ok(offers) = plan_offers(handle, keys, Candidate::algorithm).await else {
+            return false;
+        };
+        self.key_note = offers.note;
+        for (key, hash_alg) in offers.attempts.into_iter().take(MAX_KEYS) {
+            let result = match (key, &mut agent) {
+                (Candidate::Agent(key), Some(agent)) => {
+                    let signed = handle
+                        .authenticate_publickey_with(username, key, hash_alg, &mut agent.client)
+                        .await;
+                    match signed {
+                        Ok(result) => result,
+                        // The agent declined to sign.
+                        Err(_) => continue,
+                    }
+                }
+                (Candidate::Agent(_), None) => continue,
+                (Candidate::File(key), _) => {
+                    unused.retain(|method| *method != AuthMethodKind::PublicKey);
+                    match offer_key(handle, username, key, hash_alg).await {
+                        Ok(result) => result,
+                        Err(_) => return false,
+                    }
+                }
+            };
+            match self.note(result) {
+                Sent::Accepted => return true,
+                Sent::Partial => {
+                    self.key_note = "";
+                    return false;
+                }
+                Sent::Rejected if !self.offers(MethodKind::PublicKey) => return false,
+                Sent::Rejected => {}
             }
         }
         false
@@ -212,17 +236,13 @@ impl<'a> SessionPassword<'a> {
         let Some(responder) = self.responder else {
             return Err("rejected, no re-prompt available".into());
         };
-        let retry = [ChallengePrompt {
-            prompt: "Password (retry): ".into(),
-            echo: false,
-        }];
-        let Some(answers) = responder(&retry) else {
+        let Some(answers) = responder(&Challenge::own("Password (retry): ", None)) else {
             return Ok(Step::Cancelled);
         };
-        let Some(answer) = answers.into_iter().next() else {
+        let Some(answer) = answers.first() else {
             return Err("rejected".into());
         };
-        let answer = Zeroizing::new(answer.into_bytes());
+        let answer = Zeroizing::new(answer.as_bytes().to_vec());
         match self.send(handle, username, &answer).await? {
             Sent::Accepted => {
                 self.correction = Some(answer);
@@ -243,6 +263,7 @@ impl<'a> SessionPassword<'a> {
         username: &str,
         password: &Secret,
     ) -> Result<Sent, String> {
+        // russh wipes the string it makes of this.
         let result = handle
             .authenticate_password(username, String::from_utf8_lossy(password))
             .await
@@ -273,22 +294,24 @@ impl<'a> SessionPassword<'a> {
 
     /// The answers to one round, `None` when the user cancelled: the
     /// session's password if this is the exchange's first round and asks
-    /// for nothing else, otherwise whatever the user enters.
+    /// for nothing else ([`asks_password`]), otherwise whatever the user
+    /// enters.
     pub fn answer_round(
         &mut self,
-        prompts: &[ChallengePrompt],
+        challenge: &Challenge,
+        asks_password: bool,
         responder: &ChallengeResponder,
-    ) -> Option<Vec<String>> {
+    ) -> Option<Vec<Zeroizing<String>>> {
         self.exchange.rounds += 1;
-        let asks_password = matches!(prompts, [prompt] if is_password_prompt(prompt));
         if asks_password && self.exchange.rounds == 1 && !self.spent {
             let secret = self.take_password()?;
             self.exchange.answered = true;
-            return Some(vec![String::from_utf8_lossy(&secret).into_owned()]);
+            let answer = String::from_utf8_lossy(&secret).into_owned();
+            return Some(vec![Zeroizing::new(answer)]);
         }
-        let answers = responder(prompts)?;
+        let answers = responder(challenge)?;
         if asks_password && let Some(answer) = answers.first() {
-            let answer = Zeroizing::new(answer.clone().into_bytes());
+            let answer = Zeroizing::new(answer.as_bytes().to_vec());
             self.exchange.typed.push(answer);
         }
         Some(answers)
@@ -368,8 +391,15 @@ const OTHER_SECRETS: [&str; 16] = [
     "change",
 ];
 
+/// Whether a round asks for the account's password and nothing else. Takes
+/// the prompts as sent: a shortened one may have lost the word that says
+/// otherwise.
+pub(super) fn asks_password(prompts: &[Prompt]) -> bool {
+    matches!(prompts, [prompt] if is_password_prompt(prompt))
+}
+
 /// Whether `prompt` asks, hidden, for the account's password.
-fn is_password_prompt(prompt: &ChallengePrompt) -> bool {
+fn is_password_prompt(prompt: &Prompt) -> bool {
     let text = prompt.prompt.to_lowercase();
     let words: Vec<&str> = text
         .split(|c: char| !c.is_alphanumeric())

@@ -90,23 +90,21 @@ pub fn parse(text: &str) -> Result<Parsed, ImportError> {
             SessionType::VNC
         } else {
             report.skipped += 1;
-            report.warnings.push(format!(
+            report.warn(format!(
                 "{name}: method \"{method}\" is not supported, skipped"
             ));
             continue;
         };
         let Some(host) = text_field(entry, "ip") else {
             report.skipped += 1;
-            report.warnings.push(format!("{name}: no host, skipped"));
+            report.warn(format!("{name}: no host, skipped"));
             continue;
         };
         let port = match text_field(entry, "port") {
             Some(port) => match port.parse::<u16>() {
                 Ok(port) => Some(port),
                 Err(_) => {
-                    report
-                        .warnings
-                        .push(format!("{name}: port \"{port}\" is not a number, ignored"));
+                    report.warn(format!("{name}: port \"{port}\" is not a number, ignored"));
                     None
                 }
             },
@@ -134,13 +132,13 @@ pub fn parse(text: &str) -> Result<Parsed, ImportError> {
         sessions.push(session);
     }
     if !secrets.is_empty() {
-        report.warnings.push(format!(
+        report.warn(format!(
             "secret skipped: {} (never imported)",
             secrets.into_iter().collect::<Vec<_>>().join(", ")
         ));
     }
     if !unknown.is_empty() {
-        report.warnings.push(format!(
+        report.warn(format!(
             "Asbru fields not imported: {}",
             unknown.into_iter().collect::<Vec<_>>().join(", ")
         ));

@@ -37,7 +37,7 @@ pub fn parse(text: &str) -> Parsed {
         let value = value.trim();
         if SECRET_KEYS.contains(&key.as_str()) {
             if !value.is_empty() {
-                report.warnings.push(format!("{key}: secret skipped"));
+                report.warn(format!("{key}: secret skipped"));
             }
             continue;
         }
@@ -62,26 +62,24 @@ pub fn parse(text: &str) -> Parsed {
         "VNC" => SessionType::VNC,
         other => {
             report.skipped += 1;
-            report.warnings.push(format!(
+            report.warn(format!(
                 "{name}: protocol \"{other}\" is not supported, skipped"
             ));
             return (Vec::new(), Vec::new(), report);
         }
     };
     if protocol == "SFTP" {
-        report
-            .warnings
-            .push(format!("{name}: SFTP profile imported as an SSH session"));
+        report.warn(format!("{name}: SFTP profile imported as an SSH session"));
     }
     let Some(server) = server else {
         report.skipped += 1;
-        report.warnings.push(format!("{name}: no server, skipped"));
+        report.warn(format!("{name}: no server, skipped"));
         return (Vec::new(), Vec::new(), report);
     };
 
     let (server_user, host, port) = split_server(server);
     let port = port.unwrap_or_else(|text| {
-        report.warnings.push(format!(
+        report.warn(format!(
             "{name}: port in \"{text}\" is not a number, ignored"
         ));
         None
@@ -110,7 +108,7 @@ pub fn parse(text: &str) -> Parsed {
                 Some("2") => Some(AuthMethod::Agent),
                 Some("5") => Some(AuthMethod::KeyboardInteractive),
                 Some(other) => {
-                    report.warnings.push(format!(
+                    report.warn(format!(
                         "{name}: ssh_auth {other} has no Wayterm equivalent, ignored"
                     ));
                     None
@@ -132,9 +130,7 @@ pub fn parse(text: &str) -> Parsed {
         }
     }
     if get("ssh_tunnel_enabled") == Some("1") {
-        report
-            .warnings
-            .push(format!("{name}: SSH tunnel settings not imported"));
+        report.warn(format!("{name}: SSH tunnel settings not imported"));
     }
     (folders.folders, vec![session], report)
 }
@@ -148,7 +144,7 @@ mod tests {
         let (_, sessions, report) = parse("[remmina]\nname=x\nprotocol=SPICE\nserver=h\n");
         assert!(sessions.is_empty());
         assert_eq!(report.skipped, 1);
-        assert!(report.warnings[0].contains("SPICE"));
+        assert!(report.warnings[0].text.contains("SPICE"));
     }
 
     #[test]

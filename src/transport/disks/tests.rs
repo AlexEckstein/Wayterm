@@ -307,3 +307,106 @@ fn a_remounted_mount_point_drops_the_old_reading() {
         "the NFS mount's"
     );
 }
+
+#[test]
+fn sizes_past_u64_are_no_reading() {
+    for line in [
+        "d 18446744073709551615 1 1 1% /",
+        "d 1 18446744073709551615 1 1% /",
+        "d 1 1 9223372036854775807 1% /",
+        "d 1 1 18446744073709551615 1% /",
+    ] {
+        assert_eq!(parse_df(line), None, "{line}");
+    }
+}
+
+#[test]
+fn the_largest_usages_still_add_up() {
+    let full = Usage {
+        size: u64::MAX,
+        used: u64::MAX,
+        available: 0,
+    };
+    let half = Usage {
+        available: u64::MAX,
+        ..full
+    };
+    assert_eq!(full.percent(), 100);
+    assert_eq!(half.percent(), 50);
+    assert_eq!(half + half, half);
+    let filesystems = ["/", "/home"].map(|mount| Filesystem {
+        mount: mount.to_string(),
+        usage: half,
+        pool: Some("tank".to_string()),
+    });
+    assert_eq!(pool_usage(&filesystems, "tank"), half);
+    assert_eq!(total_usage(&filesystems), half);
+}
+
+const LOCAL_DF: &str = "wayterm-df:local /dev/sda2 47185920 20971520 26214400 45% /\n";
+
+/// A mount table that never ends holds nothing once past the limits, and
+/// one that ends too late gives no filesystems, not some of them.
+#[test]
+fn an_endless_mount_table_is_dropped_whole() {
+    let short = |i: usize| format!("wayterm-mount:/dev/sd{i} /mnt/{i} ext4 rw 0 0\n");
+    let long = |i: usize| {
+        let name = "x".repeat(4000);
+        format!("wayterm-mount:/dev/sd{i} /mnt/{name}{i} ext4 rw 0 0\n")
+    };
+    let endless: [(&dyn Fn(usize) -> String, usize); 2] =
+        [(&short, MAX_ENTRIES), (&long, MAX_TEXT / 4000)];
+    for (line, limit) in endless {
+        let mut collector = Collector::default();
+        feed(&mut collector, TABLE);
+        feed(&mut collector, &[LOCAL_DF, "wayterm-disks:local\n"]);
+        collector.line(TABLE[0]);
+        for i in 0..limit * 3 {
+            assert_eq!(collector.line(&line(i)), None);
+            assert!(collector.table.items.len() <= limit);
+        }
+        assert_eq!(collector.table.items.capacity(), 0);
+
+        feed(&mut collector, &["wayterm-mounts\n", LOCAL_DF]);
+        let disks = collector.line("wayterm-disks:local\n").unwrap();
+        assert_eq!(mounts_of(&disks), Vec::<&str>::new());
+
+        feed(&mut collector, TABLE);
+        collector.line(LOCAL_DF);
+        let disks = collector.line("wayterm-disks:local\n").unwrap();
+        assert_eq!(mounts_of(&disks), ["/"], "the next round is read");
+    }
+}
+
+#[test]
+fn a_mount_table_at_the_limit_is_read() {
+    let mut collector = Collector::default();
+    for i in 1..MAX_ENTRIES {
+        collector.line(&format!("wayterm-mount:tmpfs /run/{i} tmpfs rw 0 0\n"));
+    }
+    feed(&mut collector, &[TABLE[0], "wayterm-mounts\n", LOCAL_DF]);
+    let disks = collector.line("wayterm-disks:local\n").unwrap();
+    assert_eq!(mounts_of(&disks), ["/"]);
+}
+
+#[test]
+fn an_endless_df_leaves_its_group_late() {
+    let mut collector = Collector::default();
+    feed(&mut collector, TABLE);
+    feed(&mut collector, &[LOCAL_DF, "wayterm-disks:local\n"]);
+    let nearly_full = "wayterm-df:local /dev/sda2 100 99 1 99% /\n";
+    for _ in 0..MAX_ENTRIES * 3 {
+        assert_eq!(collector.line(nearly_full), None);
+        assert!(collector.local.pending.items.len() <= MAX_ENTRIES);
+    }
+    let disks = collector.line("wayterm-disks:local\n").unwrap();
+    assert_eq!(disks.filesystems[0].usage, usage(45, 20, 25), "the last");
+    assert_eq!(disks.late.len(), 1);
+    assert_eq!(disks.late[0].group, Group::Local);
+    assert!(disks.late[0].last_read.is_some());
+
+    collector.line(nearly_full);
+    let disks = collector.line("wayterm-disks:local\n").unwrap();
+    assert_eq!(disks.filesystems[0].usage.used, 99 * 1024);
+    assert!(disks.late.is_empty(), "the next round is read");
+}

@@ -284,3 +284,35 @@ pub(in crate::ui) fn hidden_items_are_not_shown() {
     bar.set_state(&TransportState::Connected, "db", 22, None, None);
     assert!(shown(part_of(&bar, Item::State)) && shown(part_of(&bar, Item::Memory)));
 }
+
+/// The mark reads as text beside an icon, not by its colour alone.
+pub(in crate::ui) fn no_setting_hides_the_unencrypted_mark() {
+    let bar = StatusBar::new();
+    let mark = &bar.unencrypted;
+    assert!(!shown(mark) && !mark.separator.is_visible());
+    let vnc = SessionInfo {
+        name: "desk".to_string(),
+        kind: SessionType::VNC,
+        user: None,
+        jump: None,
+    };
+    let show = |host| bar.set_state(&TransportState::Connected, host, 5900, None, Some(&vnc));
+    show("192.0.2.10");
+    assert!(shown(mark) && mark.separator.is_visible());
+    assert_eq!(text(mark), "Unencrypted");
+    assert!(
+        mark.area
+            .first_child()
+            .is_some_and(|w| w.is::<gtk4::Image>())
+    );
+    assert!(tooltip(mark).contains("Tunnel it over SSH"));
+
+    install_items(Items::NONE);
+    show("192.0.2.10");
+    assert!(shown(mark));
+    assert!(!mark.separator.is_visible(), "first shown on its side");
+    install_items(Items::ALL);
+
+    show("localhost");
+    assert!(!shown(mark) && !mark.separator.is_visible());
+}

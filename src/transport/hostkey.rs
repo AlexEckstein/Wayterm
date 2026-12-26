@@ -337,9 +337,8 @@ impl HostKeyVerifier {
     /// — in known_hosts or the session's set — first, as OpenSSH orders
     /// them. A host with a known key is then asked for that one, so any
     /// other key it shows is a changed key and never just a type neither
-    /// has seen.
+    /// has seen. RSA with SHA-1 is never offered.
     pub fn key_preference(&self, host: &str, port: u16) -> Cow<'static, [Algorithm]> {
-        let default = Preferred::DEFAULT.key;
         let entries = self.entries(host, port).ok();
         let recorded = |key_type: &str| {
             entries
@@ -347,13 +346,12 @@ impl HostKeyVerifier {
                 .is_some_and(|entries| entries.has_key_type(key_type))
                 || self.session_keys.has_key_type(key_type)
         };
-        let (mut known, other): (Vec<_>, Vec<_>) = default
+        let (mut known, other): (Vec<_>, Vec<_>) = Preferred::DEFAULT
+            .key
             .iter()
+            .filter(|algorithm| **algorithm != Algorithm::Rsa { hash: None })
             .cloned()
             .partition(|algorithm| recorded(key_type(algorithm)));
-        if known.is_empty() {
-            return default;
-        }
         known.extend(other);
         Cow::Owned(known)
     }

@@ -20,8 +20,9 @@ Code: `src/transport/credentials.rs` (sources, the chain),
 1. **Keyring** — the OS keyring (§Keyring).
 2. **Bitwarden** — only when enabled (§Bitwarden).
 3. **Prompt** — the challenge dialog with one masked field ("Password: ",
-   or "Passphrase: " for a key passphrase); always last. Cancelling it
-   aborts the connect cleanly.
+   or "Passphrase: " for a key passphrase), headed as Wayterm's own
+   question rather than a server's (doc 04 §Challenges); always last.
+   Cancelling it aborts the connect cleanly.
 
 An SSH password session tries keys that need no typing between the saved
 sources and the prompt (doc 04 §Password sessions), so
@@ -31,9 +32,12 @@ remembers the source that answered, and `ask`.
 The chain is built per connect from the Settings rows, so a toggle applies
 to the next connect. Nothing is cached across connects: a secret stays in
 memory only for the dial that asked for it (a TTL cache was rejected for
-that reason). A jump host's chain is its own session's. When the keyring cannot be reached, the prompt's
-instructions line reads "Keyring unavailable — prompting for
-credentials.", so a prompt that used to be answered silently is explained.
+that reason). An SSH password, passphrase or typed answer is wiped from
+Wayterm's own memory as soon as it is no longer needed; what libraries keep
+is under §Limitations. A jump host's chain is its own session's. When the
+keyring cannot be reached, the prompt's instructions line reads "Keyring
+unavailable — prompting for credentials.", so a prompt that used to be
+answered silently is explained.
 
 Every protocol uses the same chain, with a secret type per need:
 
@@ -81,18 +85,26 @@ miss, and the next source answers.
 
 The `bw` CLI, read-only and off by default:
 
-- A session looks up the item named `wayterm/<session name>` (exact name,
-  no aliases) with `bw get password --raw wayterm/<name> --nointeraction`;
-  trimmed stdout is the secret, and it answers whichever secret type the
-  session's method asks for (a session has one method, so one secret).
+- A session looks up the item named `wayterm/<session name>` with
+  `bw list items --search wayterm/<name> --nointeraction`. Every `bw`
+  search matches substrings, `bw get` included, so the results also hold
+  items like `wayterm/<name>-db`: Wayterm takes the password only when
+  exactly one item's name equals `wayterm/<name>`, letter case included.
+- That item's login password is the secret, unchanged, and it answers
+  whichever secret type the session's method asks for (a session has one
+  method, so one secret).
+- The output holds whole vault items. It stays in memory that is wiped
+  after the lookup, only names and that one password are decoded, and
+  neither the output nor a parser's message about it is logged.
 - The vault session key is read from `BW_SESSION` in Wayterm's
   environment when the source is built and handed to the child through its
   environment only — never argv, which any local user can read in
   `/proc/<pid>/cmdline`. Wayterm never writes `BW_SESSION` itself.
 - Each lookup runs one `bw` with a 10 s timeout (then it is killed);
-  nothing is cached between connects. A missing binary, non-zero exit,
-  timeout or empty output is a logged miss that falls through to the
-  prompt.
+  nothing is cached between connects. A missing binary, non-zero exit (a
+  locked vault), timeout, unreadable output or output over 16 MiB is a
+  logged miss that falls through to the prompt; so is no item of that
+  name, more than one, or one without a password.
 - Storing answers `Unavailable`.
 
 ## Settings
@@ -194,6 +206,20 @@ one entry. The Bitwarden source keys on the session name instead.
 
 ## Limitations
 
+- An SSH secret can outlive its sign-in in memory that Wayterm cannot wipe.
+  russh wipes the password it is given, but not keyboard-interactive answers,
+  a PuTTY key's passphrase, or the packets it assembles before encrypting
+  them. GTK holds what is typed in a dialog until that closes, and can leave
+  copies behind; the fields that save or change a secret (§Saving and
+  deleting, §Saved credentials) are also read through a copy that is not
+  wiped. A core dump, swap, or a process that may read Wayterm's memory can
+  reveal such a remnant.
+- Wayterm does not mark itself undumpable (`PR_SET_DUMPABLE`), which would
+  keep these remnants out of core dumps and away from the user's other
+  processes. xdg-desktop-portal identifies an unsandboxed caller through
+  `/proc/<pid>/root`, which that hides, and then refuses the call: no
+  light/dark preference, and no other portal either. It would also leave no
+  core dump of a crash.
 - Only SSH passwords and key passphrases can be saved from the UI. VNC and
   RDP prompt on every connect unless the keyring already holds the secret
   (stored by another tool under the session's id or name) or Bitwarden
@@ -203,6 +229,7 @@ one entry. The Bitwarden source keys on the session name instead.
   an entry in Settings, though not read it.
 - Bitwarden is read-only and matches one exact item name, so sessions
   that share a name resolve the same item, whatever host each points at.
+  Two items with that name are a miss, not a choice.
 - A secret typed at the prompt is not offered for saving; it only replaces
   a saved SSH password the server rejected.
 - Deleting a session whose corrected password was stored beside another

@@ -63,8 +63,9 @@ build without it, which CI's `minimal` job keeps passing.
   commit SHA with its version in a trailing comment, so a moved tag
   cannot change what runs; Dependabot updates the SHA and comment
   together. Both wait seven days after a release before proposing it;
-  security updates do not wait. The Rust toolchain is installed with the
-  runner's own `rustup`, not an action.
+  security updates do not wait. The release build images' digests are
+  updated too, three days after a push (doc 14 §Build images). The Rust
+  toolchain is installed with the runner's own `rustup`, not an action.
 
 ## Unit and display-free tests
 
@@ -92,6 +93,11 @@ Highlights:
   answers mapped to its own decision (`src/ui/dialogs/hostkey/tests.rs`);
   the connect flow seeding each hop from its row and saving what each hop
   accepted to its own row (`src/ui/tabs/ssh.rs`).
+- **Challenges:** a server's texts cleaned, shortened and refused past the
+  limits (`src/transport/auth/challenge/tests.rs`), also from an in-process
+  russh server, where cleaning never changes whether the saved password
+  answers (`src/transport/auth/tests.rs`); the heading that names who asks
+  (`src/ui/dialogs/auth/tests.rs`).
 - **Wiring:** `FakeBackend` drives the pump, bridge and drain
   (`src/ui/tabs/terminal_tab/tests.rs`, `tests/local_serial_flow.rs`).
 - **Reconnect:** the policy and driver against tokio's paused clock, so the
@@ -102,8 +108,10 @@ Highlights:
   `strict` and `accept-new`. A changed key accepted for the session
   connects and joins its set, a denied one is `HostKeyRejected`, a redial
   with the saved set is not asked again, and another session is never
-  handed that connection (`tests/host_key_types.rs`; the two ECDSA cases
-  skip without `ssh-keygen`).
+  handed that connection. A known RSA key matches with either SHA-2
+  signature, and a server signing only with SHA-1 is refused
+  (`tests/host_key_types.rs`; the ECDSA and RSA cases skip without
+  `ssh-keygen`).
 - **Keepalives:** an in-process russh server behind a proxy that goes
   silent: keepalives close the connection, and the pool dials fresh while
   the dead one is still held (`tests/keepalive.rs`).
@@ -126,7 +134,10 @@ Highlights:
   `Include` chain with cycles, depth cap and non-regular files,
   `ProxyJump`), position remapping, a JSON export → import roundtrip,
   newer-version refusal, no secret in an export, one fixture per foreign
-  format (`src/transfer/tests.rs`).
+  format (`src/transfer/tests.rs`); a security warning for every risky
+  setting, imported text that cannot disguise itself
+  (`src/transfer/warnings/tests.rs`), and padding that cannot hide one
+  (`src/ui/settings/backup.rs`).
 - **SFTP sidebar, Tunnels dialog, session dialog, host picker, tab state,
   status bar, tray:** their display-free models.
 - **Tray over D-Bus:** the item's and the menu's calls and properties as
@@ -164,7 +175,7 @@ terminal, including a non-UTF-8 byte.
 GTK binds to the first thread that initializes it, so every widget check
 in the library runs from one ignored test, `ui::gtk_tests::widgets`, under
 xvfb, with GLib warnings and criticals made fatal for each check. It
-covers the session dialog, Tunnels dialog, session tree (menu, nesting,
+covers the challenge dialog, session dialog, Tunnels dialog, session tree (menu, nesting,
 drag moves, folder cycles), SFTP sidebar (the header's column menu, a
 file opened and its save uploaded through a fake task, a local tab's
 sidebar over the real file task), side dock, host

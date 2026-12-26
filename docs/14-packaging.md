@@ -74,18 +74,32 @@ adds nothing to the package's `Depends`.
 
 ### AppImage
 
-`packaging/appimage/wayterm.yml` is a pkg2appimage recipe built from the
-`.deb`: pkg2appimage resolves the runtime libraries (GTK 4, VTE) from the
-Ubuntu resolute (26.04) archive, the release the `.deb` is built on, and
-the recipe copies the desktop file and the 256 px icon to the AppImage
-root. It also removes the bundled `libGLESv2`: that library must match the
-host's `libGLdispatch`, which the image leaves out like the rest of
-libglvnd, and a mismatched pair crashes GTK at startup. The host's copy is
-used instead.
+`packaging/appimage/build.sh` builds it from the `.deb`, on the Ubuntu
+release the `.deb` was built on, and puts it in `target/appimage/out/`:
+
+- pkg2appimage and `AppRun`, the image's entry point, are pinned by
+  checksum in the script and checked before use.
+- `apt-get` resolves and downloads the runtime libraries (GTK 4, VTE and
+  their dependencies) from the running release's archive, with its
+  `-updates` and `-security` suites. It checks the archive's signature
+  against the Ubuntu keyring and every package against the signed index.
+  It runs in a private state directory, needs no root, and leaves out the
+  packages an AppImage takes from its host, which pkg2appimage lists.
+- pkg2appimage gets those files and nothing else: its downloads go
+  through a `wget` stand-in that hands it the checked `AppRun` and
+  refuses any other URL. The list of libraries to leave out is the one
+  inside the pinned tool.
+
+An input that is missing or does not match fails the build.
+
+The recipe, `packaging/appimage/wayterm.yml`, copies the desktop file and
+the 256 px icon to the AppImage root. It also removes the bundled
+`libGLESv2`: that library must match the host's `libGLdispatch`, which the
+image leaves out like the rest of libglvnd, and a mismatched pair crashes
+GTK at startup. The host's copy is used instead.
 
 ```sh
-WAYTERM_DEB=$PWD/target/debian/wayterm_<ver>_amd64.deb \
-  ./pkg2appimage packaging/appimage/wayterm.yml
+packaging/appimage/build.sh target/debian/wayterm_<ver>_amd64.deb
 ```
 
 ### Arch package
@@ -135,6 +149,11 @@ modules, then Wayterm.
 flatpak-builder --user --install build-dir packaging/flatpak/com.alex-eckstein.wayterm.json
 ```
 
+The Flatpak's id is `com.alex_eckstein.wayterm`: Flatpak allows a hyphen
+only in an id's last segment. The app inside keeps its own id (§App
+icon). The manifest renames the desktop entry, metainfo and icon to match
+the Flatpak's id, and lets the sandbox own the app's bus name.
+
 The build has no network. Everything it uses is a source with a sha256,
 which `flatpak-builder` downloads and checks first:
 
@@ -175,15 +194,50 @@ file transfers). Inside the sandbox the keyring source uses the portal
 `.deb` with `cargo-deb` on `ubuntu-latest` (Ubuntu 26.04, as CI uses),
 where `build.rs` downloads the pinned Zig and builds libghostty-vt for a
 baseline CPU (doc 02 §libghostty-vt pin),
-builds the AppImage from it with a pkg2appimage pinned by checksum,
-builds the Arch package with `makepkg` in an `archlinux:latest`
-container and the RPM with `rpmbuild` in a `fedora:latest` one, and
-attaches all four to the GitHub Release for that tag. A manual run (`workflow_dispatch`) builds the artifacts without releasing. The
-workflow's token is read-only; only the job that publishes, which runs no
-build, gets one that can write. The `deb` job fails before building
-unless the tag matches `Cargo.toml`'s `version`, and the Release's notes
-are generated from the merged PRs, then edited to lead with what the
+builds the AppImage from it out of verified inputs (§AppImage),
+builds the Arch package with `makepkg` in an Arch container and the RPM
+with `rpmbuild` in a Fedora one (§Build images), and attaches all four,
+with their `SHA256SUMS`, to the GitHub Release for that tag. No job
+restores a cache, so nothing an earlier run left behind reaches a
+package. A manual run (`workflow_dispatch`) builds the artifacts and
+`SHA256SUMS` without attesting or releasing them. The `deb` job fails
+before building unless the tag matches `Cargo.toml`'s `version`. The
+Release's notes start with how to verify a download, followed by a list
+generated from the merged PRs; they are then edited to lead with what the
 release is, how to install it, and its limitations.
+
+The workflow's token is read-only. Two jobs, which run no build, get more:
+`provenance` can sign and store attestations, and `release` can write to
+the repository.
+
+### Verifying a download
+
+`SHA256SUMS` catches a damaged or incomplete download. It comes from the
+same page as the packages, so it does not show where they came from.
+Build provenance does: `actions/attest-build-provenance` signs a statement
+that this repository's workflow built each file, `SHA256SUMS` included,
+from the tag's commit. Checking it needs the GitHub CLI, signed in:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+gh attestation verify <file> --repo AlexEckstein/Wayterm --source-ref refs/tags/v<version>
+```
+
+### Build images
+
+`.github/containers/Dockerfile` pins the Arch and Fedora images by the
+digest of their `latest` tag, and the workflow's `images` job reads them
+from it. The file is never built: Dependabot does not update a workflow's
+`container:` key, but it does update the digest in a `FROM` line, and
+proposes one once `latest` has been out for three days.
+
+A pin fixes the image, not what is installed in it: `pacman` and `dnf`
+still fetch the distribution's current, signed packages. On an old Arch
+image the keyring may not know the keys that sign them, so the `arch` job
+creates a local signing key and upgrades `archlinux-keyring` before
+anything else.
+
+### Steps
 
 A release goes out like this:
 
@@ -210,7 +264,9 @@ A release goes out like this:
 5. The annotated tag `v<version>` is pushed; a published tag is never
    moved.
 6. The workflow publishes the Release, the notes get their lead
-   paragraph, and the assets are verified from the published release.
+   paragraph, and the assets are downloaded from the published release
+   and verified (§Verifying a download). Rerunning the workflow writes the
+   notes again, without the edits.
 
 ## Limitations
 
@@ -221,6 +277,13 @@ A release goes out like this:
   opened from the SFTP sidebar to another application (doc 07 §Opening
   files). It is not on Flathub.
 - The AppImage, `.deb`, Arch package, RPM and Flatpak target x86_64 only.
+- The packages carry no signature of their own, so `apt`, `pacman` and
+  `dnf` cannot check them; only the attestation shows where they came
+  from. Releases up to 0.3.1 have neither an attestation nor `SHA256SUMS`.
+- The pins cover the two build images, not the packages installed in them
+  or on the Ubuntu runner, nor the Rust toolchain, which is the current
+  stable. No pull request check runs in the pinned images, so a new digest
+  is tried by a `workflow_dispatch` run.
 - The RPM is built on the newest Fedora. It requires library sonames
   and glibc 2.39 symbols, not Fedora package versions, but it has been
   installed on no system yet, and older Fedora releases, RHEL and
@@ -234,6 +297,9 @@ A release goes out like this:
   the image's name carries it), so it does not run on Ubuntu 24.04 or
   Debian 13. The `.deb` uses the system's libraries and needs only
   what its `Depends` names (libc6 2.39 at 0.1.0).
-- The recipe names its archive (`resolute`) while the workflow follows
-  `ubuntu-latest`: when GitHub moves `ubuntu-latest` to a newer Ubuntu,
-  the recipe must move with it.
+- `AppRun` and pkg2appimage are published only under `continuous` tags.
+  When upstream replaces or removes either file, the AppImage job fails
+  until its checksum, or its address, is reviewed and updated.
+- The bundled libraries are the archive's versions on the day of the
+  build, so two builds of one commit can differ, and a security fix in one
+  of them reaches AppImage users only with the next release.

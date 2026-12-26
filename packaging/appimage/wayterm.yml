@@ -1,22 +1,13 @@
-# pkg2appimage recipe. CI-only tooling: the release workflow builds the
-# .deb with cargo-deb first and points WAYTERM_DEB at it; pkg2appimage
-# then resolves the runtime libraries (GTK 4, VTE) from the resolute archive,
-# the Ubuntu release `ubuntu-latest` builds the .deb on.
-#
-#   WAYTERM_DEB=$PWD/target/debian/wayterm_<ver>_amd64.deb \
-#     ./pkg2appimage packaging/appimage/wayterm.yml
+# pkg2appimage recipe, run by build.sh, which fetches and verifies every
+# input and points WAYTERM_DEBS at the .deb and its runtime libraries. There
+# is no `dist` or `sources` here: with them pkg2appimage downloads packages
+# itself, checking neither signatures nor hashes.
 
 app: wayterm
 
 ingredients:
-  dist: resolute
-  sources:
-    - deb http://archive.ubuntu.com/ubuntu/ resolute main universe
-    - deb http://archive.ubuntu.com/ubuntu/ resolute-updates main universe
   script:
-    - cp "${WAYTERM_DEB}" .
-  packages:
-    - wayterm
+    - cp "${WAYTERM_DEBS}"/*.deb .
 
 script:
   # The .deb already installs the desktop file, metainfo and hicolor icons
