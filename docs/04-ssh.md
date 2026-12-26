@@ -515,7 +515,8 @@ The SSH tab's connect flow owns one `ForwardEngine` per live connection
   remote and pipes both directions with `copy_bidirectional`. A refused
   remote closes only that socket; the listener keeps serving.
 - `set_enabled` toggles one rule live; `stop` closes listeners and aborts
-  the per-connection tasks.
+  the per-connection tasks. Both close the listening socket before they
+  return and report `Stopped`, so the next engine can bind the same port.
 - Status flows as `ForwardEvent`s — `Listening`, `Active { conns }`,
   `LastFailed { error }`, `Stopped` — one per transition.
 - Listeners close when their tab closes or lets go of its connection

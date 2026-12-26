@@ -21,10 +21,13 @@
 //! direct-tcpip path (`tests/forward_sshd.rs`).
 
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::io;
+use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -100,14 +103,48 @@ impl EngineInner {
     }
 }
 
+/// A rule's listening socket, shared by its task and the engine. An aborted
+/// task drops what it owns only once the runtime gets to it; closing the
+/// socket here frees the port at once, for the next engine to bind.
+enum Socket {
+    Binding,
+    Open(TcpListener),
+    Closed,
+}
+
+impl Socket {
+    /// Stop listening. Dropping the listener is not enough: a child forked
+    /// for a shell or a helper holds a copy of it until it execs, and the
+    /// port stays open that long. A shutdown reaches every copy.
+    fn close(&mut self) {
+        if let Socket::Open(listener) = std::mem::replace(self, Socket::Closed) {
+            // SAFETY: a plain call on a descriptor `listener` keeps open.
+            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+        }
+    }
+}
+
+/// The next connection, or `None` once the rule was stopped.
+async fn accept(socket: &Mutex<Socket>) -> Option<io::Result<TcpStream>> {
+    poll_fn(|cx| match &*lock(socket) {
+        Socket::Open(listener) => listener
+            .poll_accept(cx)
+            .map(|accepted| Some(accepted.map(|(stream, _)| stream))),
+        Socket::Binding | Socket::Closed => Poll::Ready(None),
+    })
+    .await
+}
+
 /// One serving rule: its listener and the connections it accepted.
 struct RuleTasks {
+    socket: Arc<Mutex<Socket>>,
     listener: JoinHandle<()>,
     conns: Vec<JoinHandle<()>>,
 }
 
 impl RuleTasks {
-    fn abort(self) {
+    fn stop(self) {
+        lock(&self.socket).close();
         self.listener.abort();
         self.conns.iter().for_each(JoinHandle::abort);
     }
@@ -202,10 +239,17 @@ impl ForwardEngine {
         if tasks.contains_key(&id) {
             return;
         }
-        let listener = tokio::spawn(serve_rule(Arc::clone(&self.inner), id, rule.clone()));
+        let socket = Arc::new(Mutex::new(Socket::Binding));
+        let listener = tokio::spawn(serve_rule(
+            Arc::clone(&self.inner),
+            id,
+            rule.clone(),
+            Arc::clone(&socket),
+        ));
         tasks.insert(
             id,
             RuleTasks {
+                socket,
                 listener,
                 conns: Vec::new(),
             },
@@ -216,7 +260,7 @@ impl ForwardEngine {
     fn stop_rule(&self, id: RuleId, announce: bool) {
         let tasks = lock(&self.inner.tasks).remove(&id);
         if let Some(tasks) = tasks {
-            tasks.abort();
+            tasks.stop();
             tracing::info!(rule = id, "forward stopped");
             if announce {
                 self.inner.emit(id, ForwardState::Stopped);
@@ -232,12 +276,17 @@ impl ForwardEngine {
     }
 }
 
-/// One rule's listener: bind, then accept forever (abortion by `stop` /
-/// `set_enabled(false)` closes the listener). A dead underlying
+/// One rule's listener: bind, then accept until `stop` or
+/// `set_enabled(false)` closes `socket`. A dead underlying
 /// connection surfaces here as `LastFailed` on the next accepted socket —
 /// the listener itself is a local socket and stays up; the reconnect
 /// driver replaces the whole engine on a fresh connection `Arc`.
-async fn serve_rule(inner: Arc<EngineInner>, id: RuleId, rule: ForwardRule) {
+async fn serve_rule(
+    inner: Arc<EngineInner>,
+    id: RuleId,
+    rule: ForwardRule,
+    socket: Arc<Mutex<Socket>>,
+) {
     // An empty bind means loopback, never 0.0.0.0: doc 09's example binds
     // 127.0.0.1, and a tunnel that silently listens on every interface
     // would be a safety hole, not a convenience.
@@ -259,6 +308,16 @@ async fn serve_rule(inner: Arc<EngineInner>, id: RuleId, rule: ForwardRule) {
             return inner.emit(id, ForwardState::LastFailed { error });
         }
     };
+    {
+        // `Listening` goes out under the lock, so it never follows the
+        // `Stopped` of a rule stopped meanwhile.
+        let mut socket = lock(&socket);
+        if matches!(*socket, Socket::Closed) {
+            return;
+        }
+        *socket = Socket::Open(listener);
+        inner.emit(id, ForwardState::Listening);
+    }
     tracing::info!(
         rule = id,
         bind_addr = %bind_addr,
@@ -267,10 +326,9 @@ async fn serve_rule(inner: Arc<EngineInner>, id: RuleId, rule: ForwardRule) {
         remote_port = rule.remote_port,
         "forward listening"
     );
-    inner.emit(id, ForwardState::Listening);
     let active = Arc::new(AtomicU32::new(0));
-    loop {
-        let Ok((socket, _)) = listener.accept().await else {
+    while let Some(accepted) = accept(&socket).await {
+        let Ok(stream) = accepted else {
             // Out of descriptors, most likely, and the error repeats at
             // once: wait, so a flood of local connections cannot spin a
             // worker.
@@ -282,7 +340,7 @@ async fn serve_rule(inner: Arc<EngineInner>, id: RuleId, rule: ForwardRule) {
             id,
             rule.clone(),
             Arc::clone(&active),
-            socket,
+            stream,
         ));
         let mut tasks = lock(&inner.tasks);
         if let Some(entry) = tasks.get_mut(&id) {
