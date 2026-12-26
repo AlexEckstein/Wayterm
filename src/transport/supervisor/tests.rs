@@ -427,6 +427,25 @@ fn client_config_carries_the_keepalive_and_the_hosts_key_types() {
     assert_eq!(unknown.preferred.key, Preferred::DEFAULT.key);
 }
 
+/// russh's own offer, in its order, plus groups 16 and 18 before group 14.
+#[test]
+fn client_config_offers_dh_groups_16_and_18_before_14() {
+    use russh::kex::{DH_G14_SHA256, DH_G16_SHA512, DH_G18_SHA512};
+    let auth = hop(crate::store::model::HostKeyPolicy::Strict, &[]);
+    let offer = client_config(&params("a"), &auth).preferred.kex.to_vec();
+    let at = offer
+        .iter()
+        .position(|name| *name == DH_G16_SHA512)
+        .unwrap();
+    assert_eq!(
+        offer[at..at + 3],
+        [DH_G16_SHA512, DH_G18_SHA512, DH_G14_SHA256]
+    );
+    let mut rest = offer;
+    rest.drain(at..at + 2);
+    assert_eq!(rest, *Preferred::DEFAULT.kex);
+}
+
 /// Off offers only `none`; on puts delayed zlib first and keeps `none`
 /// for servers without it.
 #[test]

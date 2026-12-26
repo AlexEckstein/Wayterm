@@ -35,10 +35,9 @@ impl server::Handler for Server {
 async fn start_server(keys: Vec<PrivateKey>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let config = Arc::new(server::Config {
-        keys,
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = keys;
+    let config = Arc::new(config);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let config = Arc::clone(&config);

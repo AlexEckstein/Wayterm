@@ -53,12 +53,10 @@ impl server::Handler for Echo {
 async fn start_server(offered: &'static [Name]) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let mut config = server::Config {
-        preferred: Preferred {
-            compression: offered.into(),
-            ..Preferred::default()
-        },
-        ..server::Config::default()
+    let mut config = server::Config::default();
+    config.preferred = Preferred {
+        compression: offered.into(),
+        ..Preferred::default()
     };
     config.keys.push(common::host_key());
     let config = Arc::new(config);

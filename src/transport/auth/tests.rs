@@ -195,12 +195,11 @@ impl server::Handler for Server {
 
 /// A connected, unauthenticated session with a server running `script`.
 async fn connect(script: Script, log: &Log) -> SshConnection {
-    let config = Arc::new(server::Config {
-        methods: MethodSet::from(&script.offers[..]),
-        auth_rejection_time: std::time::Duration::ZERO,
-        keys: vec![random_key()],
-        ..server::Config::default()
-    });
+    let mut config = server::Config::default();
+    config.methods = MethodSet::from(&script.offers[..]);
+    config.auth_rejection_time = std::time::Duration::ZERO;
+    config.keys = vec![random_key()];
+    let config = Arc::new(config);
     let handler = Server {
         offers: MethodSet::from(&script.offers[..]),
         script,
