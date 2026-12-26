@@ -88,7 +88,7 @@ pub fn password_creds(password: &str) -> CredentialManager {
 /// Answers password-shaped prompts (including the chain's retry) with
 /// `password`, anything else with an empty string.
 pub fn password_responder(password: &str) -> ChallengeResponder {
-    let password = password.to_string();
+    let password = Zeroizing::new(password.to_string());
     Arc::new(move |challenge: &Challenge| {
         Some(
             challenge
@@ -98,7 +98,7 @@ pub fn password_responder(password: &str) -> ChallengeResponder {
                     if p.prompt.to_ascii_lowercase().contains("password") {
                         password.clone()
                     } else {
-                        String::new()
+                        Zeroizing::default()
                     }
                 })
                 .collect(),
@@ -134,7 +134,7 @@ pub fn no_auth() -> HopAuth {
 
 /// Answers every prompt with `answer` (keyboard-interactive via PAM).
 pub fn answer_all(answer: &str) -> ChallengeResponder {
-    let answer = answer.to_string();
+    let answer = Zeroizing::new(answer.to_string());
     Arc::new(move |challenge: &Challenge| Some(vec![answer.clone(); challenge.prompts.len()]))
 }
 

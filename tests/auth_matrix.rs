@@ -46,6 +46,7 @@ use wayterm::transport::auth::{
     AuthConfig, AuthMethodKind, AuthOutcome, Challenge, ChallengeResponder, authenticate_chain,
 };
 use wayterm::transport::credentials::CredentialManager;
+use zeroize::Zeroizing;
 
 const MODE_PASSWORD: &str = "password-only";
 const MODE_KBD_INTERACTIVE: &str = "kbd-interactive-only";
@@ -111,7 +112,7 @@ fn gate(name: &str, mode: &str) -> Option<Fixture> {
 /// wrong-password re-prompt ("Password (retry): ") is password-shaped too, so
 /// this doubles as the retry responder — exactly as the GTK dialog would.
 fn password_responder(answer: &str, seen: Option<Arc<Mutex<Vec<String>>>>) -> ChallengeResponder {
-    let answer = answer.to_string();
+    let answer = Zeroizing::new(answer.to_string());
     Arc::new(move |challenge: &Challenge| {
         if let Some(seen) = &seen
             && let Ok(mut log) = seen.lock()
@@ -126,7 +127,7 @@ fn password_responder(answer: &str, seen: Option<Arc<Mutex<Vec<String>>>>) -> Ch
                     if p.prompt.to_ascii_lowercase().contains("password") {
                         answer.clone()
                     } else {
-                        String::new()
+                        Zeroizing::default()
                     }
                 })
                 .collect(),

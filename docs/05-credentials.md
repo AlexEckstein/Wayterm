@@ -32,9 +32,12 @@ remembers the source that answered, and `ask`.
 The chain is built per connect from the Settings rows, so a toggle applies
 to the next connect. Nothing is cached across connects: a secret stays in
 memory only for the dial that asked for it (a TTL cache was rejected for
-that reason). A jump host's chain is its own session's. When the keyring cannot be reached, the prompt's
-instructions line reads "Keyring unavailable — prompting for
-credentials.", so a prompt that used to be answered silently is explained.
+that reason). An SSH password, passphrase or typed answer is wiped from
+Wayterm's own memory as soon as it is no longer needed; what libraries keep
+is under §Limitations. A jump host's chain is its own session's. When the
+keyring cannot be reached, the prompt's instructions line reads "Keyring
+unavailable — prompting for credentials.", so a prompt that used to be
+answered silently is explained.
 
 Every protocol uses the same chain, with a secret type per need:
 
@@ -195,6 +198,18 @@ one entry. The Bitwarden source keys on the session name instead.
 
 ## Limitations
 
+- An SSH secret can outlive its sign-in in memory that Wayterm cannot wipe.
+  russh wipes the password it is given, but not keyboard-interactive answers,
+  a PuTTY key's passphrase, or the packets it assembles before encrypting
+  them. GTK holds what is typed in a dialog until that closes, and can leave
+  copies behind. A core dump, swap, or a process that may read Wayterm's
+  memory can reveal such a remnant.
+- Wayterm does not mark itself undumpable (`PR_SET_DUMPABLE`), which would
+  keep these remnants out of core dumps and away from the user's other
+  processes. xdg-desktop-portal identifies an unsandboxed caller through
+  `/proc/<pid>/root`, which that hides, and then refuses the call: no
+  light/dark preference, and no other portal either. It would also leave no
+  core dump of a crash.
 - Only SSH passwords and key passphrases can be saved from the UI. VNC and
   RDP prompt on every connect unless the keyring already holds the secret
   (stored by another tool under the session's id or name) or Bitwarden

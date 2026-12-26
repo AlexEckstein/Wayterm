@@ -29,7 +29,7 @@ pub enum AuthMethod {
     Password(String),
     Key {
         path: String,
-        passphrase: Option<String>,
+        passphrase: Option<Zeroizing<String>>,
     },
     Agent,
     KeyboardInteractive,
@@ -246,7 +246,7 @@ pub(crate) fn auth_config<'a>(
         AuthMethod::Key { path, passphrase } => {
             config.key_path = Some(path.clone());
             config.key_passphrase = match passphrase {
-                Some(pw) => Some(Zeroizing::new(pw.clone().into_bytes())),
+                Some(pw) => Some(Zeroizing::new(pw.as_bytes().to_vec())),
                 // Only an encrypted key prompts; nothing can rescue a
                 // missing or corrupt one.
                 None if key_needs_passphrase(path) => Some(
@@ -451,7 +451,7 @@ mod tests {
     fn key_uses_an_inline_passphrase() {
         let method = AuthMethod::Key {
             path: "/tmp/key".into(),
-            passphrase: Some("inline-pass".into()),
+            passphrase: Some(Zeroizing::new("inline-pass".into())),
         };
         let creds = no_creds();
         let config = auth_config(&method, &creds, None).unwrap();
@@ -503,7 +503,8 @@ mod tests {
 
     #[test]
     fn keyboard_interactive_keeps_the_responder() {
-        let responder: ChallengeResponder = Arc::new(|_| Some(vec!["answer".into()]));
+        let responder: ChallengeResponder =
+            Arc::new(|_| Some(vec![Zeroizing::new("answer".into())]));
         let creds = no_creds();
         let config =
             auth_config(&AuthMethod::KeyboardInteractive, &creds, Some(responder)).unwrap();

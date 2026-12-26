@@ -304,11 +304,14 @@ async fn keyboard_interactive_exchange(
         } else {
             responder(&challenge)
         };
-        let Some(answers) = answers else {
+        let Some(mut answers) = answers else {
             return Ok(Exchange::Cancelled);
         };
+        // russh takes plain strings and does not wipe them. Moved rather
+        // than copied, so there is no second copy.
+        let answers = answers.iter_mut().map(|a| std::mem::take(&mut **a));
         response = handle
-            .authenticate_keyboard_interactive_respond(answers)
+            .authenticate_keyboard_interactive_respond(answers.collect())
             .await
             .map_err(|e| format!("kbd-interactive respond: {e}"))?;
     }

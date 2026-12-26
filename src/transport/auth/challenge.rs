@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use russh::client::Prompt;
+use zeroize::Zeroizing;
 
 /// Prompts a server may put in one keyboard-interactive round.
 const MAX_PROMPTS: usize = 16;
@@ -39,7 +40,8 @@ pub struct Challenge {
 
 /// Answers a challenge (the GTK dialog, or a test closure), one answer per
 /// prompt. `None` means the user cancelled.
-pub type ChallengeResponder = Arc<dyn Fn(&Challenge) -> Option<Vec<String>> + Send + Sync>;
+pub type ChallengeResponder =
+    Arc<dyn Fn(&Challenge) -> Option<Vec<Zeroizing<String>>> + Send + Sync>;
 
 impl Challenge {
     /// Wayterm's own question: one masked field.

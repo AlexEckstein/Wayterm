@@ -277,7 +277,10 @@ impl Attempt {
             let answer = answers.lock().unwrap().pop_front();
             answer
                 .unwrap_or_else(|| panic!("unexpected dialog: {text}"))
-                .map(|answers| answers.split('|').map(str::to_string).collect())
+                .map(|answers| {
+                    let own = |answer: &str| Zeroizing::new(answer.to_string());
+                    answers.split('|').map(own).collect()
+                })
         });
 
         let method = match (self.kbd_session, self.agent_session) {

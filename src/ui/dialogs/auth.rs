@@ -4,10 +4,13 @@
 //! Prompts with `echo == false` get a masked entry. Answers are never
 //! logged or trimmed.
 
+use std::ffi::CStr;
 use std::sync::Arc;
 
 use gtk4::glib;
+use gtk4::glib::translate::ToGlibPtr;
 use gtk4::prelude::*;
+use zeroize::Zeroizing;
 
 pub use crate::transport::auth::{Asker, Challenge, ChallengePrompt, ChallengeResponder};
 use crate::ui::widgets::{Modal, ok_cancel_row, set_margins, wrapped_label};
@@ -56,10 +59,12 @@ pub fn server_heading(account: &str) -> String {
 
 /// Exactly one answer per prompt, verbatim: extra values are dropped,
 /// missing ones are empty.
-pub fn responses_from_fields(prompts: &[ChallengePrompt], fields: &[String]) -> Vec<String> {
-    (0..prompts.len())
-        .map(|i| fields.get(i).cloned().unwrap_or_default())
-        .collect()
+pub fn responses_from_fields(
+    prompts: &[ChallengePrompt],
+    mut fields: Vec<Zeroizing<String>>,
+) -> Vec<Zeroizing<String>> {
+    fields.resize_with(prompts.len(), Zeroizing::default);
+    fields
 }
 
 /// Run `f` on the GTK main thread and wait for its result (inline if this
@@ -94,7 +99,11 @@ pub fn top_level_parent() -> Option<gtk4::Window> {
 /// Show the dialog and return the answers. `None` when the user cancels —
 /// and for an empty prompt list, so the chain aborts instead of sending
 /// nothing.
-pub fn run_challenges(name: &str, heading: &str, challenge: &Challenge) -> Option<Vec<String>> {
+pub fn run_challenges(
+    name: &str,
+    heading: &str,
+    challenge: &Challenge,
+) -> Option<Vec<Zeroizing<String>>> {
     if challenge.prompts.is_empty() {
         return None;
     }
@@ -105,14 +114,23 @@ pub fn run_challenges(name: &str, heading: &str, challenge: &Challenge) -> Optio
     let (vbox, entries) = challenge_form(heading, challenge);
     let (for_ok, prompts) = (entries.clone(), challenge.prompts.clone());
     vbox.append(&ok_cancel_row(&modal, move || {
-        let values: Vec<String> = for_ok.iter().map(|e| e.text().to_string()).collect();
-        Some(responses_from_fields(&prompts, &values))
+        let values = for_ok.iter().map(typed_secret).collect();
+        Some(responses_from_fields(&prompts, values))
     }));
     modal.window.set_child(Some(&vbox));
     if let Some(first) = entries.first() {
         first.grab_focus();
     }
     modal.run()
+}
+
+/// What is typed in `entry`. `EditableExt::text` returns a copy that is
+/// freed without being wiped.
+fn typed_secret(entry: &gtk4::Editable) -> Zeroizing<String> {
+    // SAFETY: GTK returns a NUL-terminated string that the entry owns and
+    // keeps until its text changes, which cannot happen during the copy.
+    let text = unsafe { CStr::from_ptr(gtk4::ffi::gtk_editable_get_text(entry.to_glib_none().0)) };
+    Zeroizing::new(text.to_string_lossy().into_owned())
 }
 
 /// The dialog's content above the buttons, and its entries in order. The
@@ -181,7 +199,7 @@ fn text_label(text: &str) -> gtk4::Label {
 /// `name` whose server is `account`.
 pub fn challenge_responder_with<R>(name: String, account: String, runner: R) -> ChallengeResponder
 where
-    R: Fn(&str, &str, &Challenge) -> Option<Vec<String>> + Send + Sync + 'static,
+    R: Fn(&str, &str, &Challenge) -> Option<Vec<Zeroizing<String>>> + Send + Sync + 'static,
 {
     let runner = Arc::new(runner);
     Arc::new(move |challenge: &Challenge| {
