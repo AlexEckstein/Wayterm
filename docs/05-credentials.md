@@ -20,8 +20,9 @@ Code: `src/transport/credentials.rs` (sources, the chain),
 1. **Keyring** — the OS keyring (§Keyring).
 2. **Bitwarden** — only when enabled (§Bitwarden).
 3. **Prompt** — the challenge dialog with one masked field ("Password: ",
-   or "Passphrase: " for a key passphrase); always last. Cancelling it
-   aborts the connect cleanly.
+   or "Passphrase: " for a key passphrase), headed as Wayterm's own
+   question rather than a server's (doc 04 §Challenges); always last.
+   Cancelling it aborts the connect cleanly.
 
 An SSH password session tries keys that need no typing between the saved
 sources and the prompt (doc 04 §Password sessions), so
