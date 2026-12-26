@@ -41,3 +41,19 @@ updates:
           - "*"
     commit-message:
       prefix: "chore"
+
+  # The release build images, pinned by digest.
+  - package-ecosystem: docker
+    directory: "/.github/containers"
+    schedule:
+      interval: weekly
+    # Counted from the last push of `latest`. Arch pushes about weekly, so a
+    # week's wait would hold its updates back for good.
+    cooldown:
+      default-days: 3
+    groups:
+      release-images:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "chore"
