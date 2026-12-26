@@ -34,11 +34,14 @@ impl RateMeter {
     /// was reset).
     pub fn add(&mut self, counters: Counters, at: Instant) -> Option<Rate> {
         let rate = self.last.as_ref().and_then(|(last, then)| {
-            let millis = at.checked_duration_since(*then)?.as_millis() as u64;
+            let millis = at.checked_duration_since(*then)?.as_millis();
             if millis == 0 || last.interface != counters.interface {
                 return None;
             }
-            let per_sec = |now: u64, before: u64| Some(now.checked_sub(before)? * 1000 / millis);
+            let per_sec = |now: u64, before: u64| {
+                let bytes = u128::from(now.checked_sub(before)?);
+                Some(u64::try_from(bytes * 1000 / millis).unwrap_or(u64::MAX))
+            };
             Some(Rate {
                 interface: counters.interface.clone(),
                 rx_per_sec: per_sec(counters.rx, last.rx)?,

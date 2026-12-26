@@ -4,8 +4,8 @@
 //! display-free; the GTK part only gathers [`DialogFields`]. Choosing a
 //! type reveals that type's group (SSH: auth, tmux, compression, jump
 //! host, forwards; serial: line settings; RDP: domain, resolution, depth;
-//! local: shell and directory; VNC: a note that its password lives in the
-//! keyring). Only the selected group's values are stored.
+//! local: shell and directory; VNC: notes that it is not encrypted and that
+//! its password lives in the keyring). Only the selected group's values are stored.
 //! Types with a terminal also show the Terminal group: the session's
 //! backend and color scheme overrides.
 //!
@@ -44,6 +44,8 @@ use secret::{KEY_PASSPHRASE, PASSWORD, SecretChange, SecretRows, SshSecret};
 // GTK layer
 // ---------------------------------------------------------------------------
 
+const VNC_UNENCRYPTED_NOTE: &str =
+    "VNC is not encrypted. Tunnel it over SSH on untrusted networks.";
 const VNC_KEYRING_NOTE: &str = "The VNC password is looked up in your OS keyring \
                                 (saved sessions only) — never stored in Wayterm's database. \
                                 Save it with your keyring tools (or via KeePassXC's Secret \
@@ -596,13 +598,15 @@ impl SessionDialog {
         let rdp_color_depth = rdp.dropdown("Color Depth:", &RDP_COLOR_DEPTHS);
 
         let mut vnc = FormGrid::new(6);
-        vnc.span(
-            &gtk4::Label::builder()
-                .label(VNC_KEYRING_NOTE)
-                .wrap(true)
-                .xalign(0.0)
-                .build(),
-        );
+        for note in [VNC_UNENCRYPTED_NOTE, VNC_KEYRING_NOTE] {
+            vnc.span(
+                &gtk4::Label::builder()
+                    .label(note)
+                    .wrap(true)
+                    .xalign(0.0)
+                    .build(),
+            );
+        }
 
         let mut local = FormGrid::new(6);
         let local_shell = local.entry("Shell:", "$SHELL (default)");
@@ -1062,6 +1066,44 @@ pub(in crate::ui) mod gtk_tests {
                 .count();
             assert_eq!(wheels, 0);
         }
+        dialog.modal.window.close();
+    }
+
+    /// The warning shows for VNC only, whether the session is new or edited.
+    pub(in crate::ui) fn vnc_says_it_is_not_encrypted() {
+        fn says_so(widget: &gtk4::Widget) -> bool {
+            if let Some(label) = widget.downcast_ref::<gtk4::Label>() {
+                return label.text() == VNC_UNENCRYPTED_NOTE;
+            }
+            std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                .any(|child| says_so(&child))
+        }
+        let shown = |dialog: &SessionDialog| {
+            dialog
+                .groups
+                .per_type
+                .iter()
+                .any(|group| group.reveals_child() && says_so(group.upcast_ref()))
+        };
+        let parent = gtk4::Window::new();
+        let dialog = SessionDialog::new_session(&parent, &[], &[]);
+        for (type_index, expected) in [
+            (TYPE_INDEX_RDP, false),
+            (TYPE_INDEX_VNC, true),
+            (TYPE_INDEX_SSH, false),
+        ] {
+            dialog.widgets.session_type.set_selected(type_index);
+            assert_eq!(shown(&dialog), expected, "type {type_index}");
+        }
+        dialog.modal.window.close();
+
+        let vnc = SessionConfig {
+            id: 6,
+            session_type: SessionType::VNC,
+            ..Default::default()
+        };
+        let dialog = SessionDialog::edit(&parent, &vnc, &[], &[]);
+        assert!(shown(&dialog));
         dialog.modal.window.close();
     }
 

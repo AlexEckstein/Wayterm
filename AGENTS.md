@@ -79,7 +79,8 @@ with a **Limitations** section listing that feature's known gaps.
 `.github/workflows/ci.yml` runs on pushes to main and on every PR:
 
 - **detect** — checks whether `Cargo.toml`/`Cargo.lock` exist; gates
-  the rust, minimal and audit jobs.
+  the rust, minimal and audit jobs, and on a PR checks whether
+  `Cargo.lock` changed.
 - **docs** — always runs: validates that relative links across the
   design docs resolve.
 - **rust** — fmt check, clippy `--all-targets -D warnings`, `cargo
@@ -91,6 +92,8 @@ with a **Limitations** section listing that feature's known gaps.
   pin).
 - **minimal** — clippy and `cargo test` with `--no-default-features`:
   the build without the Ghostty backend.
+- **audit-pr** — on PRs that change `Cargo.lock`: fails on a known
+  vulnerability in it.
 - **audit** — weekly cargo advisory sweep once `Cargo.lock` exists;
   files one issue per new advisory instead of failing.
 
@@ -109,6 +112,7 @@ Do not disable or bypass checks to get green. Do not push with
 ## Repository layout
 
 ```
+SECURITY.md      ← supported versions, private vulnerability reporting
 docs/            ← design docs 01–16, one per feature (doc 01 is the map)
 src/terminal/    ← TerminalBackend, VteBackend, GhosttyBackend, FakeBackend (doc 02)
 src/transport/   ← Transport, SSHTransport, SshConnection, supervisor, auth,

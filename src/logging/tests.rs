@@ -151,6 +151,76 @@ fn only_wayterm_targets_are_recorded() {
     assert!(output.contains("an own event"), "{output}");
 }
 
+/// Text that would start a forged line, then every other kind of
+/// character that is escaped.
+const HOSTILE: &str = "x\n2026-01-01T00:00:00Z  INFO wayterm: forged\r\t\x1b[2K\x07\u{9b}\
+                       \u{2028}\u{2029}\u{202e}\u{2066}\u{200f}\u{61c}y";
+const HOSTILE_ESCAPED: &str = "x\\n2026-01-01T00:00:00Z  INFO wayterm: forged\\r\\t\\u{1b}[2K\
+                               \\u{7}\\u{9b}\\u{2028}\\u{2029}\\u{202e}\\u{2066}\\u{200f}\
+                               \\u{61c}y";
+
+/// Log one event through the production subscriber and return what the
+/// console and the file got.
+fn log_to_both(event: impl FnOnce()) -> [String; 2] {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wayterm.log");
+    let console = LogBuffer::default();
+    let (writer, worker) = open_file_sink(Some(&path)).expect("the log file opens");
+    let subscriber = subscriber(filter_for(None).0, console.clone(), Some(writer));
+    tracing::subscriber::with_default(subscriber, event);
+    drop(worker);
+    [console.contents(), std::fs::read_to_string(&path).unwrap()]
+}
+
+fn assert_one_escaped_line(output: &str, expected: &str) {
+    let line = output.strip_suffix('\n').expect("the line ends");
+    assert!(!line.contains(needs_escape), "{line:?}");
+    assert!(line.ends_with(expected), "{line}");
+}
+
+#[test]
+fn control_characters_cannot_leave_their_line() {
+    let error = io::Error::other(HOSTILE);
+    // tracing-subscriber escapes these two in a message before us.
+    let message = HOSTILE_ESCAPED
+        .replace(r"\u{1b}", r"\x1b")
+        .replace(r"\u{7}", r"\x07");
+    for output in log_to_both(|| {
+        let span = tracing::info_span!("transfer", remote = %HOSTILE);
+        let _entered = span.enter();
+        tracing::warn!(remote = %HOSTILE, error = %error, "failed: {HOSTILE}");
+    }) {
+        assert_one_escaped_line(
+            &output,
+            &format!(
+                "transfer{{remote={HOSTILE_ESCAPED}}}: {TARGET}: failed: {message} \
+                 remote={HOSTILE_ESCAPED} error={HOSTILE_ESCAPED}"
+            ),
+        );
+    }
+}
+
+#[test]
+fn escaping_leaves_other_text_and_debug_escapes_alone() {
+    for output in log_to_both(|| {
+        tracing::info!(debug = ?"a\nb", display = %"C:\\new \"ü\" 日本 🦀", "kept");
+    }) {
+        assert_one_escaped_line(
+            &output,
+            "kept debug=\"a\\nb\" display=C:\\new \"ü\" 日本 🦀",
+        );
+    }
+}
+
+#[test]
+fn a_multi_line_panic_is_logged_as_one_line() {
+    let payload: Box<dyn Any + Send> = Box::new(String::from("left: 1\nright: 2"));
+    let record = describe_panic(payload.as_ref(), None);
+    for output in log_to_both(|| tracing::error!("{record}")) {
+        assert_one_escaped_line(&output, "left: 1\\nright: 2 (payload type: String)");
+    }
+}
+
 #[test]
 fn the_log_path_follows_xdg_state_home_then_home() {
     let os = |s: &str| Some(OsString::from(s));

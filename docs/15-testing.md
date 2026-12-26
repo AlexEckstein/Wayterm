@@ -44,21 +44,28 @@ build without it, which CI's `minimal` job keeps passing.
   and flags.
 - **minimal:** clippy and `cargo test` with `--no-default-features`, the
   build without the Ghostty backend.
+- **audit-pr:** `cargo audit` on a PR that changes `Cargo.lock`, with a
+  read-only token. A vulnerability anywhere in the lock file fails the
+  job, whether or not the PR brought it in; unmaintained, unsound and
+  yanked crates are only printed. cargo-audit is upstream's release
+  binary, pinned by version and checksum in the workflow and bumped by
+  hand.
 - **audit:** a weekly `cargo audit` sweep. It opens one issue per
   advisory (vulnerability, unmaintained, unsound or notice), titled with
   the advisory ID, and skips an ID already in the title of any issue or
   PR, open or closed. The job does not fail on a finding: the issue is
   the alert. It has the workflow's only `issues: write`. An advisory
   that cannot affect the build is ignored in `.cargo/audit.toml` with
-  its reason, which local `cargo audit` runs read too.
+  its reason, which `audit-pr` and local `cargo audit` runs read too.
 - **dependabot:** opens weekly update PRs for `cargo` (minor/patch
   grouped into one PR, majors separate) and for the `github-actions`
   versions used by the workflows. Every action is pinned to a full
   commit SHA with its version in a trailing comment, so a moved tag
   cannot change what runs; Dependabot updates the SHA and comment
-  together, and waits seven days after an action's release before
-  proposing it. The Rust toolchain is installed with the runner's own
-  `rustup`, not an action.
+  together. Both wait seven days after a release before proposing it;
+  security updates do not wait. The release build images' digests are
+  updated too, three days after a push (doc 14 §Build images). The Rust
+  toolchain is installed with the runner's own `rustup`, not an action.
 
 ## Unit and display-free tests
 
@@ -86,6 +93,11 @@ Highlights:
   answers mapped to its own decision (`src/ui/dialogs/hostkey/tests.rs`);
   the connect flow seeding each hop from its row and saving what each hop
   accepted to its own row (`src/ui/tabs/ssh.rs`).
+- **Challenges:** a server's texts cleaned, shortened and refused past the
+  limits (`src/transport/auth/challenge/tests.rs`), also from an in-process
+  russh server, where cleaning never changes whether the saved password
+  answers (`src/transport/auth/tests.rs`); the heading that names who asks
+  (`src/ui/dialogs/auth/tests.rs`).
 - **Wiring:** `FakeBackend` drives the pump, bridge and drain
   (`src/ui/tabs/terminal_tab/tests.rs`, `tests/local_serial_flow.rs`).
 - **Reconnect:** the policy and driver against tokio's paused clock, so the
@@ -161,7 +173,7 @@ terminal, including a non-UTF-8 byte.
 GTK binds to the first thread that initializes it, so every widget check
 in the library runs from one ignored test, `ui::gtk_tests::widgets`, under
 xvfb, with GLib warnings and criticals made fatal for each check. It
-covers the session dialog, Tunnels dialog, session tree (menu, nesting,
+covers the challenge dialog, session dialog, Tunnels dialog, session tree (menu, nesting,
 drag moves, folder cycles), SFTP sidebar (the header's column menu, a
 file opened and its save uploaded through a fake task, a local tab's
 sidebar over the real file task), side dock, host

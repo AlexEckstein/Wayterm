@@ -1,5 +1,7 @@
 //! Unit tests for the display-free segments of the status bar.
 
+use std::time::Duration;
+
 use crate::store::model::SessionType;
 use crate::transport::bandwidth::Rate;
 use crate::transport::disks::{Filesystem, Group, Usage};
@@ -11,8 +13,8 @@ use super::{
     ColorKind, ConnectedSince, CpuUse, DiskReading, FILLING, FULL, Host, HostFigures, Item,
     LiveStatus, SessionInfo, StaleDisks, TabStatus, Uptime, bandwidth_segment, cpu_segment,
     disk_segment, elapsed_segment, endpoint_segment, format_elapsed, format_rate, format_uptime,
-    fullness_color, memory_segment, savings_segment, shorten, state_color, state_segment,
-    uptime_segment,
+    fullness_color, is_loopback, memory_segment, savings_segment, shorten, state_color,
+    state_segment, unencrypted_segment, uptime_segment,
 };
 
 fn ssh_session() -> SessionInfo {
@@ -629,4 +631,111 @@ fn only_a_connected_tab_counts_its_time() {
         shown(&tab, &LiveStatus::default()),
         [Item::State, Item::Endpoint]
     );
+}
+
+#[test]
+fn loopback_is_read_off_the_host_as_written() {
+    for host in [
+        "localhost",
+        "LocalHost",
+        "localhost.",
+        " localhost ",
+        "127.0.0.1",
+        "127.8.9.10",
+        "::1",
+        "0:0:0:0:0:0:0:1",
+        "[::1]",
+        "::ffff:127.0.0.1",
+        "[::ffff:127.0.0.1]",
+    ] {
+        assert!(is_loopback(host), "{host}");
+    }
+    for host in [
+        "",
+        "192.168.1.5",
+        "128.0.0.1",
+        "0.0.0.0",
+        "::",
+        "::2",
+        "::ffff:10.0.0.1",
+        "[2001:db8::1]",
+        "desk",
+        "localhost.example.com",
+        "127.0.0.1.example.com",
+        "[localhost]",
+        "[::1",
+    ] {
+        assert!(!is_loopback(host), "{host}");
+    }
+}
+
+#[test]
+fn a_vnc_tab_to_another_machine_is_marked_in_every_state() {
+    let vnc = |state, host: &str| TabStatus {
+        state,
+        host: host.to_string(),
+        port: 5900,
+        session: Some(SessionInfo {
+            kind: SessionType::VNC,
+            ..ssh_session()
+        }),
+        since: None,
+    };
+    for state in [
+        TransportState::Connecting,
+        TransportState::Connected,
+        TransportState::Disconnected,
+        TransportState::Error("refused".to_string()),
+    ] {
+        let mark = unencrypted_segment(&vnc(state, "desk")).expect("marked");
+        assert_eq!(mark.text, "Unencrypted");
+    }
+    assert_eq!(
+        unencrypted_segment(&vnc(TransportState::Connected, "::1")),
+        None
+    );
+    assert_eq!(
+        unencrypted_segment(&vnc(TransportState::Disconnected, "")),
+        None,
+        "no endpoint yet"
+    );
+    assert_eq!(unencrypted_segment(&connected_tab()), None, "SSH");
+    let home = TabStatus {
+        session: None,
+        ..connected_tab()
+    };
+    assert_eq!(unencrypted_segment(&home), None);
+}
+
+#[test]
+fn the_largest_figures_a_host_can_send_are_shown() {
+    let uptime = Uptime::measured(u64::MAX);
+    assert_eq!(uptime.boot_clock, "", "before the calendar starts");
+    let earlier = Uptime {
+        at: uptime.at - Duration::from_secs(5),
+        ..uptime
+    };
+    assert_eq!(earlier.now_secs(), u64::MAX);
+    uptime_segment("db", u64::MAX, "");
+
+    let memory = Memory {
+        total: u64::MAX,
+        available: 0,
+        swap_total: u64::MAX,
+        swap_free: u64::MAX,
+    };
+    let segment = memory_segment("db", &memory).unwrap();
+    assert_eq!(segment.text, "RAM 100%");
+
+    let filesystems = ["/", "/home"].map(|mount| Filesystem {
+        usage: Usage {
+            size: u64::MAX,
+            used: u64::MAX,
+            available: u64::MAX,
+        },
+        ..filesystem(mount, 0, 0, 0)
+    });
+    let segment = disk_segment("db", &filesystems, &[]).unwrap();
+    assert_eq!(segment.text, "Disk 16384.0 PB / 16384.0 PB");
+    assert_eq!(format_rate(u64::MAX), "18446744 Tbit/s");
 }

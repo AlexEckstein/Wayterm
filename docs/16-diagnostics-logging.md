@@ -28,6 +28,16 @@ target — the module that logged — and the message with its fields:
 2026-11-12T09:14:03.512345Z  INFO wayterm::transport::supervisor: connecting host=example.com port=22 session=7
 ```
 
+Messages and fields can hold text a server chose: a remote path, an error
+message. So the formatter (`EscapedLine`) escapes, in the whole line and
+for both outputs, every control character (newline, carriage return, tab
+and ESC among them), the Unicode line and paragraph separators, and the
+bidirectional controls. They appear as in a Rust string literal: `\n`,
+`\r`, `\u{1b}` (`\x1b` in a message, where `tracing_subscriber` escapes it
+first). No such text can start a line of its own, drive the terminal
+that shows the log, or reorder the text around it. No call site has to
+escape anything.
+
 ## Filter
 
 `WAYTERM_LOG` holds the filter, in `tracing_subscriber::EnvFilter`
@@ -122,6 +132,10 @@ logged as one `error` event — its location, message and payload type
 previous hook runs, so the usual message and backtrace still appear on
 stderr.
 
+The event is one line like any other, so a multi-line panic message is
+escaped in it (§Where it goes). The previous hook's report keeps the
+message's line breaks; it is on stderr only.
+
 A panic on the main thread ends the process, by unwinding out of `main` or
 by aborting at a GTK callback's FFI boundary, and the writer thread would
 race that exit. So for a main-thread panic the hook also flushes the file
@@ -138,6 +152,9 @@ display and no process-global state except where noted:
   (`capture`): levels, the default filter, `WAYTERM_LOG` values through
   `filter_for`, and the own-targets rule. Other modules' tests use the
   same helper for the events of §What is logged;
+- control characters in a message, a field, an error and a span's field,
+  and a multi-line panic record, through the production subscriber to a
+  buffer and a file;
 - the log path from given `XDG_STATE_HOME` and `HOME` values, never from
   the environment;
 - the file sink against a temporary directory: the line written, the
@@ -152,7 +169,14 @@ display and no process-global state except where noted:
 ## Limitations
 
 - No rotation, size cap or clean-up: the file grows until the user
-  removes it. No log shipping, no journald or syslog target.
+  removes it, and a server that keeps causing logged failures can make it
+  grow without limit. No log shipping, no journald or syslog target.
+- An escaped character looks the same as the characters of its escape: a
+  file name with a real newline and one with a backslash and an `n` are
+  both logged as `\n`, since a backslash is left as it is.
+- The previous panic hook's report on stderr is not escaped: a panic
+  message that quotes a server's text could add lines there, though not
+  in the log file.
 - Six `eprintln!` calls remain in `src/`, none of them a diagnostic that
   bypasses the log. Four are in `src/logging.rs` and run before the
   subscriber exists: an invalid `WAYTERM_LOG` value, a logger that cannot

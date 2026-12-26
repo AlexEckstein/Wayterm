@@ -5,6 +5,7 @@
 
 use std::any::Any;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -16,8 +17,10 @@ use std::thread::ThreadId;
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::{EnvFilter, LevelFilter, Targets};
-use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::format::{Format, Writer};
+use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
 
 /// The env var holding the filter directives.
 pub(crate) const LOG_ENV: &str = "WAYTERM_LOG";
@@ -176,15 +179,59 @@ fn own_targets() -> Targets {
     Targets::new().with_target("wayterm", LevelFilter::TRACE)
 }
 
-/// Plain UTF-8 lines: RFC 3339 UTC timestamp, level, target, message.
+/// Plain UTF-8 lines, one per event: RFC 3339 UTC timestamp, level, target,
+/// message.
 fn lines<S, W>(writer: W) -> impl Layer<S> + Send + Sync + 'static
 where
-    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
     W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
 {
     tracing_subscriber::fmt::layer()
         .with_writer(writer)
         .with_ansi(false)
+        .event_format(EscapedLine(Format::default()))
+}
+
+/// The default format with [`needs_escape`] characters escaped: an event is
+/// one line, whatever text a server put in its message, fields or spans.
+struct EscapedLine(Format);
+
+impl<S, N> FormatEvent<S, N> for EscapedLine
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> fmt::Result {
+        let mut line = String::new();
+        self.0.format_event(ctx, Writer::new(&mut line), event)?;
+        for ch in line.strip_suffix('\n').unwrap_or(&line).chars() {
+            if needs_escape(ch) {
+                write!(writer, "{}", ch.escape_default())?;
+            } else {
+                writer.write_char(ch)?;
+            }
+        }
+        writeln!(writer)
+    }
+}
+
+/// Characters that can end a line, drive a terminal or reorder the text
+/// around them: controls, the Unicode line separators and the bidi controls.
+fn needs_escape(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{61c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 /// One line describing a panic: where, what it said, and the payload's

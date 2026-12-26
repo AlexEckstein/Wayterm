@@ -221,7 +221,8 @@ and is display-free; the GTK part only gathers `DialogFields`.
     bits, flow control.
   - **RDP:** domain, resolution (`WIDTHxHEIGHT`, empty = 1024×768), color
     depth. Compression has no control; new RDP rows default it on.
-  - **VNC:** a note that its password lives in the keyring.
+  - **VNC:** notes that it is not encrypted (doc 08 §No encryption) and
+    that its password lives in the keyring.
   - **Local:** shell and working directory.
 - **Terminal** group, shown for the types with a terminal (SSH, serial,
   local): the session's backend (`terminal_backend`, doc 02 §Backend
