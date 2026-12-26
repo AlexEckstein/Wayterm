@@ -68,7 +68,7 @@ cargo build --release --no-default-features
 
 - `.deb`: `cargo deb` (metadata in `Cargo.toml`, output in `target/debian/`).
 - Flatpak: `flatpak-builder --user --install build-dir packaging/flatpak/com.alex-eckstein.wayterm.json`.
-- AppImage: pkg2appimage recipe `packaging/appimage/wayterm.yml`, built from the `.deb` in CI.
+- AppImage: `packaging/appimage/build.sh <.deb>`, on Ubuntu; built from the `.deb` in CI.
 - Arch Linux: `cd packaging/arch && makepkg -si` builds and installs the checked-out commit.
 - RPM (Fedora): `packaging/rpm/build.sh` builds the checked-out commit into `target/rpm/RPMS/`.
 - Releases: pushing a `v*` tag runs `.github/workflows/release.yml`, which attaches the `.deb`, AppImage, Arch package and RPM to the GitHub Release, with checksums and build provenance (see `docs/14-packaging.md`).
