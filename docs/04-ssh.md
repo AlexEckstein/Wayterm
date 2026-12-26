@@ -316,7 +316,10 @@ the type.
   (`HostKeyVerifier::key_preference`, as OpenSSH orders
   `HostKeyAlgorithms`) — so a server that still holds a recorded key
   presents that one. Without this a host recorded by another client under
-  one type would be reported as changed for presenting another.
+  one type would be reported as changed for presenting another. An RSA key
+  is an `ssh-rsa` one in known_hosts whatever hash signs with it, but the
+  offer names only `rsa-sha2-512` and `rsa-sha2-256`: SHA-1 signatures are
+  not accepted.
 - **Recording.** A new known_hosts entry (an unknown host only) goes in as
   `host` or `[host]:port` and the key, the name as the session spells it.
   A name that would read in the file as anything but one plain name is
@@ -361,8 +364,7 @@ A leading `~/` in `key_path` is resolved against the home directory at
 connect time, for a jump host's key too; the row keeps the path as entered,
 and `~user/` and `$VARS` are not expanded.
 
-The RSA signature hash is negotiated (`best_supported_rsa_hash`), never
-hardcoded.
+An RSA key never signs with SHA-1 (§RSA signatures).
 
 The result is `Success`, `Cancelled` (any prompt dismissed: the connect
 aborts cleanly, no error screen) or `Failed { reason, methods_remaining }`,
@@ -386,7 +388,8 @@ Then:
 1. **The saved password** (keyring, then Bitwarden, doc 05), if there is
    one, is used directly: no key is offered.
 2. **Keys**, only without a saved password: the agent's, then the default
-   key files (§Keys and agents). At most 3 are offered, and none once the
+   key files (§Keys and agents). At most 3 offers are made, an RSA key's
+   second hash (§RSA signatures) counting as one, and none once the
    server stops listing `publickey`, so that the password and its retry
    still fit in sshd's `MaxAuthTries` (6). Encrypted key files are skipped,
    since unlocking one is a prompt too.
@@ -440,6 +443,22 @@ agent alone.
 `Identities` holds the sockets and paths. It travels with the session's
 `CredentialManager` and is empty by default, so only the app's own
 managers reach the user's agent and `~/.ssh`; tests never do.
+
+### RSA signatures
+
+An RSA key signs with SHA-512 or SHA-256, never with SHA-1 (`ssh-rsa`),
+as in OpenSSH since 8.8. The server's `server-sig-algs` extension decides
+(`plan_offers`), whichever method offers the key:
+
+| `server-sig-algs` | An RSA key is offered with |
+|---|---|
+| lists a SHA-2 RSA hash | the strongest listed |
+| lists only `ssh-rsa` | nothing: it is skipped, and the failure reason says so |
+| not sent, or names no RSA hash | `rsa-sha2-512`, then `rsa-sha2-256` |
+
+The second offer of the last row comes after every key has had its first
+one, since sshd counts each against `MaxAuthTries`, and the failure reason
+then says that the server may want SHA-1.
 
 ## Tmux session persistence
 
@@ -580,6 +599,13 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   that wants a key **and** a password refuses it.
 - The password prompt is recognised by its English wording; a localised
   one goes to the challenge dialog.
+- RSA over SHA-1 (`ssh-rsa`) is neither made nor accepted, and there is no
+  setting to allow it. A server that signs its key exchange with nothing
+  else, such as OpenSSH before 7.2 with only an RSA host key or an old
+  network device, cannot be connected to: the error lists `ssh-rsa` as all
+  it offers. If it also has a host key of another type, that one is
+  asked for instead, which reads as changed when known_hosts holds only the
+  RSA key. An RSA user key cannot sign in to such a server either.
 - Host certificates are rejected; there is no CA support, so
   `@cert-authority` lines in known_hosts are skipped.
 - A host that replaced its key with one of another type is reported as
