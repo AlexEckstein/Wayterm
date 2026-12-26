@@ -4,14 +4,14 @@
 
 use std::sync::Arc;
 
-use russh::client::{AuthResult, Handle};
+use russh::client::{AuthResult, Handle, Prompt};
 use russh::keys::ssh_key::public::KeyData;
 use russh::keys::{Algorithm, PrivateKey, PublicKey, load_secret_key};
 use russh::{MethodKind, MethodSet};
 use zeroize::Zeroizing;
 
 use super::{
-    AuthConfig, AuthMethodKind, ChallengePrompt, ChallengeResponder, Step, offer_key, plan_offers,
+    AuthConfig, AuthMethodKind, Challenge, ChallengeResponder, Step, offer_key, plan_offers,
 };
 use crate::transport::connection::AppClientHandler;
 use crate::transport::credentials::{CredentialError, CredentialManager, SavedSecret};
@@ -236,11 +236,7 @@ impl<'a> SessionPassword<'a> {
         let Some(responder) = self.responder else {
             return Err("rejected, no re-prompt available".into());
         };
-        let retry = [ChallengePrompt {
-            prompt: "Password (retry): ".into(),
-            echo: false,
-        }];
-        let Some(answers) = responder(&retry) else {
+        let Some(answers) = responder(&Challenge::own("Password (retry): ", None)) else {
             return Ok(Step::Cancelled);
         };
         let Some(answer) = answers.into_iter().next() else {
@@ -297,20 +293,21 @@ impl<'a> SessionPassword<'a> {
 
     /// The answers to one round, `None` when the user cancelled: the
     /// session's password if this is the exchange's first round and asks
-    /// for nothing else, otherwise whatever the user enters.
+    /// for nothing else ([`asks_password`]), otherwise whatever the user
+    /// enters.
     pub fn answer_round(
         &mut self,
-        prompts: &[ChallengePrompt],
+        challenge: &Challenge,
+        asks_password: bool,
         responder: &ChallengeResponder,
     ) -> Option<Vec<String>> {
         self.exchange.rounds += 1;
-        let asks_password = matches!(prompts, [prompt] if is_password_prompt(prompt));
         if asks_password && self.exchange.rounds == 1 && !self.spent {
             let secret = self.take_password()?;
             self.exchange.answered = true;
             return Some(vec![String::from_utf8_lossy(&secret).into_owned()]);
         }
-        let answers = responder(prompts)?;
+        let answers = responder(challenge)?;
         if asks_password && let Some(answer) = answers.first() {
             let answer = Zeroizing::new(answer.clone().into_bytes());
             self.exchange.typed.push(answer);
@@ -392,8 +389,15 @@ const OTHER_SECRETS: [&str; 16] = [
     "change",
 ];
 
+/// Whether a round asks for the account's password and nothing else. Takes
+/// the prompts as sent: a shortened one may have lost the word that says
+/// otherwise.
+pub(super) fn asks_password(prompts: &[Prompt]) -> bool {
+    matches!(prompts, [prompt] if is_password_prompt(prompt))
+}
+
 /// Whether `prompt` asks, hidden, for the account's password.
-fn is_password_prompt(prompt: &ChallengePrompt) -> bool {
+fn is_password_prompt(prompt: &Prompt) -> bool {
     let text = prompt.prompt.to_lowercase();
     let words: Vec<&str> = text
         .split(|c: char| !c.is_alphanumeric())

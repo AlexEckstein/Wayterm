@@ -1,7 +1,8 @@
 #!/bin/sh
 # Fake Bitwarden CLI for the BitwardenSource tests. Fake secrets only.
-# Behavior is keyed by the item name (`bw get password --raw <item>
-# --nointeraction`) or by the `status` subcommand.
+# Behavior is keyed by the search term (`bw list items --search <item>
+# --nointeraction`) or by the `status` subcommand. Like the real CLI, a
+# search also prints items that only contain the term.
 
 # A session key must never appear in argv.
 if [ -n "$BW_SESSION" ]; then
@@ -18,24 +19,88 @@ if [ "$1" = "status" ]; then
     exit 0
 fi
 
-[ "$1" = "get" ] && [ "$2" = "password" ] && [ "$3" = "--raw" ] \
+[ "$1" = "list" ] && [ "$2" = "items" ] && [ "$3" = "--search" ] \
     && [ "$5" = "--nointeraction" ] && [ $# -eq 5 ] || exit 64
+
+# item <name> <password>: one login item, both already JSON-escaped.
+item() {
+    printf '{"object":"item","id":"0","type":1,"name":"%s","notes":"a \\"note\\"",' "$1"
+    printf '"fields":[{"name":"wayterm/decoy","value":"wrong-secret"}],'
+    printf '"login":{"uris":null,"username":"user","password":"%s","totp":null}}' "$2"
+}
+
+# note <name>: an item without a login.
+note() {
+    printf '{"object":"item","id":"0","type":2,"name":"%s","secureNote":{"type":0}}' "$1"
+}
 
 case "$4" in
     wayterm/ok)
-        printf 'test-secret-XYZ\n'
+        printf '[%s]\n' "$(item wayterm/ok test-secret-XYZ)"
         ;;
     wayterm/needs-session)
         [ "$BW_SESSION" = "fake-session-key" ] || { echo "Vault is locked." >&2; exit 1; }
-        printf 'test-secret-XYZ\n'
+        printf '[%s]' "$(item wayterm/needs-session test-secret-XYZ)"
+        ;;
+    wayterm/near)
+        printf '[%s]' "$(item wayterm/near-db wrong-secret)"
+        ;;
+    wayterm/decoy)
+        printf '[%s]' "$(item wayterm/other wrong-secret)"
+        ;;
+    wayterm/case)
+        printf '[%s]' "$(item wayterm/Case wrong-secret)"
+        ;;
+    wayterm/both)
+        printf '[%s,%s,%s]' "$(item wayterm/both-db wrong-secret)" \
+            "$(item wayterm/both test-secret-XYZ)" "$(note 'my wayterm/both')"
+        ;;
+    wayterm/twice)
+        printf '[%s,%s]' "$(item wayterm/twice test-secret-XYZ)" \
+            "$(item wayterm/twice wrong-secret)"
+        ;;
+    "wayterm/prod db")
+        printf '[%s,%s]' "$(item 'wayterm/db prod' wrong-secret)" \
+            "$(item 'wayterm/prod db' test-secret-XYZ)"
+        ;;
+    wayterm/note)
+        printf '[%s]' "$(note wayterm/note)"
+        ;;
+    wayterm/null-login)
+        printf '[{"name":"wayterm/null-login","login":null}]'
+        ;;
+    wayterm/null-password)
+        printf '[{"name":"wayterm/null-password","login":{"username":"user","password":null}}]'
+        ;;
+    wayterm/empty-password)
+        printf '[%s]' "$(item wayterm/empty-password '')"
+        ;;
+    wayterm/none)
+        printf '[]'
         ;;
     wayterm/empty)
+        ;;
+    wayterm/malformed)
+        printf '[{"name":"wayterm/malformed","login":{"password":"test-secret-XYZ"'
+        ;;
+    wayterm/wrong-type)
+        printf '[{"name":"wayterm/wrong-type","login":"test-secret-XYZ"}]'
+        ;;
+    wayterm/large)
+        # More than a pipe holds.
+        printf '[{"name":"wayterm/large-notes","notes":"'
+        head -c 300000 /dev/zero | tr '\0' x
+        printf '"},%s]' "$(item wayterm/large test-secret-XYZ)"
+        ;;
+    wayterm/inherited-pipe)
+        sleep 5 &
+        printf '[%s]' "$(item wayterm/inherited-pipe test-secret-XYZ)"
         ;;
     wayterm/slow)
         exec sleep 30
         ;;
     *)
-        echo "Not found." >&2
+        echo "Unexpected search." >&2
         exit 1
         ;;
 esac

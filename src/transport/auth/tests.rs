@@ -85,6 +85,9 @@ struct Script {
     rsa_hash: Option<HashAlg>,
     /// What `server-sig-algs` says of RSA; by default it is not sent.
     rsa_sig_algs: Option<Vec<Option<HashAlg>>>,
+    /// Sent with every round.
+    name: &'static str,
+    instructions: &'static str,
     rounds: Vec<Round>,
     /// Ask again within the exchange instead of failing it.
     repeats_round: bool,
@@ -119,8 +122,8 @@ impl Server {
             .map(|(prompt, echo)| ((*prompt).into(), *echo))
             .collect();
         Auth::Partial {
-            name: "".into(),
-            instructions: "".into(),
+            name: self.script.name.into(),
+            instructions: self.script.instructions.into(),
             prompts: prompts.into(),
         }
     }
@@ -268,7 +271,8 @@ struct Attempt {
 
 impl Attempt {
     /// The result, and the log: `password x`, `key` and `kbd [x]` as the
-    /// server got them, `prompt` and `dialog <text>` as the user did.
+    /// server got them, `prompt` and `dialog <text>` as the user did, the
+    /// latter `own dialog <text>` when it is not the server that asks.
     async fn run(self) -> (Result<(), TransportError>, Vec<String>) {
         let log = Log::default();
         let conn = connect(self.script, &log).await;
@@ -284,10 +288,19 @@ impl Attempt {
         let creds = manager(sources).with_identities(self.identities);
 
         let (answers, shown) = (Mutex::new(VecDeque::from(self.dialogs)), Arc::clone(&log));
-        let responder: ChallengeResponder = Arc::new(move |prompts| {
-            let texts: Vec<&str> = prompts.iter().map(|p| p.prompt.trim()).collect();
+        let responder: ChallengeResponder = Arc::new(move |challenge| {
+            let (dialog, name) = match &challenge.asker {
+                Asker::Wayterm => ("own dialog", None),
+                Asker::Server { name } => ("dialog", name.as_deref()),
+            };
+            let prompts = challenge.prompts.iter().map(|p| p.prompt.trim());
+            let texts: Vec<&str> = name
+                .into_iter()
+                .chain(challenge.instructions.as_deref())
+                .chain(prompts)
+                .collect();
             let text = texts.join(" + ");
-            shown.lock().unwrap().push(format!("dialog {text}"));
+            shown.lock().unwrap().push(format!("{dialog} {text}"));
             let answer = answers.lock().unwrap().pop_front();
             answer
                 .unwrap_or_else(|| panic!("unexpected dialog: {text}"))
@@ -452,7 +465,7 @@ async fn a_rejected_password_is_not_sent_again() {
         result.unwrap();
         let mut expected = vec!["password stale"];
         if !drops_rejected {
-            expected.extend(["dialog Password (retry):", "password typo"]);
+            expected.extend(["own dialog Password (retry):", "password typo"]);
         }
         expected.extend(["dialog Password:", "kbd [right]"]);
         assert_eq!(log, expected);
@@ -502,6 +515,78 @@ async fn a_keyboard_interactive_session_asks_the_user() {
     .await;
     result.unwrap();
     assert_eq!(log, ["dialog Password:", "kbd [right]"]);
+}
+
+#[tokio::test]
+async fn a_round_shows_the_servers_name_and_instructions() {
+    let (result, log) = Attempt {
+        script: Script {
+            offers: vec![KBD],
+            name: "Example\u{1b} 2FA",
+            instructions: "Open the app.\r\n",
+            rounds: vec![ask("Code\u{202e}: ", "123456")],
+            ..Script::default()
+        },
+        dialogs: vec![Some("123456")],
+        kbd_session: true,
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(
+        log,
+        ["dialog Example 2FA + Open the app. + Code:", "kbd [123456]"]
+    );
+}
+
+#[tokio::test]
+async fn too_many_prompts_fail_the_method_without_a_dialog() {
+    for kbd_session in [false, true] {
+        let (result, log) = Attempt {
+            script: Script {
+                offers: vec![KBD],
+                rounds: vec![(vec![("Password: ", false); 17], vec![])],
+                ..Script::default()
+            },
+            sources: vec![Box::new(keyring(&keyring_with(b"right")))],
+            kbd_session,
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        let reason = failure(result);
+        assert!(reason.contains("17 prompts"), "{reason}");
+        assert!(log.is_empty(), "{log:?}");
+    }
+}
+
+/// Whether the saved password answers is decided on the prompt as sent.
+#[tokio::test]
+async fn cleaning_a_prompt_does_not_change_who_answers_it() {
+    let hidden_code: &str =
+        Box::leak(format!("Password{0} and one-time code{0}:", " .".repeat(1000)).into_boxed_str());
+    for (prompt, automatic) in [
+        ("\u{1b}Password:\u{7} ", true),
+        ("Welcome.\r\nPassword: ", true),
+        (hidden_code, false),
+        ("New\u{1b}password: ", false),
+    ] {
+        let (result, log) = Attempt {
+            script: Script {
+                offers: vec![KBD],
+                rounds: vec![ask(prompt, "right")],
+                ..Script::default()
+            },
+            sources: vec![Box::new(keyring(&keyring_with(b"right")))],
+            dialogs: vec![Some("right")],
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        result.unwrap();
+        assert_eq!(log.len() == 1, automatic, "{log:?}");
+    }
 }
 
 /// The credential prompt takes the round, so its keyring hint shows; no
@@ -567,7 +652,7 @@ async fn a_corrected_password_replaces_the_saved_one() {
         log,
         [
             "password stale",
-            "dialog Password (retry):",
+            "own dialog Password (retry):",
             "password right"
         ]
     );

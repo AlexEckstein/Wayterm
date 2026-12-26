@@ -221,6 +221,20 @@ host segment restarts the shown tab's script with the new flags.
   any dataset reports, since a quota only lowers it. Each dataset is as
   full as its pool, and the total counts the pool once.
 
+The host decides how much the script prints and which numbers, so neither
+is trusted:
+
+- An unterminated line over 4 KiB is dropped.
+- A mount table or one group's `df` holds at most 4096 entries and 1 MiB
+  of text (`disks::MAX_ENTRIES`, `MAX_TEXT`), and past either it is
+  dropped whole, never cut short: a total over some of the filesystems
+  would be wrong. Without its mount table a round has no filesystems, so
+  the disk segment hides; without its `df` lines a group keeps its last
+  figures and counts as late. The next round starts afresh.
+- A line whose size in bytes, or whose CPU times summed, do not fit 64
+  bits is dropped like any other malformed one. Sums across filesystems
+  saturate, and shares and rates are worked out in 128 bits.
+
 The stream holds the connection only while its channel opens, so it
 never keeps a released connection alive. Switching tabs, a drop or a
 disconnect drops the receiver; the stream then closes its channel, and
@@ -357,7 +371,7 @@ method enables, falling through on failure:
 | `password` | §Password sessions |
 | `key` | the key at `key_path`; a passphrase is looked up only if the key is encrypted |
 | `agent` | every key the agent holds (§Keys and agents) |
-| `keyboard-interactive` | each `InfoRequest` round goes to the challenge dialog, one field per prompt, masked when `echo` is false, up to 32 rounds; a round with no prompts is answered without a dialog |
+| `keyboard-interactive` | each `InfoRequest` round goes to the challenge dialog, one field per prompt, masked when `echo` is false, up to 32 rounds (§Challenges); a round with no prompts is answered without a dialog |
 | `none` | nothing: authentication fails |
 
 A leading `~/` in `key_path` is resolved against the home directory at
@@ -375,9 +389,30 @@ be read. Unreachable host, host key rejected, auth failure and cancel are
 distinct outcomes in the UI. Secrets are `Zeroizing`, never logged, never
 in SQLite; failure reasons name the method and never contain a credential.
 
+### Challenges
+
 The challenge dialog (`src/ui/dialogs/auth.rs`) is one UI for password
 prompts, key passphrases and keyboard-interactive rounds; answers are
-never logged or trimmed.
+never logged or trimmed. Its heading says who asks, since a server words
+its prompts as it likes and may ask for a key's passphrase or a vault's
+master password:
+
+- **Wayterm** (the credential prompt, doc 05, and "Password (retry): "):
+  "Wayterm asks, to sign in to “<session>”:".
+- **The server** (a keyboard-interactive round): "user@host asks:", with
+  the account of the hop that is asking, a note that the text below is the
+  server's and that it receives the answers, then the round's name and
+  instructions, if any, and its prompts. The heading and note stay in
+  place while the rest scrolls.
+
+A server's texts are cleaned before they reach GTK
+(`Challenge::from_server`, `src/transport/auth/challenge.rs`): control
+characters and the bidirectional embedding, override and isolate characters
+are removed, though line breaks stay in instructions and prompts, because
+servers send menus and notices that way. A name longer than 100 characters,
+or instructions or a prompt longer than 1000, lose their middle. A round
+with more than 16 prompts fails the method without a dialog. All of it is
+shown as plain text, never as markup.
 
 ### Password sessions
 
@@ -407,7 +442,7 @@ this holds:
 - the round has exactly one prompt, with `echo` false;
 - the prompt contains "password" and no word that marks a one-time code or
   a password change ("One-time password", "TOTP password", "Password &
-  verification code", "New password").
+  verification code", "New password"), judged on the text as sent.
 
 Every other round goes to the challenge dialog. When an exchange the
 password answered fails, one more runs with the user answering every
@@ -560,8 +595,8 @@ same rule editor, so both accept exactly the same input.
 
 - **russh 0.64:** keyboard-interactive is client-driven
   (`authenticate_keyboard_interactive_start`/`_respond`, responses
-  `Success | Failure | InfoRequest { prompts }`); agent auth via
-  `AgentClient::connect_uds` → `request_identities` →
+  `Success | Failure | InfoRequest { name, instructions, prompts }`);
+  agent auth via `AgentClient::connect_uds` → `request_identities` →
   `authenticate_publickey_with`.
 - **russh 0.66:** `AuthResult::Failure` and the keyboard-interactive
   `Failure` carry `remaining_methods` and `partial_success`. A failure
@@ -606,6 +641,9 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   it offers. If it also has a host key of another type, that one is
   asked for instead, which reads as changed when known_hosts holds only the
   RSA key. An RSA user key cannot sign in to such a server either.
+- The name and instructions of a keyboard-interactive round are shown only
+  with its prompts: not when the round has none, nor when the session's
+  password answers it.
 - Host certificates are rejected; there is no CA support, so
   `@cert-authority` lines in known_hosts are skipped.
 - A host that replaced its key with one of another type is reported as
@@ -662,6 +700,9 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   stays on the host until the mount answers, one per group each time the
   tab is shown while it hangs. A group never read since the tab was shown
   shows no filesystems until its `df` finishes.
+- A host with more than 4096 mounts, or 1 MiB of mount points and device
+  names, shows no disk segment. A group whose `df` alone passes the limits
+  reads in the tooltip as one whose `df` has not finished.
 - The shown SSH tab holds one exec channel for its figures, on top of its
   shell and SFTP, which counts against the server's `MaxSessions` (10 by
   default).

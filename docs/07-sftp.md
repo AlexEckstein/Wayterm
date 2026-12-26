@@ -210,7 +210,14 @@ transfer starts, and a success never replaces a failure still shown. An
 upload's final flush and close must succeed or the transfer fails, since
 the remote file may be incomplete. Only a regular file is uploaded: a
 folder, chosen or dropped, is refused before the server is asked to
-create a file of its name. Every successful operation
+create a file of its name. A download gives a new file the remote file's
+permission bits, less the umask, from the moment it is created, and
+`0600` when the server reports no mode: a file private on the server
+arrives private. Its owner can always read and write it, whatever the
+remote mode, since a retry has to reopen the file and an editor to save
+it (§Opening files). Setuid, setgid and sticky bits are not taken over. A
+file already there is replaced in place and keeps its own mode. Every
+successful operation
 refreshes the listing. Cancel takes effect at whatever step a transfer is
 on, even one waiting on a stalled server. Ending the tab's session, or
 closing the tab, cancels every running transfer, as Cancel does (§Layout).
