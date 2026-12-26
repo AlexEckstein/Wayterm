@@ -383,9 +383,9 @@ impl SessionDialog {
     /// and the jump choice resolves through [`resolve_jump`] on save.
     ///
     /// OK saves through `save`, then hands the keyring change, if there is
-    /// one, to `secrets` with the saved id. A refused change leaves the
-    /// session saved and the dialog open on the reason, with OK turned into
-    /// Close.
+    /// one, to `secrets` with the saved id, off the UI thread; the dialog
+    /// closes once that is done. A failed change leaves the session saved
+    /// and the dialog open on the reason, with OK turned into Close.
     pub fn run(self, save: SaveSessionFn, secrets: SecretActions) -> Option<SessionConfig> {
         let checks = self.check_saved_secrets(&secrets.is_saved);
         let ok = gtk4::Button::with_label("OK");
@@ -396,9 +396,10 @@ impl SessionDialog {
         self.vbox.append(&keyring_error);
         let saved = Rc::new(Cell::new(false));
         {
-            let (window, result, widgets, base, folders, peers) = (
+            let (window, result, cancel, widgets, base, folders, peers) = (
                 self.modal.window.clone(),
                 self.modal.result.clone(),
+                cancel.clone(),
                 self.widgets.clone(),
                 self.base.clone(),
                 self.folders.clone(),
@@ -421,19 +422,34 @@ impl SessionDialog {
                     return;
                 };
                 config.id = id;
-                let changed = change.map_or(Ok(()), |(secret, change)| {
-                    secrets.apply(secret, &change, id, &config.name, &base.name)
-                });
+                let (name, opened_name) = (config.name.clone(), base.name.clone());
                 *result.borrow_mut() = Some(config);
-                match changed {
-                    Err(message) => {
-                        saved.set(true);
+                let Some((secret, change)) = change else {
+                    window.close();
+                    return;
+                };
+                saved.set(true);
+                ok.set_sensitive(false);
+                cancel.set_sensitive(false);
+                let secrets = secrets.clone();
+                let work = tokio::task::spawn_blocking(move || {
+                    secrets.apply(secret, &change, id, &name, &opened_name)
+                });
+                let (window, ok, keyring_error) =
+                    (window.clone(), ok.clone(), keyring_error.clone());
+                gtk4::glib::spawn_future_local(async move {
+                    let changed = work.await.unwrap_or_else(|err| Err(err.to_string()));
+                    if let Err(message) = changed {
+                        // The window may have been closed meanwhile.
+                        tracing::warn!(session = id, error = %message, "keyring change failed");
                         keyring_error.set_text(&message);
                         keyring_error.set_visible(true);
                         ok.set_label("Close");
+                        ok.set_sensitive(true);
+                    } else {
+                        window.close();
                     }
-                    Ok(()) => window.close(),
-                }
+                });
             });
             self.modal.window.set_default_widget(Some(&ok));
         }
@@ -751,7 +767,7 @@ mod tests;
 pub(in crate::ui) mod gtk_tests {
     use std::cell::RefCell;
     use std::ops::ControlFlow;
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
     use gtk4::glib;
@@ -761,11 +777,11 @@ pub(in crate::ui) mod gtk_tests {
     use crate::transport::credentials::CredentialError;
 
     /// What the dialog asked its callbacks for, in order.
-    type Calls = Rc<RefCell<Vec<String>>>;
+    type Calls = Arc<Mutex<Vec<String>>>;
 
     /// Edit session 7, "prod" on the key method, to its end: `step` drives
     /// the widgets from inside the nested loop until it breaks, which must
-    /// have closed the dialog. Stores are refused.
+    /// have closed the dialog, or be about to. Stores are refused.
     fn run_edit(
         is_saved: SecretSavedFn,
         step: impl Fn(&Widgets, &gtk4::ApplicationWindow) -> ControlFlow<()> + 'static,
@@ -788,28 +804,35 @@ pub(in crate::ui) mod gtk_tests {
             }
         });
         let calls = Calls::default();
+        let ui_thread = std::thread::current().id();
         let (for_save, for_store, for_forget) = (calls.clone(), calls.clone(), calls.clone());
         let answer = dialog.run(
             Box::new(move |config| {
-                for_save.borrow_mut().push(format!("save {}", config.name));
+                for_save
+                    .lock()
+                    .unwrap()
+                    .push(format!("save {}", config.name));
                 Some(config.id)
             }),
             SecretActions {
                 is_saved,
-                store: Box::new(move |id, name, secret_type, secret| {
+                store: Arc::new(move |id, name, secret_type, secret| {
+                    assert_ne!(std::thread::current().id(), ui_thread);
                     let secret = String::from_utf8_lossy(secret);
                     let call = format!("store {id} {name} {secret_type} {secret}");
-                    for_store.borrow_mut().push(call);
+                    for_store.lock().unwrap().push(call);
                     Err(CredentialError::StoreError("locked".into()))
                 }),
-                forget: Box::new(move |id, name, secret_type| {
+                forget: Arc::new(move |id, name, secret_type| {
+                    assert_ne!(std::thread::current().id(), ui_thread);
                     let call = format!("forget {id} {name} {secret_type}");
-                    for_forget.borrow_mut().push(call);
+                    for_forget.lock().unwrap().push(call);
                     Ok(())
                 }),
             },
         );
-        (answer, calls.take())
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        (answer, calls)
     }
 
     fn click_ok(window: &gtk4::ApplicationWindow) -> gtk4::Button {
@@ -883,17 +906,28 @@ pub(in crate::ui) mod gtk_tests {
     }
 
     pub(in crate::ui) fn a_refused_passphrase_store_keeps_the_dialog_open() {
-        let (answer, calls) = run_edit(Arc::new(|_, _, _| false), |w, window| {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = runtime.enter();
+        let clicked: RefCell<Option<gtk4::Button>> = RefCell::default();
+        let (answer, calls) = run_edit(Arc::new(|_, _, _| false), move |w, window| {
+            if let Some(ok) = clicked.borrow().as_ref() {
+                assert!(window.is_visible(), "the reason stays on screen");
+                if !ok.is_sensitive() {
+                    return ControlFlow::Continue(());
+                }
+                assert_eq!(ok.label().as_deref(), Some("Close"));
+                ok.emit_clicked();
+                return ControlFlow::Break(());
+            }
             let passphrase = &w.secrets[1];
             assert!(!passphrase.save.is_sensitive());
             passphrase.entry.set_text("test-secret");
             assert!(passphrase.save.is_sensitive());
             passphrase.save.set_active(true);
             let ok = click_ok(window);
-            assert!(window.is_visible(), "the reason stays on screen");
-            assert_eq!(ok.label().as_deref(), Some("Close"));
-            ok.emit_clicked();
-            ControlFlow::Break(())
+            assert!(!ok.is_sensitive(), "until the keyring answers");
+            *clicked.borrow_mut() = Some(ok);
+            ControlFlow::Continue(())
         });
         assert!(answer.is_some(), "the session stays saved");
         assert_eq!(

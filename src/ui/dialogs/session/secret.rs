@@ -117,17 +117,19 @@ impl SshSecret {
     }
 }
 
-/// `(session_id, session_name, secret_type)`; called on the blocking pool.
+/// `(session_id, session_name, secret_type)`.
 pub type SecretSavedFn = Arc<dyn Fn(i64, &str, &str) -> bool + Send + Sync>;
 /// `(session_id, session_name, secret_type, secret)`.
 pub type StoreSecretFn =
-    Box<dyn Fn(i64, &str, &str, &Zeroizing<Vec<u8>>) -> Result<(), CredentialError>>;
+    Arc<dyn Fn(i64, &str, &str, &Zeroizing<Vec<u8>>) -> Result<(), CredentialError> + Send + Sync>;
 /// `(session_id, session_name, secret_type)`.
-pub type ForgetSecretFn = Box<dyn Fn(i64, &str, &str) -> Result<(), CredentialError>>;
+pub type ForgetSecretFn = Arc<dyn Fn(i64, &str, &str) -> Result<(), CredentialError> + Send + Sync>;
 
-/// The dialog's way to the keyring. A store is given the name the session
+/// The dialog's way to the keyring, called on the blocking pool: a call may
+/// wait for the user to unlock it. A store is given the name the session
 /// was saved with; the other two the name it had when the dialog opened,
 /// which a saved secret may be found by.
+#[derive(Clone)]
 pub struct SecretActions {
     pub is_saved: SecretSavedFn,
     pub store: StoreSecretFn,
