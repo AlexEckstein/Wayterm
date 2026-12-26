@@ -102,6 +102,25 @@ fn auth_methods_map_without_secrets() {
 }
 
 #[test]
+fn a_key_path_under_the_home_tilde_is_expanded() {
+    let mut cfg = session(1, "s", None);
+    cfg.auth_method = Some(StoredMethod::Key);
+    let home = Some(Path::new("/home/u"));
+    for (stored, dialed) in [
+        (Some("~/.ssh/id_ed25519"), "/home/u/.ssh/id_ed25519"),
+        (Some("/k/id_ed25519"), "/k/id_ed25519"),
+        (Some("~other/id_ed25519"), "~other/id_ed25519"),
+        (None, ""),
+    ] {
+        cfg.key_path = stored.map(str::to_string);
+        match auth_method_in_home(&cfg, home) {
+            AuthMethod::Key { path, .. } => assert_eq!(path, dialed),
+            other => panic!("expected the key method, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn ssh_w_argv_carries_no_secrets() {
     let jump = ConnectParams {
         host: "bastion.test".to_string(),

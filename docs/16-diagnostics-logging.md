@@ -70,6 +70,7 @@ not captured either.
 | `ui::main_window`, `ui::icons`, `ui::tray` | a session that failed to load, tunnel rules or SFTP columns that failed to save; shortcuts with no action behind them (doc 11 §Handlers); built-in icons or the tray pixmap that failed to load; no tray watcher or host to show the icon, and the watcher leaving (doc 03 §Tray) |
 | `ui::tabs` | a saved tab list that could not be read or saved, and a saved tab whose session is gone (doc 03 §Restoring tabs); reconnect or disconnect on a tab with no live transport; an accepted host key that was not saved to its session; an RDP certificate's trust that was not recorded, and an RDP window that cannot be resized (doc 08 §RDP); a notice's "don't show again" that failed to save; a tab bar without a tab strip |
 | `ui::dialogs::host_picker` | sessions that failed to list or load for New Tab |
+| `ui::dialogs::session` | a secret that was not stored in or removed from the keyring on OK, with the session's id (doc 05 §Saving and deleting) |
 | `ui::panels` | the session tree or the macros failing to load; a tree change — a move, an edit, a delete — that failed; a keyring entry that was not deleted with its session (doc 05 §Saving and deleting) |
 | `ui::settings` | a settings row that failed to save, with its key; reminders that failed to clear; a hotkey that failed to reset or rebind, with its action and chord, and a captured key GDK cannot name; the first-run import check failing; a file dialog that failed |
 

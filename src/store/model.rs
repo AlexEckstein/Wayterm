@@ -1,6 +1,8 @@
 //! The session data model (doc 09). Serde spellings are the database
 //! contract, locked by the tests — changing one is a schema break.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 /// `sessions.type`: `ssh`, `rdp`, `vnc`, `serial`, `local`.
@@ -60,8 +62,8 @@ impl SessionType {
         }
     }
 
-    /// Whether the session dialog offers to save a typed password to the
-    /// keyring (doc 05, "Store on save").
+    /// Whether the session dialog offers to save a typed password or key
+    /// passphrase to the keyring (doc 05 §Saving and deleting).
     pub fn stores_password_on_save(&self) -> bool {
         match self {
             Self::SSH => true,
@@ -276,6 +278,20 @@ impl SessionConfig {
 /// row stores the bare suffix).
 pub fn strip_tmux_prefix(name: &str) -> &str {
     name.strip_prefix(TMUX_NAME_PREFIX).unwrap_or(name)
+}
+
+/// A key path with its leading `~/` resolved against `home`; any other
+/// path, `~user/` included, is returned as it is.
+pub fn expand_tilde(path: &str, home: Option<&Path>) -> String {
+    match (path.strip_prefix("~/"), home) {
+        // `~//id` would otherwise leave an absolute path, which `join`
+        // takes instead of `home`.
+        (Some(rest), Some(home)) => home
+            .join(rest.trim_start_matches('/'))
+            .to_string_lossy()
+            .into_owned(),
+        _ => path.to_string(),
+    }
 }
 
 /// One `folders` row (doc 09).

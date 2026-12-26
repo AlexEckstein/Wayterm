@@ -160,6 +160,11 @@ impl<T: 'static> Modal<T> {
         while !done.get() {
             glib::MainContext::default().iteration(true);
         }
+        // The buttons' handlers own the window, which owns the buttons, and
+        // the focused widget besides: cut both, or the content outlives the
+        // dialog, typed secrets included.
+        gtk4::prelude::GtkWindowExt::set_focus(&self.window, gtk4::Widget::NONE);
+        self.window.set_child(gtk4::Widget::NONE);
         self.result.take()
     }
 }

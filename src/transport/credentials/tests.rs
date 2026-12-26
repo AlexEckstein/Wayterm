@@ -103,6 +103,10 @@ pub(crate) struct FakeKeyring {
     broken: Option<&'static str>,
     /// Writes fail with this reason (a locked collection).
     read_only: Option<&'static str>,
+    /// Deletes fail with this reason.
+    undeletable: Option<&'static str>,
+    /// Runs once, after the next `find` has its answer.
+    after_find: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakeKeyring {
@@ -160,11 +164,26 @@ impl KeyringBackend for FakeKeyring {
         session_id: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         self.check()?;
+        let found = self
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, item, _)| matches(item, attributes) && serves(item, session_id))
+            .map(|(_, _, secret)| Zeroizing::new(secret.clone()));
+        let hook = self.after_find.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(found)
+    }
+
+    fn exists(&self, attributes: &Attributes, session_id: &str) -> Result<bool, String> {
+        self.check()?;
         let items = self.items.lock().unwrap();
         Ok(items
             .iter()
-            .find(|(_, item, _)| matches(item, attributes) && serves(item, session_id))
-            .map(|(_, _, secret)| Zeroizing::new(secret.clone())))
+            .any(|(_, item, _)| matches(item, attributes) && serves(item, session_id)))
     }
 
     fn create(&self, label: &str, attributes: &Attributes, secret: &[u8]) -> Result<(), String> {
@@ -195,11 +214,18 @@ impl KeyringBackend for FakeKeyring {
         Ok(replaced)
     }
 
-    fn delete(&self, attributes: &Attributes, session_id: &str) -> Result<usize, String> {
+    fn delete(
+        &self,
+        attributes: &Attributes,
+        doomed: &dyn Fn(&Attributes) -> bool,
+    ) -> Result<usize, String> {
         self.check_write()?;
+        if let Some(reason) = self.undeletable {
+            return Err(reason.to_string());
+        }
         let mut items = self.items.lock().unwrap();
         let before = items.len();
-        items.retain(|(_, item, _)| !(matches(item, attributes) && serves(item, session_id)));
+        items.retain(|(_, item, _)| !(matches(item, attributes) && doomed(item)));
         Ok(before - items.len())
     }
 }
@@ -421,6 +447,11 @@ fn the_placeholder_session_id_never_reaches_the_keyring() {
     );
     assert!(source.lookup(LIVE_CONNECT_SESSION_ID, "password").is_none());
     assert!(
+        !source
+            .contains(LIVE_CONNECT_SESSION_ID, "password")
+            .unwrap()
+    );
+    assert!(
         source
             .delete_entry(LIVE_CONNECT_SESSION_ID, "password")
             .is_ok()
@@ -503,6 +534,45 @@ fn replace_leaves_an_entry_changed_or_deleted_since_the_lookup() {
     assert_eq!(&*source.lookup("42", "password").unwrap(), b"edited");
 }
 
+/// The session dialog renames and saves while a connect, having checked the
+/// entry it read, is about to write its correction.
+#[test]
+fn a_save_during_a_correction_wins_and_leaves_one_entry() {
+    let fake = Arc::new(FakeKeyring::default());
+    fake.seed(&NAME_ONLY_PASSWORD, b"theirs");
+    let (done, saved) = std::sync::mpsc::channel();
+    let dialog = keyring(&fake);
+    *fake.after_find.lock().unwrap() = Some(Box::new(move || {
+        std::thread::spawn(move || {
+            dialog
+                .store("42", "renamed", "password", &secret(b"edited"))
+                .unwrap();
+            done.send(()).unwrap();
+        });
+        // Long enough for an unguarded save to get in between.
+        std::thread::sleep(Duration::from_millis(100));
+    }));
+    let source = keyring(&fake);
+    let replaced = source.replace("42", "password", &secret(b"theirs"), &secret(b"typed"));
+    assert!(replaced.unwrap());
+    saved.recv().unwrap();
+    assert_eq!(&*source.lookup("42", "password").unwrap(), b"edited");
+    assert_eq!(fake.len(), 2, "the other tool's item and the saved one");
+}
+
+#[test]
+fn a_store_that_cannot_clear_the_old_entry_says_the_secret_was_saved() {
+    let fake = Arc::new(FakeKeyring {
+        undeletable: Some("item is locked"),
+        ..Default::default()
+    });
+    match keyring(&fake).store("42", "prod-db", "password", &secret(b"new")) {
+        Err(CredentialError::StaleEntry(reason)) => assert!(reason.contains("locked")),
+        other => panic!("expected StaleEntry, got {other:?}"),
+    }
+    assert_eq!(fake.len(), 1);
+}
+
 #[test]
 fn a_saved_secret_is_looked_up_without_asking_and_replaced_where_it_was() {
     let fake = Arc::new(FakeKeyring::default());
@@ -582,6 +652,77 @@ fn delete_entry_removes_by_id_then_by_name() {
 
     // Nothing left to delete is not an error.
     assert!(source.delete_entry("42", "password").is_ok());
+}
+
+/// The backend's replace is by equal attributes, the session name included.
+#[test]
+fn storing_after_a_rename_replaces_the_old_entry() {
+    let fake = Arc::new(FakeKeyring::default());
+    let source = keyring(&fake);
+    source
+        .store("42", "prod-db", "password", &secret(b"old"))
+        .unwrap();
+    source
+        .store("42", "prod-db", "key_passphrase", &secret(b"phrase"))
+        .unwrap();
+    source
+        .store("43", "prod-db", "password", &secret(b"theirs"))
+        .unwrap();
+
+    source
+        .store("42", "renamed", "password", &secret(b"new"))
+        .unwrap();
+    assert_eq!(&*source.lookup("42", "password").unwrap(), b"new");
+    assert_eq!(&*source.lookup("42", "key_passphrase").unwrap(), b"phrase");
+    assert_eq!(&*source.lookup("43", "password").unwrap(), b"theirs");
+    assert_eq!(fake.len(), 3);
+}
+
+/// `contains` answers as a lookup would, over the same items.
+#[test]
+fn contains_follows_the_lookup_rules() {
+    let fake = Arc::new(FakeKeyring::default());
+    let source = keyring(&fake);
+    let has = |source: &KeyringSource, id: &str, secret_type: &str| {
+        let found = source.contains(id, secret_type).unwrap();
+        assert_eq!(found, source.lookup(id, secret_type).is_some());
+        found
+    };
+    assert!(!has(&source, "42", "password"));
+
+    source
+        .store("42", "prod-db", "password", &secret(b"mine"))
+        .unwrap();
+    assert!(has(&source, "42", "password"));
+    assert!(!has(&source, "42", "key_passphrase"), "other secret type");
+    assert!(!has(&source, "43", "password"), "other session");
+
+    let namesake = KeyringSource::with_backend(
+        "77",
+        "prod-db",
+        Arc::clone(&fake) as Arc<dyn KeyringBackend>,
+    );
+    assert!(
+        !has(&namesake, "77", "password"),
+        "session 42 owns the item"
+    );
+    let name_only = [
+        SCHEMA_ATTR,
+        APP_ATTR,
+        ("session_name", "prod-db"),
+        ("secret_type", "password"),
+    ];
+    fake.seed(&name_only, b"by-name");
+    assert!(has(&namesake, "77", "password"));
+}
+
+#[test]
+fn contains_reports_an_unreachable_keyring() {
+    let source = keyring(&FakeKeyring::broken("no Secret Service on the bus"));
+    assert!(matches!(
+        source.contains("42", "password"),
+        Err(CredentialError::Unavailable(_))
+    ));
 }
 
 #[test]

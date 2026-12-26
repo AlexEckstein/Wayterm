@@ -16,7 +16,7 @@ use crate::ui::settings::credentials::CredentialSettings;
 /// with the user's agent and default keys (doc 04 §Keys and agents). The
 /// settings come from `store`; without one (a page opened with no store)
 /// Bitwarden stays off.
-// used by ui::tabs::vnc, ui::tabs::rdp and ui::panels::session_tree
+// used by ui::tabs::ssh, ui::tabs::vnc and ui::tabs::rdp
 pub(crate) fn credential_manager(
     session_id: i64,
     session_name: &str,

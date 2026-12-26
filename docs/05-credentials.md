@@ -8,8 +8,8 @@ never include secrets.
 Code: `src/transport/credentials.rs` (sources, the chain),
 `src/transport/credentials/chain.rs` (chain order, prompt wording),
 `src/ui/tabs/credentials.rs` (the chain per tab), `src/ui/settings/credentials.rs`
-(the Settings page), `src/ui/dialogs/session.rs` (save on OK),
-`src/ui/panels/session_tree.rs` (delete with the session).
+(the Settings page), `src/ui/dialogs/session/secret.rs` (save and forget
+on OK), `src/ui/panels/session_tree.rs` (delete with the session).
 
 ## Credential chain
 
@@ -69,8 +69,11 @@ session are found. The name search never returns an item stored under
 another session's id: sessions may share a name — an import adds a second
 "prod" without asking — and a stored item carries its session's name, so
 without that rule the namesake would be handed the first session's secret,
-and send it to whatever host it points at. Deleting follows the same rule.
-An unreachable keyring is a miss, and the next source answers.
+and send it to whatever host it points at. Deleting, and asking whether a
+secret is saved, follow the same rules; the latter reads attributes only,
+never the secret. Storing replaces the session's entry of that type, also
+one stored before the session was renamed. An unreachable keyring is a
+miss, and the next source answers.
 
 ### Bitwarden
 
@@ -105,13 +108,28 @@ runs `bw status --nointeraction` without `BW_SESSION` and keeps only the
 
 ## Saving and deleting
 
-- **Save on OK.** For an SSH session on the password method, the session
-  dialog takes a password and offers **Save password to keyring**
-  (disabled until a password is typed). On OK the session is saved first,
-  then the password goes to the keyring under the saved session's id as
-  `password`. A refused store is shown inline ("Could not store password:
-  …") and the session stays saved. No other secret type has a save
-  control.
+- **Save on OK.** For an SSH session the session dialog takes the secret
+  its auth method uses — a password (`password`) or a key passphrase
+  (`key_passphrase`) — and offers **Save password to keyring** or **Save
+  passphrase to keyring** (disabled until one is typed). On OK the session
+  is saved first, then the secret goes to the keyring under the saved
+  session's id. A refused store is shown inline ("Could not store
+  password: …") and the session stays saved. When the secret was stored
+  but an entry from before a rename could not be cleared, the line says
+  that instead ("Saved the password, but …"). A passphrase is not checked
+  against the key file. No other secret type has a save control.
+- **Off the UI thread.** The keyring may wait for the user to unlock it, so
+  OK stores or removes on tokio's blocking pool; the dialog stays open,
+  its buttons disabled, until that is done.
+- **Saved secrets show.** Editing a session whose secret the keyring
+  already holds, the field reads "saved in the keyring; type to replace".
+  The dialog asks on tokio's blocking pool while it is open; until the
+  answer, or when the keyring cannot be reached, the field reads as if
+  nothing were saved.
+- **Forget on OK.** Beside a saved secret, **Forget** marks it for removal
+  (**Keep** takes that back). OK deletes the entry after saving the
+  session, Cancel leaves it, and typing and saving a new secret replaces it
+  instead. A refused removal is shown inline like a refused store.
 - **Replace a stale password.** When the keyring supplied an SSH password,
   the server rejected it, and the user typed one that signed in, the entry
   is updated. Its item is overwritten in place, so a session renamed since
@@ -120,8 +138,11 @@ runs `bw status --nointeraction` without `BW_SESSION` and keeps only the
   session's id, which wins the next lookup. Only the password the connect
   read is replaced: an entry changed or deleted in the meantime stays as it
   is. A password is never saved this way when none was saved before, when
-  Bitwarden supplied it, or when authentication fails. A keyring failure is logged and never fails the
-  connect.
+  Bitwarden supplied it, or when authentication fails. A keyring failure
+  is logged and never fails the connect.
+- **One change at a time.** Storing, replacing and removing hold one
+  process-wide lock across their keyring calls, so a save in the dialog and
+  a correction from a running connect cannot undo each other.
 - **Delete with the session.** Deleting a session deletes its keyring
   entries for every secret type. A keyring failure is logged and never
   blocks the delete.
@@ -137,12 +158,17 @@ one entry. The Bitwarden source keys on the session name instead.
 
 ## Limitations
 
-- Only SSH passwords can be saved from the UI. VNC and RDP prompt on every
-  connect unless the keyring already holds the secret (stored by another
-  tool under the session's id or name) or Bitwarden answers.
+- Only SSH passwords and key passphrases can be saved, or shown as saved,
+  from the UI. VNC and RDP prompt on every connect unless the keyring
+  already holds the secret (stored by another tool under the session's id
+  or name) or Bitwarden answers.
 - Bitwarden is read-only and matches one exact item name, so sessions
   that share a name resolve the same item, whatever host each points at.
 - A secret typed at the prompt is not offered for saving; it only replaces
   a saved SSH password the server rejected.
 - Deleting a session whose corrected password was stored beside another
-  tool's item removes Wayterm's entry and leaves that item.
+  tool's item removes Wayterm's entry and leaves that item. **Forget**
+  does too; the item then shows as saved the next time the dialog opens,
+  and a second Forget removes it.
+- An item that carries only a session name serves every session of that
+  name, so Forget in one of them removes it for all.

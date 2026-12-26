@@ -12,6 +12,7 @@
 //! over the live jump connection (testable against one sshd). The inner
 //! connection is never pooled: the caller owns it outright.
 
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use russh::client;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-use crate::store::model::{AuthMethod as StoredMethod, SessionConfig};
+use crate::store::model::{AuthMethod as StoredMethod, SessionConfig, expand_tilde};
 use crate::transport::connection::{AppClientHandler, AuthMethod, SshConnection};
 use crate::transport::supervisor::{
     ConnectParams, ConnectionSupervisor, HopAuth, authenticated, client_config, connect_error,
@@ -81,12 +82,17 @@ pub fn hop_params(config: &SessionConfig) -> Result<ConnectParams, TransportErro
 
 /// Map the stored method onto the auth chain's input, for any hop, jumped
 /// or not. Secrets are never on the row: the chain asks the credential
-/// manager at connect time.
+/// manager at connect time. A key path's leading `~/` is the user's home
+/// directory; the row keeps it as typed.
 pub fn hop_auth_method(config: &SessionConfig) -> AuthMethod {
+    auth_method_in_home(config, std::env::home_dir().as_deref())
+}
+
+fn auth_method_in_home(config: &SessionConfig, home: Option<&Path>) -> AuthMethod {
     match config.auth_method.clone().unwrap_or(StoredMethod::Password) {
         StoredMethod::Password => AuthMethod::Password(String::new()),
         StoredMethod::Key => AuthMethod::Key {
-            path: config.key_path.clone().unwrap_or_default(),
+            path: expand_tilde(config.key_path.as_deref().unwrap_or_default(), home),
             passphrase: None,
         },
         StoredMethod::Agent => AuthMethod::Agent,

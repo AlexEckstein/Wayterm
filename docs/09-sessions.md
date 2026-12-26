@@ -6,8 +6,9 @@ their icons. Credentials never live here (doc 05); the settings rows in the
 same database are doc 13 §Settings rows.
 
 Code: `src/store/` (`db.rs` the store, `model.rs` the row types),
-`src/ui/panels/session_tree.rs`, `src/ui/dialogs/session.rs` and
-`session/model.rs`, `src/ui/dialogs/folder.rs`, `src/ui/icons.rs`.
+`src/ui/panels/session_tree.rs`, `src/ui/dialogs/session.rs` with
+`session/model.rs` and `session/secret.rs`, `src/ui/dialogs/folder.rs`,
+`src/ui/icons.rs`.
 
 ## Database
 
@@ -58,7 +59,7 @@ CREATE TABLE sessions (
     host_key_policy TEXT,                 -- NULL = the global setting
 
     -- SSH
-    key_path        TEXT,
+    key_path        TEXT,                 -- as entered; a leading ~/ is the home directory
     tmux_enabled    INTEGER DEFAULT 0,
     tmux_session_name TEXT,               -- bare suffix; the transport prepends 'wayterm-'
     ssh_options     TEXT,                 -- JSON SshOptions
@@ -206,8 +207,9 @@ and is display-free; the GTK part only gathers `DialogFields`.
   username, icon.
 - Choosing a type reveals that type's group; only the selected group's
   values are stored:
-  - **SSH:** auth method; password and **Save password to keyring** (for
-    the password method, doc 05 §Saving and deleting); jump host (only
+  - **SSH:** auth method; for the password and key methods, the password
+    or key passphrase with its **Save … to keyring** box and, when one is
+    saved, a **Forget** button (doc 05 §Saving and deleting); jump host (only
     SSH sessions that do not themselves jump; depth > 1 and self-jump are
     refused); forward rules (the Tunnels dialog's editor, doc 04
     §Tunnels dialog); tmux toggle and name (doc 04 §Tmux session
@@ -291,5 +293,5 @@ and a reset to the default.
   `opacity`, `ssh_options` beyond its `compression`, `host_key_policy`,
   `host_keys`, `vnc_options` or `vnc_color_depth`; imports and JSON
   restores can set them (`host_keys` also grows at the changed-key prompt,
-  doc 04). The key method picked there connects only when an import or a
-  JSON restore has set the key path.
+  doc 04). The key method picked there, its passphrase field included, is
+  of use only when an import or a JSON restore has set the key path.
