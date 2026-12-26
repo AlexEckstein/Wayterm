@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use russh::keys::{PrivateKey, load_secret_key};
+use russh::keys::{Algorithm, HashAlg, PrivateKey, load_secret_key};
 use russh::server::{self, Auth};
 use tokio::net::TcpListener;
 
@@ -33,10 +33,14 @@ impl server::Handler for Server {
 
 /// A server on loopback holding `keys` as its host keys.
 async fn start_server(keys: Vec<PrivateKey>) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
     let mut config = server::Config::default();
     config.keys = keys;
+    serve(config).await
+}
+
+async fn serve(config: server::Config) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
     let config = Arc::new(config);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -51,17 +55,21 @@ async fn start_server(keys: Vec<PrivateKey>) -> SocketAddr {
     addr
 }
 
-/// A throwaway ECDSA key, generated per run so none is committed; `None`
-/// where `ssh-keygen` is missing.
 fn ecdsa_key(dir: &Path) -> Option<PrivateKey> {
-    let path = dir.join("ecdsa");
+    generated_key(dir, "ecdsa", "256")
+}
+
+/// A throwaway key, generated per run so none is committed; `None` where
+/// `ssh-keygen` is missing.
+fn generated_key(dir: &Path, key_type: &str, bits: &str) -> Option<PrivateKey> {
+    let path = dir.join(key_type);
     let generated = std::process::Command::new("ssh-keygen")
-        .args(["-q", "-t", "ecdsa", "-b", "256", "-N", "", "-C", "", "-f"])
+        .args(["-q", "-t", key_type, "-b", bits, "-N", "", "-C", "", "-f"])
         .arg(&path)
         .status()
         .is_ok_and(|status| status.success());
     if !generated {
-        println!("Skipping: no ssh-keygen to make an ECDSA host key");
+        println!("Skipping: no ssh-keygen to make the host key");
         return None;
     }
     Some(load_secret_key(&path, None).expect("load the generated key"))
@@ -332,4 +340,48 @@ async fn a_host_is_asked_for_the_key_type_the_session_trusts() {
     assert!(connected.is_ok(), "{:?}", connected.err());
     assert!(asked.lock().unwrap().is_empty(), "asked: {asked:?}");
     assert!(!known_hosts.exists());
+}
+
+/// An RSA host key is recorded as `ssh-rsa` whatever hash signs with it: a
+/// known one is asked for first and matches under each SHA-2 hash, and a
+/// server that signs only with SHA-1 is not connected to.
+#[tokio::test]
+async fn a_known_rsa_key_is_taken_with_sha2_signatures_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(rsa) = generated_key(dir.path(), "rsa", "2048") else {
+        return;
+    };
+    let known_hosts = dir.path().join("known_hosts");
+    for (hash, connects) in [
+        (Some(HashAlg::Sha512), true),
+        (Some(HashAlg::Sha256), true),
+        (None, false),
+    ] {
+        let mut config = server::Config::default();
+        config.preferred.key = vec![Algorithm::Rsa { hash }].into();
+        config.keys = vec![rsa.clone()];
+        if connects {
+            config.preferred.key.to_mut().insert(0, Algorithm::Ed25519);
+            config.keys.insert(0, common::host_key());
+        }
+        let addr = serve(config).await;
+        let recorded = record(&known_hosts, addr, &rsa);
+        assert!(recorded.contains(" ssh-rsa "), "{recorded}");
+        let prompted = Arc::new(AtomicBool::new(false));
+        let result = ConnectionSupervisor::new()
+            .get_or_connect(
+                &params(addr),
+                &auth(HostKeyPolicy::Strict, &known_hosts, &prompted),
+            )
+            .await;
+        if connects {
+            assert!(result.is_ok(), "{hash:?}: {:?}", result.err());
+        } else {
+            let Err(TransportError::ConnectionFailed(reason)) = result else {
+                panic!("{:?}", result.err());
+            };
+            assert!(reason.contains(r#"theirs: ["ssh-rsa"]"#), "{reason}");
+        }
+        assert!(!prompted.load(Ordering::SeqCst), "{hash:?}");
+    }
 }

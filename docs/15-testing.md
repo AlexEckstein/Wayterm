@@ -108,8 +108,10 @@ Highlights:
   `strict` and `accept-new`. A changed key accepted for the session
   connects and joins its set, a denied one is `HostKeyRejected`, a redial
   with the saved set is not asked again, and another session is never
-  handed that connection (`tests/host_key_types.rs`; the two ECDSA cases
-  skip without `ssh-keygen`).
+  handed that connection. A known RSA key matches with either SHA-2
+  signature, and a server signing only with SHA-1 is refused
+  (`tests/host_key_types.rs`; the ECDSA and RSA cases skip without
+  `ssh-keygen`).
 - **Keepalives:** an in-process russh server behind a proxy that goes
   silent: keepalives close the connection, and the pool dials fresh while
   the dead one is still held (`tests/keepalive.rs`).
@@ -138,7 +140,10 @@ Highlights:
   `Include` chain with cycles, depth cap and non-regular files,
   `ProxyJump`), position remapping, a JSON export → import roundtrip,
   newer-version refusal, no secret in an export, one fixture per foreign
-  format (`src/transfer/tests.rs`).
+  format (`src/transfer/tests.rs`); a security warning for every risky
+  setting, imported text that cannot disguise itself
+  (`src/transfer/warnings/tests.rs`), and padding that cannot hide one
+  (`src/ui/settings/backup.rs`).
 - **SFTP sidebar, Tunnels dialog, session dialog, host picker, tab state,
   status bar, tray:** their display-free models.
 - **Tray over D-Bus:** the item's and the menu's calls and properties as

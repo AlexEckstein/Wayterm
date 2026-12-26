@@ -1,6 +1,7 @@
-use russh::keys::PrivateKey;
 use russh::keys::signature::Signer;
 use russh::keys::ssh_key::private::Ed25519Keypair;
+use russh::keys::ssh_key::private::KeypairData;
+use russh::keys::{HashAlg, PrivateKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 
@@ -14,6 +15,22 @@ pub(in crate::transport::auth) fn random_key() -> PrivateKey {
         .and_then(|mut urandom| urandom.read_exact(&mut seed))
         .expect("read /dev/urandom");
     PrivateKey::from(Ed25519Keypair::from_seed(&seed))
+}
+
+/// A throwaway RSA key; `None` where `ssh-keygen` is missing.
+pub(in crate::transport::auth) fn random_rsa_key() -> Option<PrivateKey> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rsa");
+    let generated = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "rsa", "-b", "2048", "-N", "", "-C", "", "-f"])
+        .arg(&path)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !generated {
+        println!("Skipping: no ssh-keygen to make an RSA key");
+        return None;
+    }
+    Some(russh::keys::load_secret_key(&path, None).expect("load the generated key"))
 }
 
 fn put_string(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -60,9 +77,19 @@ fn answer(request: &[u8], keys: &[PrivateKey]) -> Vec<u8> {
         }
         SIGN => {
             let (wanted, rest) = take_string(&request[1..]);
-            let (data, _flags) = take_string(rest);
+            let (data, flags) = take_string(rest);
             let key = keys.iter().find(|key| blob(key) == wanted).unwrap();
-            let signature = Signer::try_sign(key, data).unwrap();
+            let signature = match key.key_data() {
+                KeypairData::Rsa(rsa) => {
+                    let hash = match flags {
+                        [0, 0, 0, 2] => Some(HashAlg::Sha256),
+                        [0, 0, 0, 4] => Some(HashAlg::Sha512),
+                        _ => None,
+                    };
+                    Signer::try_sign(&(rsa, hash), data).unwrap()
+                }
+                _ => Signer::try_sign(key, data).unwrap(),
+            };
             let mut encoded = Vec::new();
             put_string(&mut encoded, signature.algorithm().as_str().as_bytes());
             put_string(&mut encoded, signature.as_bytes());

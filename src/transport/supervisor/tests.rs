@@ -424,7 +424,11 @@ fn client_config_carries_the_keepalive_and_the_hosts_key_types() {
         russh::keys::Algorithm::Rsa { .. }
     ));
     let unknown = client_config(&params("b"), &auth);
-    assert_eq!(unknown.preferred.key, Preferred::DEFAULT.key);
+    assert_eq!(unknown.preferred.key[0], Preferred::DEFAULT.key[0]);
+    let sha1 = russh::keys::Algorithm::Rsa { hash: None };
+    for config in [config, unknown] {
+        assert!(!config.preferred.key.contains(&sha1));
+    }
 }
 
 /// russh's own offer, in its order, plus groups 16 and 18 before group 14.

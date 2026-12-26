@@ -3,8 +3,8 @@
 Sessions come in from other tools and go out as Wayterm's own JSON.
 Secrets never travel in either direction.
 
-Code: `src/transfer/` (one reader per source, `json.rs` for export, and
-`apply_import`), `src/ui/settings/backup.rs` (the Settings page).
+Code: `src/transfer/` (one reader per source, `json.rs` for export,
+`warnings.rs`, and `apply_import`), `src/ui/settings/backup.rs` (the Settings page).
 
 ## Backup / Restore page
 
@@ -18,10 +18,10 @@ order:
 4. Asbru-CM (YAML)
 5. Wayterm JSON
 
-An import asks for confirmation, naming what it found and the first
-three warnings (the rest become "…"), then reports what it did in the
-page's status line — imported, skipped, templates, and the warnings again
-— and refreshes the session tree. **Export** writes
+An import asks for confirmation, naming what it found and every warning
+(§Warnings), then reports what it did in the page's status line —
+imported, skipped, templates, and the first three warnings that are not
+security warnings (the rest become "…") — and refreshes the session tree. **Export** writes
 the JSON document to a chosen file.
 
 When the store is empty on first start, Wayterm opens this page once; the
@@ -51,6 +51,32 @@ did next, so it never nags.
   Wayterm cannot map is a warning and leaves the method unset.
 - **Files:** only regular files are read (a symlink to one is fine); a
   FIFO is opened non-blocking and refused, never waited on.
+
+### Warnings
+
+An import file is someone else's word about how to connect, so what it
+could abuse is shown before anything is written. A warning is either a
+security warning or another one (something skipped, ignored or changed).
+Security warnings come first, worst first, and are the same for every
+source, though only the JSON reader sets more than a key path:
+
+| Set in the file | The warning shows |
+|---|---|
+| `local_shell` | the program |
+| `host_key_policy` `off` (doc 04 §Policy) | the sessions |
+| `host_keys` | the sessions, how many keys each trusts, for which host |
+| `forward_rules` | per session, each rule's bind address, port and target, and whether it is off or of a kind that never starts; rules bound beyond loopback get their own line, first |
+| `key_path` | the path |
+| a name one of your sessions already has | the name and the imported host: a secret found by name alone (Bitwarden, or a keyring item with no session id, doc 05) would answer for that host too |
+
+- **Nothing is cut off.** The confirmation lists every warning in a
+  scrolling list of fixed height, so neither padding nor a large import
+  hides one or pushes the buttons off the screen. Sessions with the same
+  program or key path share a line.
+- **Imported text is quoted as data.** It is never read as markup;
+  control, bidi and other invisible characters are spelled out
+  (`\u{202e}`); a value over 80 characters keeps its start and end around
+  a "…".
 
 ### ssh config
 
@@ -121,9 +147,8 @@ passphrase is never copied.
 
 The JSON import is also how fields the session dialog does not edit
 (`ssh_options`, `host_key_policy`, `host_keys`, `font_family`, …, doc 09
-§Limitations) get set. A document is someone else's word about how to connect, so a
-session arriving with `host_key_policy` `off` (doc 04 §Policy) is a
-warning, listed before any other so the confirmation shows it.
+§Limitations) get set; the ones a document could abuse are warned about
+(§Warnings).
 
 ## Limitations
 
@@ -135,7 +160,13 @@ warning, listed before any other so the confirmation shows it.
   path is stored as written and cannot be loaded, so it brings no key
   method. `IdentitiesOnly yes` still sets one, and that session cannot
   authenticate.
-- A document's `host_keys` are trusted as imported, without a warning:
-  whoever wrote it vouches for those keys, as for the host names.
+- A document's `host_keys` are trusted as imported: whoever wrote it
+  vouches for those keys, as for the host names. The warning counts them
+  but does not show their fingerprints.
+- An imported name is compared with the sessions in Wayterm, not with the
+  items in Bitwarden or the keyring, so one that matches only an item there
+  is not warned about.
+- `host_key_policy` `accept-new`, a jump host and a local shell's working
+  directory bring no warning.
 - Macros (doc 12) and hotkey layouts (doc 11 §Persistence, exported
   separately) are not part of the session export.

@@ -4,7 +4,8 @@
 //! report)` out — no store access, no network, no exec, never a key file.
 //! Only `~/.ssh/config`'s `Include` chain is read from disk. [`apply_import`]
 //! is the one place an import writes to the store. No secret ever lands in
-//! a [`SessionConfig`]; secret fields in a source become warnings.
+//! a [`SessionConfig`]; secret fields in a source become warnings, and so do
+//! the settings a file could abuse, whichever source set them.
 //!
 //! Parsed sessions refer to each other by position, not by id: a parsed
 //! session's `folder_id` is an index into the returned folders and its
@@ -16,6 +17,7 @@ mod json;
 mod mobaxterm;
 mod remmina;
 mod ssh_config;
+mod warnings;
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -27,6 +29,7 @@ use crate::store::SessionStore;
 use crate::store::model::{AuthMethod, SessionConfig};
 
 pub use json::export_json;
+pub use warnings::{Warning, WarningKind};
 
 /// Where an import's text comes from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,7 +56,34 @@ pub struct ImportReport {
     pub skipped: usize,
     /// Template sessions (from wildcard `Host` patterns).
     pub templates: usize,
-    pub warnings: Vec<String>,
+    /// Security warnings first.
+    pub warnings: Vec<Warning>,
+}
+
+impl ImportReport {
+    fn warn(&mut self, text: impl AsRef<str>) {
+        self.warnings.push(Warning::other(text.as_ref()));
+    }
+
+    /// The warnings of one kind, in order.
+    pub fn of_kind(&self, kind: WarningKind) -> impl Iterator<Item = &Warning> {
+        self.warnings.iter().filter(move |w| w.kind == kind)
+    }
+
+    /// Add a security warning for imported sessions named like one in
+    /// `store`. Parsing never sees the store, so this is a step of its own,
+    /// before the user confirms.
+    pub fn check_names(
+        &mut self,
+        store: &SessionStore,
+        sessions: &[SessionConfig],
+    ) -> rusqlite::Result<()> {
+        if let Some(warning) = warnings::name_clash(store, sessions)? {
+            let at = self.of_kind(WarningKind::Security).count();
+            self.warnings.insert(at, warning);
+        }
+        Ok(())
+    }
 }
 
 /// A folder to create. `parent` is the parent's path — its ancestors'
@@ -97,13 +127,16 @@ pub fn parse_source(
     text: &str,
     base_dir: Option<&Path>,
 ) -> Result<Parsed, ImportError> {
-    match source {
-        ImportSource::SshConfig => Ok(ssh_config::parse(text, base_dir)),
-        ImportSource::Remmina => Ok(remmina::parse(text)),
-        ImportSource::MobaXterm => Ok(mobaxterm::parse(text)),
-        ImportSource::Asbru => asbru::parse(text),
-        ImportSource::Wayterm => json::parse(text),
-    }
+    let (folders, sessions, mut report) = match source {
+        ImportSource::SshConfig => ssh_config::parse(text, base_dir),
+        ImportSource::Remmina => remmina::parse(text),
+        ImportSource::MobaXterm => mobaxterm::parse(text),
+        ImportSource::Asbru => asbru::parse(text)?,
+        ImportSource::Wayterm => json::parse(text)?,
+    };
+    let security = warnings::security_warnings(&sessions);
+    report.warnings.splice(0..0, security);
+    Ok((folders, sessions, report))
 }
 
 /// Read an import source file. Only regular files are read (a symlink to
@@ -144,7 +177,7 @@ pub fn apply_import(
             Some(parent) => {
                 let id = by_path.get(parent).copied();
                 if id.is_none() {
-                    report.warnings.push(format!(
+                    report.warn(format!(
                         "folder \"{}\": parent \"{parent}\" not found, created at the root",
                         spec.name
                     ));
@@ -174,7 +207,7 @@ pub fn apply_import(
                 .ok()
                 .and_then(|f| folder_ids.get(f).copied());
             if id.is_none() {
-                report.warnings.push(format!(
+                report.warn(format!(
                     "session \"{}\": folder not found, imported at the root",
                     config.name
                 ));
@@ -191,7 +224,7 @@ pub fn apply_import(
                     Some(peer) => format!("\"{}\" itself jumps (one hop only)", peer.name),
                     None => "target not found".to_string(),
                 };
-                report.warnings.push(format!(
+                report.warn(format!(
                     "session \"{}\": jump host dropped — {reason}",
                     config.name
                 ));
