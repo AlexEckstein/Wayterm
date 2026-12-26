@@ -106,3 +106,8 @@ cargo build --release --no-default-features
 16. [Diagnostics logging](docs/16-diagnostics-logging.md)
 
 Contributors and agents: read [AGENTS.md](AGENTS.md) first.
+
+## Security
+
+Report a vulnerability privately, not in a public issue:
+[SECURITY.md](SECURITY.md) says how, and which versions get fixes.
