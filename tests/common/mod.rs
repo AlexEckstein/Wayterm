@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 use wayterm::sftp::{SftpClient, SftpCommand};
 use wayterm::store::model::HostKeyPolicy;
-use wayterm::transport::auth::{ChallengePrompt, ChallengeResponder};
+use wayterm::transport::auth::{Challenge, ChallengeResponder};
 use wayterm::transport::connection::{AppClientHandler, AuthMethod, SshConnection};
 use wayterm::transport::credentials::{CredentialManager, PromptSource};
 use wayterm::transport::hostkey::{HostKeyDecision, HostKeyVerifier};
@@ -89,9 +89,10 @@ pub fn password_creds(password: &str) -> CredentialManager {
 /// `password`, anything else with an empty string.
 pub fn password_responder(password: &str) -> ChallengeResponder {
     let password = password.to_string();
-    Arc::new(move |prompts: &[ChallengePrompt]| {
+    Arc::new(move |challenge: &Challenge| {
         Some(
-            prompts
+            challenge
+                .prompts
                 .iter()
                 .map(|p| {
                     if p.prompt.to_ascii_lowercase().contains("password") {
@@ -134,7 +135,7 @@ pub fn no_auth() -> HopAuth {
 /// Answers every prompt with `answer` (keyboard-interactive via PAM).
 pub fn answer_all(answer: &str) -> ChallengeResponder {
     let answer = answer.to_string();
-    Arc::new(move |prompts: &[ChallengePrompt]| Some(vec![answer.clone(); prompts.len()]))
+    Arc::new(move |challenge: &Challenge| Some(vec![answer.clone(); challenge.prompts.len()]))
 }
 
 /// A raw, unauthenticated session that accepts any host key.

@@ -8,7 +8,7 @@ use crate::transport::credentials::{
     CredentialManager, KeyringSource, PromptSource, credential_sources, prompt_instructions,
     prompt_source,
 };
-use crate::ui::dialogs::auth::{self, ChallengePrompt};
+use crate::ui::dialogs::auth::{self, Challenge};
 use crate::ui::settings::credentials::CredentialSettings;
 
 /// Keyring first, then Bitwarden when enabled, then a one-field challenge
@@ -46,14 +46,13 @@ pub(crate) fn credential_manager(
 fn dialog_prompt(session_name: &str, instructions: Option<&'static str>) -> PromptSource {
     let name = session_name.to_string();
     prompt_source(move |label| {
-        let prompts = [ChallengePrompt {
-            prompt: label.into(),
-            echo: false,
-        }];
+        let challenge = Challenge::own(label, instructions);
         let name = name.clone();
-        auth::run_on_gtk_main_thread(move || auth::run_challenges(&name, instructions, &prompts))
-            .flatten()
-            .and_then(|answers| answers.into_iter().next())
+        auth::run_on_gtk_main_thread(move || {
+            auth::run_challenges(&name, &auth::own_heading(&name), &challenge)
+        })
+        .flatten()
+        .and_then(|answers| answers.into_iter().next())
     })
 }
 

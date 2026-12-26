@@ -43,8 +43,7 @@ use std::sync::{Arc, Mutex};
 
 use common::{connect_raw_to, password_creds};
 use wayterm::transport::auth::{
-    AuthConfig, AuthMethodKind, AuthOutcome, ChallengePrompt, ChallengeResponder,
-    authenticate_chain,
+    AuthConfig, AuthMethodKind, AuthOutcome, Challenge, ChallengeResponder, authenticate_chain,
 };
 use wayterm::transport::credentials::CredentialManager;
 
@@ -113,14 +112,15 @@ fn gate(name: &str, mode: &str) -> Option<Fixture> {
 /// this doubles as the retry responder — exactly as the GTK dialog would.
 fn password_responder(answer: &str, seen: Option<Arc<Mutex<Vec<String>>>>) -> ChallengeResponder {
     let answer = answer.to_string();
-    Arc::new(move |prompts: &[ChallengePrompt]| {
+    Arc::new(move |challenge: &Challenge| {
         if let Some(seen) = &seen
             && let Ok(mut log) = seen.lock()
         {
-            log.extend(prompts.iter().map(|p| p.prompt.clone()));
+            log.extend(challenge.prompts.iter().map(|p| p.prompt.clone()));
         }
         Some(
-            prompts
+            challenge
+                .prompts
                 .iter()
                 .map(|p| {
                     if p.prompt.to_ascii_lowercase().contains("password") {
