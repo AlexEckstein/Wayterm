@@ -213,10 +213,10 @@ impl<'a> SessionPassword<'a> {
         let Some(answers) = responder(&Challenge::own("Password (retry): ", None)) else {
             return Ok(Step::Cancelled);
         };
-        let Some(answer) = answers.into_iter().next() else {
+        let Some(answer) = answers.first() else {
             return Err("rejected".into());
         };
-        let answer = Zeroizing::new(answer.into_bytes());
+        let answer = Zeroizing::new(answer.as_bytes().to_vec());
         match self.send(handle, username, &answer).await? {
             Sent::Accepted => {
                 self.correction = Some(answer);
@@ -237,6 +237,7 @@ impl<'a> SessionPassword<'a> {
         username: &str,
         password: &Secret,
     ) -> Result<Sent, String> {
+        // russh wipes the string it makes of this.
         let result = handle
             .authenticate_password(username, String::from_utf8_lossy(password))
             .await
@@ -274,16 +275,17 @@ impl<'a> SessionPassword<'a> {
         challenge: &Challenge,
         asks_password: bool,
         responder: &ChallengeResponder,
-    ) -> Option<Vec<String>> {
+    ) -> Option<Vec<Zeroizing<String>>> {
         self.exchange.rounds += 1;
         if asks_password && self.exchange.rounds == 1 && !self.spent {
             let secret = self.take_password()?;
             self.exchange.answered = true;
-            return Some(vec![String::from_utf8_lossy(&secret).into_owned()]);
+            let answer = String::from_utf8_lossy(&secret).into_owned();
+            return Some(vec![Zeroizing::new(answer)]);
         }
         let answers = responder(challenge)?;
         if asks_password && let Some(answer) = answers.first() {
-            let answer = Zeroizing::new(answer.clone().into_bytes());
+            let answer = Zeroizing::new(answer.as_bytes().to_vec());
             self.exchange.typed.push(answer);
         }
         Some(answers)

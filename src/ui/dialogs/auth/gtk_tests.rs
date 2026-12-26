@@ -43,6 +43,18 @@ pub(in crate::ui) fn server_text_is_plain_wrapped_and_scrolls() {
     assert!(height < 700, "{height} px high");
 }
 
+pub(in crate::ui) fn answers_are_read_as_typed() {
+    let mut challenge = server_challenge("Code:", 3);
+    challenge.prompts[1].echo = true;
+    let (_, entries) = challenge_form("alex@bastion asks:", &challenge);
+    let typed = ["  påss 🔑 ", "123456", ""];
+    for (entry, text) in entries.iter().zip(typed) {
+        entry.set_text(text);
+    }
+    let read: Vec<_> = entries.iter().map(typed_secret).collect();
+    assert_eq!(read, typed.map(|text| Zeroizing::new(text.to_string())));
+}
+
 pub(in crate::ui) fn only_a_servers_dialog_carries_the_note() {
     let texts = |heading: &str, challenge: &Challenge| -> Vec<String> {
         let (form, _) = challenge_form(heading, challenge);
