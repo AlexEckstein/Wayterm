@@ -1,6 +1,8 @@
 use super::*;
+use std::os::fd::AsFd;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpSocket;
 use tokio::time::timeout;
 
 const EVENT_WAIT: Duration = Duration::from_secs(5);
@@ -57,15 +59,14 @@ async fn next_event(rx: &mut mpsc::Receiver<ForwardEvent>) -> ForwardEvent {
         .expect("event channel closed")
 }
 
-/// A free loopback port, claimed by binding `:0` first (small reuse
-/// race, acceptable in tests).
+/// A free loopback port (small reuse race, acceptable in tests). The socket
+/// never listens: a parallel test's forked child may hold a copy past the
+/// drop, which must neither accept nor keep the port from being bound.
 async fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    socket.local_addr().unwrap().port()
 }
 
 async fn write_and_echo(port: u16, payload: &[u8]) -> Vec<u8> {
@@ -233,6 +234,35 @@ async fn set_enabled_toggles_a_rule_live() {
     // Unknown ids are ignored, never a panic.
     engine.set_enabled(99, true);
     engine.stop();
+}
+
+/// A reconnect binds the same ports right after `stop`, so they must be
+/// free by the time it returns. Nothing here awaits between the two: on
+/// this current-thread runtime an aborted task has not run yet. The copy of
+/// the socket stands in for one a forked child holds until it execs.
+#[tokio::test]
+async fn stopping_a_rule_frees_its_port_before_returning() {
+    let stops: [fn(&ForwardEngine); 2] = [
+        |engine| engine.stop(),
+        |engine| engine.set_enabled(0, false),
+    ];
+    for stop in stops {
+        let (engine, mut rx) = engine_with(echo_opener(Arc::new(AtomicU32::new(0))));
+        let port = free_port().await;
+        engine.start(vec![local_rule(port, "remote.test", 80, true)]);
+        assert_eq!(next_event(&mut rx).await.state, ForwardState::Listening);
+
+        let copy = match &*lock(&lock(&engine.inner.tasks)[&0].socket) {
+            Socket::Open(listener) => listener.as_fd().try_clone_to_owned().unwrap(),
+            _ => panic!("a listening rule has an open socket"),
+        };
+        stop(&engine);
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+        let rebound = std::net::TcpListener::bind(("127.0.0.1", port));
+        assert!(rebound.is_ok(), "{:?}", rebound.err());
+        assert_eq!(next_event(&mut rx).await.state, ForwardState::Stopped);
+        drop(copy);
+    }
 }
 
 #[tokio::test]
