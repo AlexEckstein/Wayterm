@@ -1,5 +1,5 @@
 {
-  "id": "com.alex-eckstein.wayterm",
+  "id": "com.alex_eckstein.wayterm",
   "runtime": "org.gnome.Platform",
   "runtime-version": "51",
   "sdk": "org.gnome.Sdk",
@@ -7,6 +7,9 @@
     "org.freedesktop.Sdk.Extension.rust-stable"
   ],
   "command": "wayterm",
+  "rename-desktop-file": "com.alex-eckstein.wayterm.desktop",
+  "rename-appdata-file": "com.alex-eckstein.wayterm.appdata.xml",
+  "rename-icon": "com.alex-eckstein.wayterm",
   "finish-args": [
     "--share=ipc",
     "--share=network",
@@ -14,6 +17,7 @@
     "--socket=wayland",
     "--device=dri",
     "--socket=pulseaudio",
+    "--own-name=com.alex-eckstein.wayterm",
     "--talk-name=org.freedesktop.secrets",
     "--filesystem=home"
   ],
