@@ -7,9 +7,11 @@ never include secrets.
 
 Code: `src/transport/credentials.rs` (sources, the chain),
 `src/transport/credentials/chain.rs` (chain order, prompt wording),
+`src/transport/credentials/saved.rs` (list, change and forget entries),
 `src/ui/tabs/credentials.rs` (the chain per tab), `src/ui/settings/credentials.rs`
-(the Settings page), `src/ui/dialogs/session/secret.rs` (save and forget
-on OK), `src/ui/panels/session_tree.rs` (delete with the session).
+(the Settings page) and `credentials/saved.rs` under it (the table),
+`src/ui/dialogs/session/secret.rs` (save and forget on OK),
+`src/ui/panels/session_tree.rs` (delete with the session).
 
 ## Credential chain
 
@@ -106,6 +108,39 @@ The page also shows whether the keyring and the CLI answer. The CLI probe
 runs `bw status --nointeraction` without `BW_SESSION` and keeps only the
 `status` field (`unauthenticated`, `locked`, `unlocked`).
 
+## Saved credentials
+
+Under the keyring's status, the Credentials page lists every keyring item
+of Wayterm's schema and application id (§Keyring) — what a lookup can
+answer from, and nothing else in the keyring. A row shows the session's
+current name, the secret's type, and **Change** and **Forget**:
+
+- **Secrets are never shown.** The list is built from the items'
+  attributes, and Change writes the new secret without reading the old
+  one. There is no reveal or copy; the desktop's keyring manager is the
+  place for that.
+- **Change** asks for the new secret twice in masked fields without a peek
+  icon, and saves once both match.
+- **Forget** asks first, then deletes the item.
+- **One exact item.** Both reach only the item whose attributes all equal
+  the listed one's, so another session's entry, or one that shares the
+  name, stays as it is. An item changed or deleted elsewhere in the
+  meantime is reported and not created again.
+- **Who uses it.** An item with no session id reads "Used by every session
+  with this name". One whose session does not exist reads "No matching
+  session in Wayterm": its session was deleted while the keyring could not
+  be reached, or belongs to another machine that shares the keyring.
+- **Listed when in view.** The keyring is read each time the page comes
+  into view and after each change, on tokio's blocking pool. Listing never
+  asks to unlock it.
+
+**The keyring's password is the only gate.** Both actions unlock the
+keyring first, so a locked one asks for its own password, in its own
+prompt, and refusing changes nothing. Wayterm does not ask for the sudo or
+login password: it would hold a secret worth more than those it protects,
+and guard nothing, since any program in the session can reach an unlocked
+keyring without going through Wayterm. A Flatpak has no sudo to ask.
+
 ## Saving and deleting
 
 - **Save on OK.** For an SSH session the session dialog takes the secret
@@ -141,8 +176,9 @@ runs `bw status --nointeraction` without `BW_SESSION` and keeps only the
   Bitwarden supplied it, or when authentication fails. A keyring failure
   is logged and never fails the connect.
 - **One change at a time.** Storing, replacing and removing hold one
-  process-wide lock across their keyring calls, so a save in the dialog and
-  a correction from a running connect cannot undo each other.
+  process-wide lock across their keyring calls, the Settings table's
+  included, so a save in the dialog and a correction from a running connect
+  cannot undo each other.
 - **Delete with the session.** Deleting a session deletes its keyring
   entries for every secret type. A keyring failure is logged and never
   blocks the delete.
@@ -158,10 +194,13 @@ one entry. The Bitwarden source keys on the session name instead.
 
 ## Limitations
 
-- Only SSH passwords and key passphrases can be saved, or shown as saved,
-  from the UI. VNC and RDP prompt on every connect unless the keyring
-  already holds the secret (stored by another tool under the session's id
-  or name) or Bitwarden answers.
+- Only SSH passwords and key passphrases can be saved from the UI. VNC and
+  RDP prompt on every connect unless the keyring already holds the secret
+  (stored by another tool under the session's id or name) or Bitwarden
+  answers. The Settings table changes and forgets such an item, but cannot
+  add one.
+- While the keyring is unlocked, anyone at the desktop can change or forget
+  an entry in Settings, though not read it.
 - Bitwarden is read-only and matches one exact item name, so sessions
   that share a name resolve the same item, whatever host each points at.
 - A secret typed at the prompt is not offered for saving; it only replaces

@@ -103,6 +103,8 @@ pub(crate) struct FakeKeyring {
     broken: Option<&'static str>,
     /// Writes fail with this reason (a locked collection).
     read_only: Option<&'static str>,
+    /// Unlocking fails with this reason (the user refused).
+    locked: Option<&'static str>,
     /// Deletes fail with this reason.
     undeletable: Option<&'static str>,
     /// Runs once, after the next `find` has its answer.
@@ -186,6 +188,33 @@ impl KeyringBackend for FakeKeyring {
             .any(|(_, item, _)| matches(item, attributes) && serves(item, session_id)))
     }
 
+    fn list(&self, attributes: &Attributes) -> Result<Vec<Attributes>, String> {
+        self.check()?;
+        let items = self.items.lock().unwrap();
+        Ok(items
+            .iter()
+            .filter(|(_, item, _)| matches(item, attributes))
+            .map(|(_, item, _)| item.clone())
+            .collect())
+    }
+
+    fn unlock(&self) -> Result<(), String> {
+        self.check()?;
+        self.locked.map_or(Ok(()), |reason| Err(reason.to_string()))
+    }
+
+    fn set_secret(&self, attributes: &Attributes, secret: &[u8]) -> Result<usize, String> {
+        self.check_write()?;
+        let mut changed = 0;
+        for (_, item, stored) in self.items.lock().unwrap().iter_mut() {
+            if item == attributes {
+                *stored = secret.to_vec();
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
     fn create(&self, label: &str, attributes: &Attributes, secret: &[u8]) -> Result<(), String> {
         self.check_write()?;
         let mut items = self.items.lock().unwrap();
@@ -243,6 +272,10 @@ pub(crate) const NAME_ONLY_PASSWORD: [(&str, &str); 4] = [
 
 pub(crate) fn keyring(fake: &Arc<FakeKeyring>) -> KeyringSource {
     KeyringSource::with_backend("42", "prod-db", Arc::clone(fake) as Arc<dyn KeyringBackend>)
+}
+
+pub(crate) fn saved(fake: &Arc<FakeKeyring>) -> SavedCredentials {
+    SavedCredentials::with_backend(Arc::clone(fake) as Arc<dyn KeyringBackend>)
 }
 
 pub(crate) fn secret(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
@@ -721,6 +754,118 @@ fn contains_reports_an_unreachable_keyring() {
     let source = keyring(&FakeKeyring::broken("no Secret Service on the bus"));
     assert!(matches!(
         source.contains("42", "password"),
+        Err(CredentialError::Unavailable(_))
+    ));
+}
+
+/// The entry stored under `id`, or by name only.
+fn listed(fake: &Arc<FakeKeyring>, id: Option<&str>) -> SavedCredential {
+    let mut entries = saved(fake).list().unwrap();
+    entries.retain(|entry| entry.session_id() == id);
+    assert_eq!(entries.len(), 1);
+    entries.remove(0)
+}
+
+#[test]
+fn the_list_holds_wayterms_items_and_never_a_secret() {
+    let fake = Arc::new(FakeKeyring::default());
+    assert_eq!(saved(&fake).list().unwrap(), []);
+    keyring(&fake)
+        .store("42", "prod-db", "key_passphrase", &secret(b"test-secret"))
+        .unwrap();
+    fake.seed(&NAME_ONLY_PASSWORD, b"test-secret");
+    // Another application's item, and one only claiming to be ours.
+    fake.seed(&[("application", "org.example.browser")], b"theirs");
+    fake.seed(&[APP_ATTR, ("session_id", "42")], b"theirs");
+
+    assert_eq!(saved(&fake).list().unwrap().len(), 2);
+    let entry = listed(&fake, Some("42"));
+    assert_eq!(entry.session_name(), Some("prod-db"));
+    assert_eq!(entry.secret_type(), "key_passphrase");
+    let entry = listed(&fake, None);
+    assert_eq!(entry.session_name(), Some("prod-db"));
+    assert_eq!(entry.secret_type(), "password");
+    assert!(!format!("{:?}", saved(&fake).list()).contains("test-secret"));
+}
+
+/// The name-only item's attributes are a subset of the session's own, so a
+/// match that is not exact would reach both.
+#[test]
+fn change_and_forget_reach_only_the_chosen_item() {
+    let fake = Arc::new(FakeKeyring::default());
+    let source = keyring(&fake);
+    source
+        .store("42", "prod-db", "password", &secret(b"mine"))
+        .unwrap();
+    source
+        .store("43", "prod-db", "password", &secret(b"namesake"))
+        .unwrap();
+    fake.seed(&NAME_ONLY_PASSWORD, b"by-name");
+    let read = |id: &str| {
+        let source = KeyringSource::with_backend(id, "prod-db", fake.clone());
+        source.lookup(id, "password").unwrap().to_vec()
+    };
+
+    let name_only = listed(&fake, None);
+    saved(&fake).change(&name_only, &secret(b"new")).unwrap();
+    assert_eq!(read("42"), b"mine");
+    assert_eq!(read("43"), b"namesake");
+    assert_eq!(read("77"), b"new", "no entry of its own");
+
+    let mine = listed(&fake, Some("42"));
+    saved(&fake).change(&mine, &secret(b"changed")).unwrap();
+    assert_eq!(read("42"), b"changed");
+    assert_eq!(read("43"), b"namesake");
+
+    saved(&fake).forget(&name_only).unwrap();
+    assert_eq!(fake.len(), 2);
+    assert_eq!(read("42"), b"changed");
+    saved(&fake).forget(&mine).unwrap();
+    assert_eq!(fake.len(), 1);
+    assert_eq!(read("43"), b"namesake");
+}
+
+#[test]
+fn an_entry_that_is_gone_is_reported_and_not_brought_back() {
+    let fake = Arc::new(FakeKeyring::default());
+    fake.seed(&NAME_ONLY_PASSWORD, b"by-name");
+    let entry = listed(&fake, None);
+    saved(&fake).forget(&entry).unwrap();
+    let changed = saved(&fake).change(&entry, &secret(b"new"));
+    assert!(matches!(changed, Err(CredentialError::Missing)));
+    let forgotten = saved(&fake).forget(&entry);
+    assert!(matches!(forgotten, Err(CredentialError::Missing)));
+    assert_eq!(fake.len(), 0);
+}
+
+#[test]
+fn refusing_to_unlock_the_keyring_changes_nothing() {
+    let fake = Arc::new(FakeKeyring {
+        locked: Some("prompt dismissed"),
+        ..Default::default()
+    });
+    fake.seed(&NAME_ONLY_PASSWORD, b"by-name");
+    let entry = listed(&fake, None);
+    for refused in [
+        saved(&fake).change(&entry, &secret(b"new")),
+        saved(&fake).forget(&entry),
+    ] {
+        match refused {
+            Err(CredentialError::StoreError(reason)) => assert!(reason.contains("dismissed")),
+            other => panic!("expected StoreError, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        &*keyring(&fake).lookup("42", "password").unwrap(),
+        b"by-name"
+    );
+}
+
+#[test]
+fn an_unreachable_keyring_is_not_an_empty_list() {
+    let fake = FakeKeyring::broken("no Secret Service on the bus");
+    assert!(matches!(
+        saved(&fake).list(),
         Err(CredentialError::Unavailable(_))
     ));
 }
