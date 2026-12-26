@@ -383,6 +383,34 @@ async fn sftp_upload_download_round_trip_reports_progress() {
     connection.disconnect().await.expect("disconnect failed");
 }
 
+/// `authorized_keys` is the file the fixture is sure to have as `0600`.
+#[tokio::test]
+async fn sftp_download_of_a_private_file_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(f) = fixture() else { return };
+
+    let connection = connect_any(&f).await;
+    let client = SftpClient::new(connection.clone());
+    let directory = tempfile::tempdir().expect("create tempdir");
+    let local = directory.path().join("private");
+    let (progress, _samples) = mpsc::channel(4);
+    let downloaded: Result<u64, String> = sftp_cmd(&client, |reply| SftpCommand::Download {
+        transfer_id: client.next_transfer_id(),
+        remote_path: format!("/home/{}/.ssh/authorized_keys", f.user),
+        local_path: local.to_string_lossy().into_owned(),
+        progress,
+        reply,
+    })
+    .await;
+
+    downloaded.expect("download failed");
+    let mode = std::fs::metadata(&local).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    drop(client);
+    connection.disconnect().await.expect("disconnect failed");
+}
+
 #[tokio::test]
 async fn sftp_mkdir_rename_delete_round_trip() {
     let Some(f) = fixture() else { return };
