@@ -210,6 +210,14 @@ MIT/Apache-2.0), so no FFI.
   scroll wheel build pointer events, mapped back through the placement.
 - `vnc_options.view_only` suppresses all input.
 
+### No encryption
+
+Wayterm speaks plain RFB: the screen, the keys and the pointer cross the
+network readable, and the password only answers a DES challenge that can be
+attacked offline. The session dialog's VNC group says so, and the status
+bar marks a VNC tab "Unencrypted" (doc 03 §Status bar) unless its host is
+this machine, as with the local end of an SSH forward (doc 04).
+
 ### Credentials
 
 The VNC password resolves through the credential chain as `vnc_password`
@@ -242,7 +250,10 @@ re-verify before a version bump):
   credentials reliable from 3.20. "Connected" is a 15 s heuristic. The
   Wayland branch has only been code-reviewed, not run. No shortcut leaves
   a focused desktop: that takes a click on another Wayterm widget.
-- **VNC:** plain VNC only (no VeNCrypt/TLS) — tunnel it over SSH.
+- **VNC:** plain VNC only (no VeNCrypt/TLS, §No encryption) — tunnel it
+  over SSH with a forward of your own: a VNC session cannot name an SSH
+  session to go through, and the "Unencrypted" mark also shows for a host
+  reached over a VPN or by a name that only resolves to this machine.
   `vnc_options.quality` and `vnc_color_depth` are stored but not applied
   (the crate has no quality knob; the client always requests BGRA32).
   Clipboard is receive-only (server → Wayterm). The remote cursor shape is
