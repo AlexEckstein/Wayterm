@@ -246,10 +246,28 @@ pub fn confirm_with_opt_out(
     accept: &str,
     on_accept: impl FnOnce(bool) + 'static,
 ) {
+    let opt_out = gtk4::CheckButton::with_label("Do not show me again");
+    let extra = opt_out.clone();
+    let window = confirm_with(parent, message, detail, &extra, accept, move || {
+        on_accept(opt_out.is_active());
+    });
+    window.set_resizable(false);
+    window.present();
+}
+
+/// [`confirm`] with `extra` under the detail, as a window for the caller to
+/// size and present.
+pub fn confirm_with(
+    parent: Option<&gtk4::Window>,
+    message: &str,
+    detail: &str,
+    extra: &impl IsA<gtk4::Widget>,
+    accept: &str,
+    on_accept: impl FnOnce() + 'static,
+) -> gtk4::Window {
     let window = gtk4::Window::builder()
         .title(message)
         .modal(true)
-        .resizable(false)
         .default_width(420)
         .build();
     if let Some(parent) = parent {
@@ -260,8 +278,7 @@ pub fn confirm_with_opt_out(
     let content = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
     set_margins(&content, 18);
     content.append(&wrapped_label(detail));
-    let opt_out = gtk4::CheckButton::with_label("Do not show me again");
-    content.append(&opt_out);
+    content.append(extra);
     let cancel = gtk4::Button::with_label("Cancel");
     let accept = gtk4::Button::with_label(accept);
     content.append(&button_row(&[&cancel, &accept]));
@@ -275,7 +292,7 @@ pub fn confirm_with_opt_out(
     accept.connect_clicked(move |_| {
         for_accept.close();
         if let Some(on_accept) = on_accept.take() {
-            on_accept(opt_out.is_active());
+            on_accept();
         }
     });
     // Plain GTK4 windows do not close on Escape.
@@ -290,5 +307,5 @@ pub fn confirm_with_opt_out(
         }
     });
     window.add_controller(escape);
-    window.present();
+    window
 }

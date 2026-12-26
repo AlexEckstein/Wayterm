@@ -88,9 +88,7 @@ impl Scanner {
 
     fn host_line(&mut self, patterns: &[String]) -> Context {
         if patterns.is_empty() {
-            self.report
-                .warnings
-                .push("a Host line with no pattern was ignored".to_string());
+            self.report.warn("a Host line with no pattern was ignored");
         }
         let mut targets = Vec::new();
         for pattern in patterns {
@@ -141,7 +139,7 @@ impl Scanner {
                 if session.port.is_none() {
                     match value.parse::<u16>() {
                         Ok(port) => session.port = Some(port),
-                        Err(_) => self.report.warnings.push(format!(
+                        Err(_) => self.report.warn(format!(
                             "{}: Port \"{value}\" is not a port number, ignored",
                             session.name
                         )),
@@ -163,7 +161,7 @@ impl Scanner {
                 if keys.keepalive_interval.is_none() {
                     match value.parse::<u32>() {
                         Ok(interval) => keys.keepalive_interval = Some(interval),
-                        Err(_) => self.report.warnings.push(format!(
+                        Err(_) => self.report.warn(format!(
                             "{}: ServerAliveInterval \"{value}\" is not a number, ignored",
                             session.name
                         )),
@@ -176,7 +174,7 @@ impl Scanner {
                     match value.to_ascii_lowercase().as_str() {
                         "yes" => keys.compression = Some(true),
                         "no" => keys.compression = Some(false),
-                        _ => self.report.warnings.push(format!(
+                        _ => self.report.warn(format!(
                             "{}: Compression \"{value}\" is not yes or no, ignored",
                             session.name
                         )),
@@ -209,8 +207,7 @@ impl Scanner {
                 Some(home) => return Some(home.join(rest)),
                 None => {
                     self.report
-                        .warnings
-                        .push(format!("Include {arg}: HOME is not set, skipped"));
+                        .warn(format!("Include {arg}: HOME is not set, skipped"));
                     return None;
                 }
             }
@@ -222,7 +219,7 @@ impl Scanner {
         match &self.base_dir {
             Some(base) => Some(base.join(path)),
             None => {
-                self.report.warnings.push(format!(
+                self.report.warn(format!(
                     "Include {arg}: relative path with no base directory, skipped"
                 ));
                 None
@@ -240,7 +237,7 @@ impl Scanner {
         }
         let dir = path.parent().unwrap_or(Path::new("."));
         if dir.to_string_lossy().contains(['*', '?']) {
-            self.report.warnings.push(format!(
+            self.report.warn(format!(
                 "Include {}: wildcards in directory names are not supported, skipped",
                 path.display()
             ));
@@ -265,7 +262,7 @@ impl Scanner {
     fn include_file(&mut self, path: &Path, context: Context) {
         let shown = path.display();
         if self.include_stack.len() >= MAX_INCLUDE_DEPTH {
-            self.report.warnings.push(format!(
+            self.report.warn(format!(
                 "Include {shown}: nested deeper than {MAX_INCLUDE_DEPTH}, skipped"
             ));
             return;
@@ -274,21 +271,19 @@ impl Scanner {
             Ok(canonical) => canonical,
             Err(_) => {
                 self.report
-                    .warnings
-                    .push(format!("Include {shown}: file not found, skipped"));
+                    .warn(format!("Include {shown}: file not found, skipped"));
                 return;
             }
         };
         if self.include_stack.contains(&canonical) {
             self.report
-                .warnings
-                .push(format!("Include {shown}: include cycle, skipped"));
+                .warn(format!("Include {shown}: include cycle, skipped"));
             return;
         }
         let text = match read_source(&canonical) {
             Ok(text) => text,
             Err(e) => {
-                self.report.warnings.push(format!("Include: {e}, skipped"));
+                self.report.warn(format!("Include: {e}, skipped"));
                 return;
             }
         };
@@ -321,7 +316,7 @@ impl Scanner {
             }
             let name = &self.sessions[index].name;
             if target.contains(',') {
-                self.report.warnings.push(format!(
+                self.report.warn(format!(
                     "{name}: ProxyJump {target} has several hops (one is supported), dropped"
                 ));
                 continue;
@@ -330,18 +325,17 @@ impl Scanner {
                 Some(&peer) if peer != index && !target.contains(['*', '?']) => {
                     self.sessions[index].jump_session_id = Some(peer as i64);
                 }
-                _ => self.report.warnings.push(format!(
+                _ => self.report.warn(format!(
                     "{name}: ProxyJump {target} is not a Host in this import, dropped"
                 )),
             }
         }
         if self.match_blocks > 0 {
             self.report
-                .warnings
-                .push(format!("{} Match blocks skipped", self.match_blocks));
+                .warn(format!("{} Match blocks skipped", self.match_blocks));
         }
         if self.global_options > 0 {
-            self.report.warnings.push(format!(
+            self.report.warn(format!(
                 "{} option(s) outside any Host block not imported",
                 self.global_options
             ));

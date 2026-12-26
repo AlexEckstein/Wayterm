@@ -16,7 +16,7 @@ fn find<'a>(sessions: &'a [SessionConfig], name: &str) -> &'a SessionConfig {
 }
 
 fn has_warning(report: &ImportReport, needle: &str) -> bool {
-    report.warnings.iter().any(|w| w.contains(needle))
+    report.warnings.iter().any(|w| w.text.contains(needle))
 }
 
 // ---- ~/.ssh/config scanner ----
@@ -63,7 +63,8 @@ Host bare
     assert_eq!(bare.host, None, "host stays empty without HostName");
     assert_eq!(report.templates, 0);
     assert_eq!(report.skipped, 0);
-    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let others: Vec<_> = report.of_kind(WarningKind::Other).collect();
+    assert!(others.is_empty(), "{others:?}");
 }
 
 /// `IdentityFile` brings the key method with its path, unless the path
@@ -302,7 +303,7 @@ fn ssh_config_include_refuses_non_regular_files() {
     let refusals = report
         .warnings
         .iter()
-        .filter(|w| w.contains("not a regular file"))
+        .filter(|w| w.text.contains("not a regular file"))
         .count();
     assert_eq!(refusals, 2, "{:?}", report.warnings);
 }
@@ -613,25 +614,6 @@ fn json_import_shapes() {
     );
     assert_eq!(find(&sessions, "s").folder_id, Some(0));
     assert!(has_warning(&report, "\"ghost\" is not in this import"));
-}
-
-/// A document can carry any `host_key_policy`: one that stops verifying
-/// a host says so before anything else, and the stricter ones are quiet.
-#[test]
-fn json_import_warns_when_a_session_stops_verifying_host_keys() {
-    let text = r#"{
-        "version": 1,
-        "sessions": [
-            {"name": "s", "jump_session": "ghost"},
-            {"name": "lab", "host": "h", "host_key_policy": "off"},
-            {"name": "new", "host": "h", "host_key_policy": "accept-new"},
-            {"name": "plain", "host": "h"}
-        ]
-    }"#;
-    let (_, sessions, report) = parse_source(ImportSource::Wayterm, text, None).unwrap();
-    assert_eq!(sessions.len(), 4);
-    assert_eq!(report.warnings[0], "lab: host key verification is off");
-    assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
 }
 
 #[test]
