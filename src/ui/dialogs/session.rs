@@ -250,13 +250,8 @@ impl Widgets {
         }
     }
 
-    /// Show the secret the chosen auth method uses.
     fn apply_auth(&self) {
-        for secret in &self.secrets {
-            secret
-                .rows
-                .set_visible(secret.secret.shows_for(self.auth.selected()));
-        }
+        show_secret_for(&self.secrets, self.auth.selected());
     }
 
     /// What OK does to the keyring; the auth methods exclude each other,
@@ -330,6 +325,13 @@ impl Widgets {
         self.local_shell.set_text(&text(&config.local_shell));
         self.local_working_dir
             .set_text(&text(&config.local_working_dir));
+    }
+}
+
+/// Show the secret the chosen auth method uses.
+fn show_secret_for(secrets: &[SecretRows], auth_index: u32) {
+    for secret in secrets {
+        secret.rows.set_visible(secret.secret.shows_for(auth_index));
     }
 }
 
@@ -687,10 +689,13 @@ impl SessionDialog {
                 .into(),
         );
 
-        let for_auth = widgets.clone();
+        // Not the whole of `widgets`, which holds the dropdown itself.
+        let for_auth = widgets.secrets.clone();
         widgets
             .auth
-            .connect_notify_local(Some("selected"), move |_, _| for_auth.apply_auth());
+            .connect_notify_local(Some("selected"), move |auth, _| {
+                show_secret_for(&for_auth, auth.selected());
+            });
         widgets.apply_auth();
 
         let tmux_follow = TmuxNameFollow::default();
@@ -823,6 +828,8 @@ pub(in crate::ui) mod gtk_tests {
         let _guard = runtime.enter();
         let ui_thread = std::thread::current().id();
         for confirm in [false, true] {
+            let entries: Rc<RefCell<Vec<glib::WeakRef<gtk4::PasswordEntry>>>> = Rc::default();
+            let for_step = entries.clone();
             let is_saved: SecretSavedFn = Arc::new(move |id, name, secret_type| {
                 assert_ne!(std::thread::current().id(), ui_thread);
                 // The keyring's oo7 backend needs it on the calling thread.
@@ -839,6 +846,8 @@ pub(in crate::ui) mod gtk_tests {
                 assert_eq!(placeholder(passphrase), SshSecret::placeholder(Saved::Yes));
                 assert!(!password.forget.get_visible());
                 w.name.set_text("renamed");
+                passphrase.entry.set_text("typed, not saved");
+                *for_step.borrow_mut() = w.secrets.iter().map(|s| s.entry.downgrade()).collect();
                 for (label, saved) in [
                     ("Keep", Saved::ForgetOnOk),
                     ("Forget", Saved::Yes),
@@ -862,6 +871,14 @@ pub(in crate::ui) mod gtk_tests {
                 &[]
             };
             assert_eq!(calls, expected);
+            while glib::MainContext::default().iteration(false) {}
+            assert_eq!(entries.borrow().len(), 2);
+            for entry in entries.borrow().iter() {
+                assert!(
+                    entry.upgrade().is_none(),
+                    "the typed secret outlives the dialog"
+                );
+            }
         }
     }
 

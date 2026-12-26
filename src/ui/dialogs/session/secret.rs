@@ -192,46 +192,27 @@ impl SecretRows {
             forget,
             saved: Rc::default(),
         };
-        let for_entry = this.clone();
-        this.entry.connect_changed(move |_| for_entry.apply_typed());
-        let for_forget = this.clone();
-        this.forget.connect_clicked(move |_| {
-            for_forget.set_saved(match for_forget.saved.get() {
+        // Neither handler may own its own widget, or `rows` around it: the
+        // cycle would keep the typed secret after the dialog is gone.
+        let save = this.save.clone();
+        this.entry
+            .connect_changed(move |entry| apply_typed(secret, entry, &save));
+        let (saved, entry) = (Rc::clone(&this.saved), this.entry.clone());
+        this.forget.connect_clicked(move |forget| {
+            saved.set(match saved.get() {
                 Saved::Yes => Saved::ForgetOnOk,
                 _ => Saved::Yes,
             });
+            apply_saved(secret, saved.get(), &entry, forget);
         });
-        this.apply_typed();
+        apply_typed(secret, &this.entry, &this.save);
         this.set_saved(Saved::Unknown);
         this
     }
 
-    /// The box follows whether a secret is typed; clearing it unchecks it.
-    fn apply_typed(&self) {
-        let typed = !self.entry.text().is_empty();
-        let (sensitive, label) = self.secret.save_state(typed);
-        self.save.set_sensitive(sensitive);
-        self.save.set_label(Some(&label));
-        if !typed {
-            self.save.set_active(false);
-        }
-    }
-
     pub(super) fn set_saved(&self, saved: Saved) {
         self.saved.set(saved);
-        self.entry
-            .set_placeholder_text(Some(SshSecret::placeholder(saved)));
-        self.forget.set_visible(saved != Saved::Unknown);
-        let noun = self.secret.noun;
-        let (label, tooltip) = match saved {
-            Saved::ForgetOnOk => ("Keep", format!("Keep the saved {noun}")),
-            _ => (
-                "Forget",
-                format!("Remove the saved {noun} from the keyring on OK"),
-            ),
-        };
-        self.forget.set_label(label);
-        self.forget.set_tooltip_text(Some(&tooltip));
+        apply_saved(self.secret, saved, &self.entry, &self.forget);
     }
 
     pub(super) fn change(&self, type_index: u32, auth_index: u32) -> Option<SecretChange> {
@@ -266,4 +247,35 @@ impl SecretRows {
         };
         Some(gtk4::glib::MainContext::default().spawn_local(show))
     }
+}
+
+/// The box follows whether a secret is typed; clearing it unchecks it.
+fn apply_typed(secret: &SshSecret, entry: &gtk4::PasswordEntry, save: &gtk4::CheckButton) {
+    let typed = !entry.text().is_empty();
+    let (sensitive, label) = secret.save_state(typed);
+    save.set_sensitive(sensitive);
+    save.set_label(Some(&label));
+    if !typed {
+        save.set_active(false);
+    }
+}
+
+fn apply_saved(
+    secret: &SshSecret,
+    saved: Saved,
+    entry: &gtk4::PasswordEntry,
+    forget: &gtk4::Button,
+) {
+    entry.set_placeholder_text(Some(SshSecret::placeholder(saved)));
+    forget.set_visible(saved != Saved::Unknown);
+    let noun = secret.noun;
+    let (label, tooltip) = match saved {
+        Saved::ForgetOnOk => ("Keep", format!("Keep the saved {noun}")),
+        _ => (
+            "Forget",
+            format!("Remove the saved {noun} from the keyring on OK"),
+        ),
+    };
+    forget.set_label(label);
+    forget.set_tooltip_text(Some(&tooltip));
 }
