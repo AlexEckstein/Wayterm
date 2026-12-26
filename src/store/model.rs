@@ -284,7 +284,12 @@ pub fn strip_tmux_prefix(name: &str) -> &str {
 /// path, `~user/` included, is returned as it is.
 pub fn expand_tilde(path: &str, home: Option<&Path>) -> String {
     match (path.strip_prefix("~/"), home) {
-        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
+        // `~//id` would otherwise leave an absolute path, which `join`
+        // takes instead of `home`.
+        (Some(rest), Some(home)) => home
+            .join(rest.trim_start_matches('/'))
+            .to_string_lossy()
+            .into_owned(),
         _ => path.to_string(),
     }
 }

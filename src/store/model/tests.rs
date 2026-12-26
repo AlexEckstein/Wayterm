@@ -540,6 +540,7 @@ fn pre_per_type_field_json_round_trips_with_per_type_fields_preserved() {
 fn only_a_leading_home_tilde_expands() {
     let home = Path::new("/home/u");
     assert_eq!(expand_tilde("~/.ssh/id", Some(home)), "/home/u/.ssh/id");
+    assert_eq!(expand_tilde("~//.ssh/id", Some(home)), "/home/u/.ssh/id");
     for kept in [
         "/abs/id",
         "~other/.ssh/id",
