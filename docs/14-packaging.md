@@ -127,13 +127,41 @@ packaging/rpm/build.sh
 
 ### Flatpak
 
-`packaging/flatpak/com.alex-eckstein.wayterm.json`: GNOME runtime 47 with
-the Rust SDK extension, VTE 0.78 built for GTK 4 as a module, then
-Wayterm.
+`packaging/flatpak/com.alex-eckstein.wayterm.json`: GNOME runtime 51 with
+the Rust SDK extension; VTE 0.84 built for GTK 4 and libghostty-vt as
+modules, then Wayterm.
 
 ```sh
 flatpak-builder --user --install build-dir packaging/flatpak/com.alex-eckstein.wayterm.json
 ```
+
+The build has no network. Everything it uses is a source with a sha256,
+which `flatpak-builder` downloads and checks first:
+
+- The `libghostty-vt` module builds the pinned release with the pinned
+  Zig, as `build.rs` does elsewhere, and Wayterm's build links it through
+  `WAYTERM_GHOSTTY_VT_DIR`; the module's files are not in the finished
+  app. The manifest repeats the version, URLs and checksums that
+  `build.rs` pins, so a bump changes both (doc 02 §libghostty-vt pin).
+- `cargo-sources.json` lists every crate in `Cargo.lock`. It is generated,
+  and any change to `Cargo.lock` other than Wayterm's own version makes it
+  stale: Cargo then stops the Flatpak build, naming a crate it cannot
+  find. Commit a new one with the change:
+
+  ```sh
+  commit=9d86d336a39b9af38b86f114b6ce5820fe260f91
+  curl -fL -o /tmp/flatpak-cargo-generator.py \
+    https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/$commit/cargo/flatpak-cargo-generator.py
+  echo "0a2db6be87d75910facef28ab46d4d6460802e8419ab850d0caa6a364d26b380  /tmp/flatpak-cargo-generator.py" | sha256sum -c &&
+    pipx run /tmp/flatpak-cargo-generator.py Cargo.lock -o packaging/flatpak/cargo-sources.json
+  ```
+
+A GNOME runtime is supported for about a year, and Flathub then marks it
+end-of-life: it gets no more security fixes. §Release has the check. A
+move to a new runtime takes the newest stable VTE from
+<https://download.gnome.org/sources/vte/> with it, checksum from the
+`.sha256sum` file beside the tarball, and needs the Rust extension for the
+freedesktop release the new SDK is based on.
 
 Sandbox permissions: network, Wayland with X11 fallback (RDP embedding
 needs X11, doc 08 §Wayland), DRI, PulseAudio, the Secret Service
@@ -159,7 +187,13 @@ release is, how to install it, and its limitations.
 
 A release goes out like this:
 
-1. main is green on CI for the commit being released.
+1. main is green on CI for the commit being released, and the Flatpak's
+   runtime is supported. This prints an `End-of-life` line if it is not,
+   and the manifest then moves to a newer one first (§Flatpak):
+
+   ```sh
+   flatpak remote-info flathub org.gnome.Platform//51 | grep -i end-of-life
+   ```
 2. The release commit sets `version` in `Cargo.toml` (SemVer: minor for
    features, patch for fixes) and adds a `<release>` entry to the
    metainfo with the day's date and a short description.
@@ -178,15 +212,13 @@ A release goes out like this:
 
 ## Limitations
 
-- The Flatpak build fetches crates over the network
-  (`--share=network` at build time) — fine for local builds, not for
-  Flathub, which needs vendored cargo sources. `build.rs` fetches
-  libghostty-vt and Zig over the same network, and the Flatpak has not
-  been built since it began to. The release workflow does
-  not build it, and its sandbox access to SSH keys, the keyring and files
-  is not verified, nor is handing a file opened from the SFTP sidebar to
-  another application (doc 07 §Opening files).
-- The AppImage, `.deb`, Arch package and RPM target x86_64 only.
+- The release workflow and CI do not build the Flatpak, so nothing
+  reports a `cargo-sources.json` older than `Cargo.lock`, or a
+  libghostty-vt pin that differs from `build.rs`'s. Its sandbox access to
+  SSH keys, the keyring and files is not verified, nor is handing a file
+  opened from the SFTP sidebar to another application (doc 07 §Opening
+  files). It is not on Flathub.
+- The AppImage, `.deb`, Arch package, RPM and Flatpak target x86_64 only.
 - The RPM is built on the newest Fedora. It requires library sonames
   and glibc 2.39 symbols, not Fedora package versions, but it has been
   installed on no system yet, and older Fedora releases, RHEL and

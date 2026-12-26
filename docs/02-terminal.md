@@ -675,7 +675,8 @@ deleted, with nothing to track on Wayterm's side.
 libghostty-vt is released on its own, under `vt-X.Y.Z` tags, and keeps
 its C ABI stable within a major version. The pin is one release, held as
 constants in `build.rs`, and it changes only in a deliberate bump: change
-the constants and this section together, then rerun the checks below.
+the constants, this section and the Flatpak manifest's `libghostty-vt`
+module (doc 14 §Flatpak) together, then rerun the checks below.
 CI's `rust` job fails while a checksum in `build.rs` is missing from this
 section.
 
@@ -753,8 +754,8 @@ step and the two ways around it: a build without the backend
 
 `WAYTERM_GHOSTTY_VT_DIR` names a directory holding
 `include/ghostty/vt.h` and `lib/libghostty-vt.a` from a build made
-elsewhere: a distribution's package, a machine without network, a build
-for another CPU. `build.rs` then downloads and builds nothing and links
+elsewhere: a distribution's package, a machine without network (the
+Flatpak's build, doc 14 §Flatpak), a build for another CPU. `build.rs` then downloads and builds nothing and links
 that library as it is, whatever its version, so keeping to the pin is up
 to whoever set it. The About page shows the version linked (doc 13
 §About).
