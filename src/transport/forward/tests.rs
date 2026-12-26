@@ -265,6 +265,43 @@ async fn stopping_a_rule_frees_its_port_before_returning() {
     }
 }
 
+/// A stop that beats the bind leaves nothing listening.
+#[tokio::test]
+async fn a_rule_stopped_before_its_bind_never_binds() {
+    let addr = SocketAddr::from(([127, 0, 0, 1], free_port().await));
+    let mut socket = Socket::Binding;
+    socket.close();
+    assert!(!socket.open(&[addr]).unwrap());
+    assert!(matches!(socket, Socket::Closed));
+}
+
+/// A connection accepted just before a stop is aborted, not left running or
+/// handed to the rule's next run.
+#[tokio::test]
+async fn a_connection_that_outlived_its_rule_is_aborted() {
+    let (engine, mut rx) = engine_with(echo_opener(Arc::new(AtomicU32::new(0))));
+    let port = free_port().await;
+    engine.start(vec![local_rule(port, "remote.test", 80, true)]);
+    assert_eq!(next_event(&mut rx).await.state, ForwardState::Listening);
+    let old = Arc::clone(&lock(&engine.inner.tasks)[&0].socket);
+
+    for enabled in [false, true] {
+        engine.set_enabled(0, enabled);
+        let conn = tokio::spawn(std::future::pending::<()>());
+        let handle = conn.abort_handle();
+        engine.inner.track(0, &old, conn);
+        timeout(EVENT_WAIT, async {
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the connection was not aborted");
+    }
+    assert!(lock(&engine.inner.tasks)[&0].conns.is_empty());
+    engine.stop();
+}
+
 #[tokio::test]
 async fn remote_and_dynamic_kinds_are_skipped() {
     let (engine, mut rx) = engine_with(echo_opener(Arc::new(AtomicU32::new(0))));
