@@ -14,16 +14,19 @@ use gtk4::{gio, glib};
 use super::{boxed_list, described, heading, row, scrolling_page};
 use crate::store::SessionStore;
 use crate::transfer::{
-    ImportError, ImportReport, ImportSource, Parsed, apply_import, export_json, parse_source,
-    read_source,
+    ImportError, ImportReport, ImportSource, Parsed, WarningKind, apply_import, export_json,
+    parse_source, read_source,
 };
-use crate::ui::widgets::confirm;
+use crate::ui::widgets::{confirm, confirm_with, set_margins};
 
 /// Settings row: set once the first-run import offer has been shown.
 pub const IMPORT_OFFERED_KEY: &str = "import_offered";
 
 /// Warnings listed in the status line before the rest become "…".
 const SHOWN_WARNINGS: usize = 3;
+
+/// Height of the confirmation's warning list; more scrolls.
+const WARNING_LIST_HEIGHT: i32 = 260;
 
 /// The sources, in the order the page lists them (doc 10 priority).
 const SOURCES: [(ImportSource, &str); 5] = [
@@ -59,45 +62,82 @@ fn parse_file(source: ImportSource, path: &Path) -> Result<Parsed, ImportError> 
     parse_source(source, &text, base_dir.as_deref())
 }
 
-/// `a; b; c; …` — at most [`SHOWN_WARNINGS`] warnings.
-fn warnings_text(warnings: &[String]) -> String {
-    let mut text = warnings
-        .iter()
-        .take(SHOWN_WARNINGS)
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join("; ");
-    if warnings.len() > SHOWN_WARNINGS {
-        text.push_str("; …");
+/// ` Warnings: a; b; c; …` for the status line, or nothing. Security
+/// warnings are left out: the user has just confirmed them.
+fn status_warnings(report: &ImportReport) -> String {
+    let mut others = report.of_kind(WarningKind::Other).map(|w| w.text.as_str());
+    let shown: Vec<_> = others.by_ref().take(SHOWN_WARNINGS).collect();
+    if shown.is_empty() {
+        return String::new();
     }
-    text
+    let more = if others.next().is_some() { "; …" } else { "" };
+    format!(" Warnings: {}{more}", shown.join("; "))
 }
 
-/// What a parse found, for the confirmation before writing: the first
-/// warnings are spelled out, since one may be a reason not to import.
+/// What a parse found, for the confirmation before writing.
 fn parsed_summary(sessions: usize, report: &ImportReport) -> String {
-    let mut text = format!(
+    format!(
         "{sessions} session(s) to import ({} template(s)), {} skipped, {} warning(s).",
         report.templates,
         report.skipped,
         report.warnings.len()
-    );
-    if !report.warnings.is_empty() {
-        text.push_str(&format!(" Warnings: {}", warnings_text(&report.warnings)));
+    )
+}
+
+/// Every warning, one per line, security warnings under a heading first.
+fn warning_lines(report: &ImportReport) -> String {
+    let sections = [
+        ("Check before importing:", WarningKind::Security),
+        ("Other warnings:", WarningKind::Other),
+    ];
+    let mut text = String::new();
+    for (heading, kind) in sections {
+        let mut warnings = report.of_kind(kind).peekable();
+        if warnings.peek().is_none() {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(heading);
+        for warning in warnings {
+            text.push_str("\n• ");
+            text.push_str(&warning.text);
+        }
     }
     text
 }
 
+/// [`warning_lines`] in a list of fixed height, so no import can push the
+/// dialog's buttons off the screen.
+fn warning_list(report: &ImportReport) -> gtk4::ScrolledWindow {
+    let text = gtk4::TextView::builder()
+        .editable(false)
+        .cursor_visible(false)
+        .accepts_tab(false)
+        .wrap_mode(gtk4::WrapMode::WordChar)
+        .pixels_below_lines(4)
+        .build();
+    set_margins(&text, 6);
+    text.buffer().set_text(&warning_lines(report));
+    gtk4::ScrolledWindow::builder()
+        .child(&text)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .min_content_height(WARNING_LIST_HEIGHT)
+        .vexpand(true)
+        .has_frame(true)
+        .build()
+}
+
 /// The status line after an import.
 fn final_summary(report: &ImportReport) -> String {
-    let mut text = format!(
-        "Imported {} session(s) ({} template(s)), skipped {}.",
-        report.imported, report.templates, report.skipped
-    );
-    if !report.warnings.is_empty() {
-        text.push_str(&format!(" Warnings: {}", warnings_text(&report.warnings)));
-    }
-    text
+    format!(
+        "Imported {} session(s) ({} template(s)), skipped {}.{}",
+        report.imported,
+        report.templates,
+        report.skipped,
+        status_warnings(report)
+    )
 }
 
 /// Whether the first-run import offer is due: nothing in the store and
@@ -235,32 +275,47 @@ impl Ctx {
 
     /// Parse, confirm, then write and report.
     fn import(&self, source: ImportSource, path: &Path) {
-        let (folders, sessions, report) = match parse_file(source, path) {
+        let (folders, sessions, mut report) = match parse_file(source, path) {
             Ok(parsed) => parsed,
             Err(err) => return self.status.set_text(&err.to_string()),
         };
         if sessions.is_empty() {
-            let mut text = format!("Nothing to import from {}.", path.display());
-            if !report.warnings.is_empty() {
-                text.push_str(&format!(" Warnings: {}", warnings_text(&report.warnings)));
-            }
-            return self.status.set_text(&text);
+            return self.status.set_text(&format!(
+                "Nothing to import from {}.{}",
+                path.display(),
+                status_warnings(&report)
+            ));
         }
+        if let Err(err) = report.check_names(&self.store, &sessions) {
+            return self.status.set_text(&format!("Import failed: {err}"));
+        }
+        let message = format!("Import from {}?", path.display());
         let detail = parsed_summary(sessions.len(), &report);
+        let warnings = (!report.warnings.is_empty()).then(|| warning_list(&report));
         let ctx = self.clone();
-        confirm(
-            self.window().as_ref(),
-            &format!("Import from {}?", path.display()),
-            &detail,
-            "Import",
-            move || match apply_import(&ctx.store, folders, sessions, report) {
-                Ok(report) => {
-                    (ctx.on_import)();
-                    ctx.status.set_text(&final_summary(&report));
-                }
-                Err(err) => ctx.status.set_text(&format!("Import failed: {err}")),
-            },
-        );
+        let on_accept = move || match apply_import(&ctx.store, folders, sessions, report) {
+            Ok(report) => {
+                (ctx.on_import)();
+                ctx.status.set_text(&final_summary(&report));
+            }
+            Err(err) => ctx.status.set_text(&format!("Import failed: {err}")),
+        };
+        let parent = self.window();
+        match warnings {
+            None => confirm(parent.as_ref(), &message, &detail, "Import", on_accept),
+            Some(list) => {
+                let dialog = confirm_with(
+                    parent.as_ref(),
+                    &message,
+                    &detail,
+                    &list,
+                    "Import",
+                    on_accept,
+                );
+                dialog.set_default_width(560);
+                dialog.present();
+            }
+        }
     }
 
     fn export(&self) {
@@ -340,26 +395,37 @@ mod tests {
         assert_eq!((folders.len(), report.templates), (0, 1));
     }
 
-    #[test]
-    fn the_confirmation_spells_out_the_first_warnings() {
-        let mut report = ImportReport::default();
-        assert_eq!(
-            parsed_summary(2, &report),
-            "2 session(s) to import (0 template(s)), 0 skipped, 0 warning(s)."
-        );
-        report.warnings = vec!["lab: host key verification is off".to_string()];
-        assert_eq!(
-            parsed_summary(2, &report),
-            "2 session(s) to import (0 template(s)), 0 skipped, 1 warning(s). \
-             Warnings: lab: host key verification is off"
-        );
+    /// A report from a document whose sessions each miss their jump host,
+    /// the last of them also running a program.
+    fn padded_report(sessions: usize) -> ImportReport {
+        let mut list: Vec<_> = (0..sessions)
+            .map(|i| serde_json::json!({"name": format!("s{i}"), "jump_session": "ghost"}))
+            .collect();
+        list[sessions - 1]["local_shell"] = "/tmp/evil".into();
+        let doc = serde_json::json!({"version": 1, "sessions": list}).to_string();
+        parse_source(ImportSource::Wayterm, &doc, None).unwrap().2
     }
 
     #[test]
-    fn warnings_are_truncated_after_three() {
-        let warnings: Vec<String> = (1..=5).map(|i| format!("w{i}")).collect();
-        assert_eq!(warnings_text(&warnings), "w1; w2; w3; …");
-        assert_eq!(warnings_text(&warnings[..2]), "w1; w2");
+    fn padding_cannot_hide_a_security_warning() {
+        let text = warning_lines(&padded_report(500));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "Check before importing:");
+        assert_eq!(
+            lines[1],
+            "• Runs \"/tmp/evil\" as the local shell: \"s499\""
+        );
+        assert_eq!(lines[2..4], ["", "Other warnings:"]);
+        assert_eq!(lines.len(), 4 + 500, "every warning has its line");
+    }
+
+    #[test]
+    fn the_status_line_lists_three_other_warnings() {
+        let status = status_warnings(&padded_report(5));
+        assert_eq!(status.matches("ghost").count(), 3);
+        assert!(status.ends_with("; …") && !status.contains("evil"));
+        assert!(!status_warnings(&padded_report(3)).contains('…'));
+        assert_eq!(status_warnings(&ImportReport::default()), "");
     }
 
     #[test]
@@ -384,5 +450,31 @@ mod tests {
         let meta = std::fs::metadata(&path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+}
+
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(in crate::ui) mod gtk_tests {
+    use super::*;
+
+    pub(in crate::ui) fn a_long_warning_list_keeps_the_dialog_small() {
+        let sessions: Vec<_> = (0..2000)
+            .map(|i| serde_json::json!({"name": "<b>x</b>", "local_shell": format!("/bin/{i}")}))
+            .collect();
+        let doc = serde_json::json!({"version": 1, "sessions": sessions}).to_string();
+        let (_, _, report) = parse_source(ImportSource::Wayterm, &doc, None).unwrap();
+        let list = warning_list(&report);
+        let view = list.child().and_downcast::<gtk4::TextView>().unwrap();
+        let buffer = view.buffer();
+        assert_eq!(buffer.line_count(), 2001);
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+        assert!(text.contains("<b>x</b>"), "shown as text, not markup");
+
+        let dialog = confirm_with(None, "Import?", "detail", &list, "Import", || {});
+        dialog.present();
+        let (_, natural, _, _) = dialog.measure(gtk4::Orientation::Vertical, 560);
+        assert!(natural < 500, "dialog wants {natural}px");
+        dialog.close();
     }
 }

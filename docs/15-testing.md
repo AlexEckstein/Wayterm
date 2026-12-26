@@ -120,7 +120,10 @@ Highlights:
   `Include` chain with cycles, depth cap and non-regular files,
   `ProxyJump`), position remapping, a JSON export → import roundtrip,
   newer-version refusal, no secret in an export, one fixture per foreign
-  format (`src/transfer/tests.rs`).
+  format (`src/transfer/tests.rs`); a security warning for every risky
+  setting, imported text that cannot disguise itself
+  (`src/transfer/warnings/tests.rs`), and padding that cannot hide one
+  (`src/ui/settings/backup.rs`).
 - **SFTP sidebar, Tunnels dialog, session dialog, host picker, tab state,
   status bar, tray:** their display-free models.
 - **Tray over D-Bus:** the item's and the menu's calls and properties as
