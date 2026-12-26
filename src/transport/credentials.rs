@@ -8,7 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
@@ -71,6 +71,9 @@ pub enum CredentialError {
     Unavailable(String),
     #[error("credential store error: {0}")]
     StoreError(String),
+    /// The secret was stored, but clearing older entries failed.
+    #[error("an entry under an earlier session name may remain: {0}")]
+    StaleEntry(String),
 }
 
 /// `(session_id, secret_type) -> secret`; `None` = the user cancelled.
@@ -285,6 +288,17 @@ impl KeyringBackend for Oo7Backend {
     }
 }
 
+/// Held across each change's keyring calls: a password correction saved by
+/// a running connect and a save or Forget in the session dialog would
+/// otherwise act on entries the other has just replaced.
+static KEYRING_WRITES: Mutex<()> = Mutex::new(());
+
+fn lock_writes() -> MutexGuard<'static, ()> {
+    KEYRING_WRITES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The OS keyring (libsecret schema `com.alex-eckstein.wayterm.Session`,
 /// doc 05) for one saved session. Lookups key on the session id, then fall
 /// back to the session name (items made by other tools), never to an item
@@ -343,6 +357,7 @@ impl KeyringSource {
         if session_id == LIVE_CONNECT_SESSION_ID {
             return Ok(());
         }
+        let _writes = lock_writes();
         let served = |item: &Attributes| serves(item, session_id);
         let by_id = search_attributes(KeyedBy::Id(session_id), secret_type);
         let deleted = self
@@ -356,6 +371,22 @@ impl KeyringSource {
                 .map_err(CredentialError::StoreError)?;
         }
         Ok(())
+    }
+
+    fn create(
+        &self,
+        session_id: &str,
+        session_name: &str,
+        secret_type: &str,
+        secret: &[u8],
+    ) -> Result<(), CredentialError> {
+        self.backend
+            .create(
+                &item_label(session_name, secret_type),
+                &store_attributes(session_id, session_name, secret_type),
+                secret,
+            )
+            .map_err(CredentialError::StoreError)
     }
 
     /// The name only stands in for this source's own session.
@@ -419,13 +450,8 @@ impl CredentialSource for KeyringSource {
                 "keyring: no saved session to store under".into(),
             ));
         }
-        self.backend
-            .create(
-                &item_label(session_name, secret_type),
-                &store_attributes(session_id, session_name, secret_type),
-                secret,
-            )
-            .map_err(CredentialError::StoreError)?;
+        let _writes = lock_writes();
+        self.create(session_id, session_name, secret_type, secret)?;
         // The backend replaces an item only when every attribute matches,
         // so one stored under an earlier session name would stay and could
         // answer the next lookup.
@@ -434,7 +460,7 @@ impl CredentialSource for KeyringSource {
                 &search_attributes(KeyedBy::Id(session_id), secret_type),
                 &|item| item.get("session_name").map(String::as_str) != Some(session_name),
             )
-            .map_err(CredentialError::StoreError)?;
+            .map_err(CredentialError::StaleEntry)?;
         Ok(())
     }
 
@@ -449,6 +475,7 @@ impl CredentialSource for KeyringSource {
         old: &Zeroizing<Vec<u8>>,
         new: &Zeroizing<Vec<u8>>,
     ) -> Result<bool, CredentialError> {
+        let _writes = lock_writes();
         let by_id = search_attributes(KeyedBy::Id(session_id), secret_type);
         let replaced = self
             .backend
@@ -468,7 +495,7 @@ impl CredentialSource for KeyringSource {
         if found.as_ref() != Some(old) {
             return Ok(false);
         }
-        self.store(session_id, name, secret_type, new)?;
+        self.create(session_id, name, secret_type, new)?;
         Ok(true)
     }
 

@@ -104,8 +104,11 @@ impl SshSecret {
         (saved == Saved::ForgetOnOk).then_some(SecretChange::Forget)
     }
 
-    /// The inline line shown when the keyring refuses `change`.
+    /// The inline line shown when `change` failed or was only half done.
     pub(super) fn error_message(&self, change: &SecretChange, err: &CredentialError) -> String {
+        if matches!(err, CredentialError::StaleEntry(_)) {
+            return format!("Saved the {}, but {err}", self.noun);
+        }
         let verb = match change {
             SecretChange::Store(_) => "store",
             SecretChange::Forget => "remove",

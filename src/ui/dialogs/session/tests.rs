@@ -1373,5 +1373,10 @@ mod secrets {
             KEY_PASSPHRASE.error_message(&SecretChange::Forget, &err),
             "Could not remove passphrase: credential store error: locked"
         );
+        let err = CredentialError::StaleEntry("locked".into());
+        assert_eq!(
+            PASSWORD.error_message(&store().unwrap(), &err),
+            "Saved the password, but an entry under an earlier session name may remain: locked"
+        );
     }
 }

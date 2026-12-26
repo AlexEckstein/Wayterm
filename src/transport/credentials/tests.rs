@@ -103,6 +103,10 @@ pub(crate) struct FakeKeyring {
     broken: Option<&'static str>,
     /// Writes fail with this reason (a locked collection).
     read_only: Option<&'static str>,
+    /// Deletes fail with this reason.
+    undeletable: Option<&'static str>,
+    /// Runs once, after the next `find` has its answer.
+    after_find: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakeKeyring {
@@ -160,11 +164,18 @@ impl KeyringBackend for FakeKeyring {
         session_id: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         self.check()?;
-        let items = self.items.lock().unwrap();
-        Ok(items
+        let found = self
+            .items
+            .lock()
+            .unwrap()
             .iter()
             .find(|(_, item, _)| matches(item, attributes) && serves(item, session_id))
-            .map(|(_, _, secret)| Zeroizing::new(secret.clone())))
+            .map(|(_, _, secret)| Zeroizing::new(secret.clone()));
+        let hook = self.after_find.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(found)
     }
 
     fn exists(&self, attributes: &Attributes, session_id: &str) -> Result<bool, String> {
@@ -209,6 +220,9 @@ impl KeyringBackend for FakeKeyring {
         doomed: &dyn Fn(&Attributes) -> bool,
     ) -> Result<usize, String> {
         self.check_write()?;
+        if let Some(reason) = self.undeletable {
+            return Err(reason.to_string());
+        }
         let mut items = self.items.lock().unwrap();
         let before = items.len();
         items.retain(|(_, item, _)| !(matches(item, attributes) && doomed(item)));
@@ -518,6 +532,45 @@ fn replace_leaves_an_entry_changed_or_deleted_since_the_lookup() {
         .unwrap();
     assert!(!replace(), "saved anew in the session dialog");
     assert_eq!(&*source.lookup("42", "password").unwrap(), b"edited");
+}
+
+/// The session dialog renames and saves while a connect, having checked the
+/// entry it read, is about to write its correction.
+#[test]
+fn a_save_during_a_correction_wins_and_leaves_one_entry() {
+    let fake = Arc::new(FakeKeyring::default());
+    fake.seed(&NAME_ONLY_PASSWORD, b"theirs");
+    let (done, saved) = std::sync::mpsc::channel();
+    let dialog = keyring(&fake);
+    *fake.after_find.lock().unwrap() = Some(Box::new(move || {
+        std::thread::spawn(move || {
+            dialog
+                .store("42", "renamed", "password", &secret(b"edited"))
+                .unwrap();
+            done.send(()).unwrap();
+        });
+        // Long enough for an unguarded save to get in between.
+        std::thread::sleep(Duration::from_millis(100));
+    }));
+    let source = keyring(&fake);
+    let replaced = source.replace("42", "password", &secret(b"theirs"), &secret(b"typed"));
+    assert!(replaced.unwrap());
+    saved.recv().unwrap();
+    assert_eq!(&*source.lookup("42", "password").unwrap(), b"edited");
+    assert_eq!(fake.len(), 2, "the other tool's item and the saved one");
+}
+
+#[test]
+fn a_store_that_cannot_clear_the_old_entry_says_the_secret_was_saved() {
+    let fake = Arc::new(FakeKeyring {
+        undeletable: Some("item is locked"),
+        ..Default::default()
+    });
+    match keyring(&fake).store("42", "prod-db", "password", &secret(b"new")) {
+        Err(CredentialError::StaleEntry(reason)) => assert!(reason.contains("locked")),
+        other => panic!("expected StaleEntry, got {other:?}"),
+    }
+    assert_eq!(fake.len(), 1);
 }
 
 #[test]
