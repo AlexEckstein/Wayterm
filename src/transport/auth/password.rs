@@ -39,10 +39,10 @@ pub(super) struct SessionPassword<'a> {
 #[derive(Default)]
 struct ExchangeLog {
     rounds: usize,
-    /// The prompt [`SessionPassword`] answered itself.
-    answered: Option<String>,
-    /// The prompts the user answered, with the answers.
-    typed: Vec<(String, Secret)>,
+    /// [`SessionPassword`] answered one itself.
+    answered: bool,
+    /// What the user typed at the others.
+    typed: Vec<Secret>,
 }
 
 enum Sent {
@@ -280,22 +280,16 @@ impl<'a> SessionPassword<'a> {
         responder: &ChallengeResponder,
     ) -> Option<Vec<String>> {
         self.exchange.rounds += 1;
-        let password_prompt = match prompts {
-            [prompt] if is_password_prompt(prompt) => Some(prompt.prompt.clone()),
-            _ => None,
-        };
-        if let Some(prompt) = &password_prompt
-            && self.exchange.rounds == 1
-            && !self.spent
-        {
+        let asks_password = matches!(prompts, [prompt] if is_password_prompt(prompt));
+        if asks_password && self.exchange.rounds == 1 && !self.spent {
             let secret = self.take_password()?;
-            self.exchange.answered = Some(prompt.clone());
+            self.exchange.answered = true;
             return Some(vec![String::from_utf8_lossy(&secret).into_owned()]);
         }
         let answers = responder(prompts)?;
-        if let (Some(prompt), Some(answer)) = (password_prompt, answers.first()) {
+        if asks_password && let Some(answer) = answers.first() {
             let answer = Zeroizing::new(answer.clone().into_bytes());
-            self.exchange.typed.push((prompt, answer));
+            self.exchange.typed.push(answer);
         }
         Some(answers)
     }
@@ -304,22 +298,19 @@ impl<'a> SessionPassword<'a> {
     /// answered with the session's password.
     pub fn exchange_rejected(&mut self, remaining: MethodSet) -> bool {
         self.offered = remaining;
-        let ours = self.exchange.answered.is_some();
+        let ours = self.exchange.answered;
         self.stale |= ours && self.saved.is_some();
         ours && self.offers(MethodKind::KeyboardInteractive)
     }
 
-    /// Two typed passwords leave it open which one the saved entry stands
-    /// for. One typed after the saved one was sent corrects it only if the
-    /// server repeated its prompt; another prompt asks for another secret.
+    /// A typed password corrects the saved one only once the server has
+    /// rejected that: within one exchange, a second password prompt may ask
+    /// for a second factor, even in the same words. Two typed passwords
+    /// leave it open which one the saved entry stands for.
     pub fn exchange_accepted(&mut self) {
-        let ExchangeLog {
-            answered, typed, ..
-        } = std::mem::take(&mut self.exchange);
-        if let ([(prompt, _)], None) = (typed.as_slice(), &self.correction)
-            && (self.stale || answered.as_ref() == Some(prompt))
-        {
-            self.correction = typed.into_iter().next().map(|(_, answer)| answer);
+        let mut typed = std::mem::take(&mut self.exchange).typed;
+        if self.stale && self.correction.is_none() && typed.len() == 1 {
+            self.correction = typed.pop();
         }
         self.save_correction();
     }
@@ -333,10 +324,12 @@ impl<'a> SessionPassword<'a> {
             return;
         }
         match self.credentials.replace(saved, "password", correction) {
-            Ok(()) => tracing::info!(
+            Ok(true) => tracing::info!(
                 session = %self.credentials.session_id(),
                 "the saved password was replaced with the corrected one"
             ),
+            // Changed or deleted while this connect was running.
+            Ok(false) => {}
             // A read-only source (Bitwarden) stays as it is.
             Err(CredentialError::Unavailable(_)) => {}
             Err(err) => tracing::warn!(
@@ -356,8 +349,13 @@ impl Sent {
 
 /// Words that make a hidden "password" prompt ask for something else: a
 /// one-time code, or a new password.
-const OTHER_SECRETS: [&str; 11] = [
+const OTHER_SECRETS: [&str; 16] = [
     "otp",
+    "totp",
+    "hotp",
+    "oath",
+    "2fa",
+    "mfa",
     "onetime",
     "token",
     "code",

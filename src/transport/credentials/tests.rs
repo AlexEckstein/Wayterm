@@ -175,15 +175,24 @@ impl KeyringBackend for FakeKeyring {
         Ok(())
     }
 
-    fn overwrite(&self, attributes: &Attributes, secret: &[u8]) -> Result<usize, String> {
+    fn overwrite(
+        &self,
+        attributes: &Attributes,
+        old: &[u8],
+        new: &[u8],
+    ) -> Result<Option<bool>, String> {
         self.check_write()?;
-        let mut items = self.items.lock().unwrap();
-        let matching = items
-            .iter_mut()
-            .filter(|(_, item, _)| matches(item, attributes));
-        Ok(matching
-            .map(|(_, _, stored)| *stored = secret.to_vec())
-            .count())
+        let mut replaced = None;
+        for (_, item, stored) in self.items.lock().unwrap().iter_mut() {
+            if matches(item, attributes) {
+                let current = stored == old;
+                if current {
+                    *stored = new.to_vec();
+                }
+                replaced = Some(current || replaced == Some(true));
+            }
+        }
+        Ok(replaced)
     }
 
     fn delete(&self, attributes: &Attributes, session_id: &str) -> Result<usize, String> {
@@ -450,7 +459,8 @@ fn replace_overwrites_the_entry_of_a_renamed_session() {
     source
         .store("43", "staging", "password", &secret(b"theirs"))
         .unwrap();
-    source.replace("42", "password", &secret(b"new")).unwrap();
+    let replaced = source.replace("42", "password", &secret(b"stale"), &secret(b"new"));
+    assert!(replaced.unwrap());
     assert_eq!(fake.len(), 2);
     assert_eq!(&*source.lookup("42", "password").unwrap(), b"new");
     assert_eq!(&*source.lookup("43", "password").unwrap(), b"theirs");
@@ -461,11 +471,36 @@ fn replace_leaves_an_item_found_by_name_and_outranks_it() {
     let fake = Arc::new(FakeKeyring::default());
     fake.seed(&NAME_ONLY_PASSWORD, b"theirs");
     let source = keyring(&fake);
-    source.replace("42", "password", &secret(b"new")).unwrap();
+    let replaced = source.replace("42", "password", &secret(b"theirs"), &secret(b"new"));
+    assert!(replaced.unwrap());
     assert_eq!(&*source.lookup("42", "password").unwrap(), b"new");
     let items = fake.items.lock().unwrap();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].2, b"theirs");
+}
+
+/// The session may be edited or deleted while a connect is running.
+#[test]
+fn replace_leaves_an_entry_changed_or_deleted_since_the_lookup() {
+    let fake = Arc::new(FakeKeyring::default());
+    let source = keyring(&fake);
+    let replace = || {
+        source
+            .replace("42", "password", &secret(b"stale"), &secret(b"typed"))
+            .unwrap()
+    };
+    assert!(!replace(), "deleted");
+    assert_eq!(fake.len(), 0);
+
+    fake.seed(&NAME_ONLY_PASSWORD, b"theirs, changed");
+    assert!(!replace(), "another tool's item changed");
+    assert_eq!(fake.len(), 1);
+
+    source
+        .store("42", "prod-db", "password", &secret(b"edited"))
+        .unwrap();
+    assert!(!replace(), "saved anew in the session dialog");
+    assert_eq!(&*source.lookup("42", "password").unwrap(), b"edited");
 }
 
 #[test]
@@ -497,7 +532,7 @@ fn a_saved_secret_is_looked_up_without_asking_and_replaced_where_it_was() {
     fake.seed(&NAME_ONLY_PASSWORD, b"stale");
     let saved = mgr.lookup_saved("password").unwrap();
     assert_eq!(&*saved.secret, b"stale");
-    mgr.replace(&saved, "password", &secret(b"new")).unwrap();
+    assert!(mgr.replace(&saved, "password", &secret(b"new")).unwrap());
     assert_eq!(&*mgr.lookup_saved("password").unwrap().secret, b"new");
 }
 

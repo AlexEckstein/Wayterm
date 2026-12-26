@@ -215,10 +215,10 @@ cannot express it, and the suite skips there.
 | kbd-interactive-only | `keyboard-interactive:pam` | needs `UsePAM yes`; password and pubkey off |
 | key-only | `publickey` | password and kbd-interactive off |
 
-Assertions use `methods_remaining`: a method missing from it was rejected,
-or is not offered by the server. Per mode: the other methods fail, the
-full chain succeeds, a wrong password re-prompts exactly once, and a
-missing key file fails cleanly while the chain continues. An `sshd -t`
+Assertions use `methods_remaining`, the methods the session does not use
+(doc 04 §Authentication). Per mode: the other methods fail, the full chain
+succeeds, a wrong password re-prompts exactly once, and a missing key file
+fails cleanly while the chain continues. An `sshd -t`
 refusal of a mode is reported as a finding, not forced. All three modes
 passed on OpenSSH 10.6p2.
 

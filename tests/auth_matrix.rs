@@ -32,10 +32,10 @@
 //! 2. the full chain then reaches `Success`.
 //!
 //! `Failed::methods_remaining` is the lever: it lists exactly the methods the
-//! session does not USE, so a method's absence from that list proves the
-//! server rejected it or does not offer it. That makes per-method rejection
-//! assertable without adding a hook to the chain, and it is why the "wrong
-//! password / wrong key" cases assert an EMPTY list: every method failed.
+//! session does not USE, so a method absent from that list was used and did
+//! not sign in. With valid credentials, as in the rejection cases, that is
+//! the server's doing; the "wrong password / wrong key" cases assert an
+//! EMPTY list: every method failed.
 
 mod common;
 
@@ -425,8 +425,8 @@ async fn kbd_interactive_only_chain_reaches_keyboard_interactive() {
 // ---------------------------------------------------------------------------
 
 /// Server gate: BOTH of the trailing links are configured, yet neither is in
-/// `methods_remaining`, so the failure can only mean "the server does not take
-/// them".
+/// `methods_remaining`; their credentials are valid, so the failure means "the
+/// server does not take them".
 #[tokio::test]
 async fn key_only_rejects_password_and_keyboard_interactive() {
     let Some(f) = gate(

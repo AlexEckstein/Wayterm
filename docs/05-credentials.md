@@ -117,9 +117,10 @@ runs `bw status --nointeraction` without `BW_SESSION` and keeps only the
   is updated. Its item is overwritten in place, so a session renamed since
   keeps a single entry. An item that was found by session name belongs to
   another tool and stays as it is: the new password is stored under the
-  session's id, which wins the next lookup. A password is never saved
-  this way when none was saved before, when Bitwarden supplied it, or when
-  authentication fails. A keyring failure is logged and never fails the
+  session's id, which wins the next lookup. Only the password the connect
+  read is replaced: an entry changed or deleted in the meantime stays as it
+  is. A password is never saved this way when none was saved before, when
+  Bitwarden supplied it, or when authentication fails. A keyring failure is logged and never fails the
   connect.
 - **Delete with the session.** Deleting a session deletes its keyring
   entries for every secret type. A keyring failure is logged and never

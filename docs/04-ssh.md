@@ -348,11 +348,12 @@ hardcoded.
 
 The result is `Success`, `Cancelled` (any prompt dismissed: the connect
 aborts cleanly, no error screen) or `Failed { reason, methods_remaining }`,
-where `methods_remaining` lists the methods the session does not use — so
-a method's absence proves the server rejected it or does not offer it.
-Unreachable host, host key rejected, auth failure and cancel are distinct
-outcomes in the UI. Secrets are `Zeroizing`, never logged, never in SQLite; failure reasons
-name the method and never contain a credential.
+where `methods_remaining` lists the methods the session does not use. A
+method missing from it did not sign in: the server rejected it or does not
+offer it, or it failed before it was sent, such as a key file that cannot
+be read. Unreachable host, host key rejected, auth failure and cancel are
+distinct outcomes in the UI. Secrets are `Zeroizing`, never logged, never
+in SQLite; failure reasons name the method and never contain a credential.
 
 The challenge dialog (`src/ui/dialogs/auth.rs`) is one UI for password
 prompts, key passphrases and keyboard-interactive rounds; answers are
@@ -384,8 +385,8 @@ this holds:
   rejected is never sent again;
 - the round has exactly one prompt, with `echo` false;
 - the prompt contains "password" and no word that marks a one-time code or
-  a password change ("One-time password", "Password & verification code",
-  "New password").
+  a password change ("One-time password", "TOTP password", "Password &
+  verification code", "New password").
 
 Every other round goes to the challenge dialog. When an exchange the
 password answered fails, one more runs with the user answering every
@@ -393,9 +394,11 @@ round.
 
 **A corrected password replaces the saved one.** When the server rejected
 the keyring's password and accepted the one typed instead — at the retry
-prompt, or at the only password prompt of a keyboard-interactive
+prompt, or at the only password prompt of a later keyboard-interactive
 exchange — the session's keyring entry is updated once authentication has
-succeeded (doc 05 §Saving and deleting).
+succeeded (doc 05 §Saving and deleting). A second password prompt within
+the same exchange is no rejection: it may ask for a second factor, so
+nothing is saved.
 
 ### Keys and agents
 

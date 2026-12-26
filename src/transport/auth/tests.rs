@@ -545,11 +545,12 @@ async fn a_corrected_password_replaces_the_saved_one() {
     assert_eq!(fake.len(), 1);
 }
 
-/// Keyboard-interactive alone: the user gets an exchange of their own, or
-/// the server repeats its prompt within the first one.
+/// Keyboard-interactive alone: the user gets an exchange of their own. A
+/// server that repeats its prompt within the first one has not said that it
+/// rejected the saved password.
 #[tokio::test]
-async fn a_password_corrected_at_a_challenge_replaces_the_saved_one() {
-    for repeats_round in [false, true] {
+async fn a_password_corrected_at_a_challenge_replaces_a_rejected_one() {
+    for (repeats_round, saved) in [(false, "right"), (true, "stale")] {
         let fake = keyring_with(b"stale");
         let (result, log) = Attempt {
             script: Script {
@@ -575,27 +576,54 @@ async fn a_password_corrected_at_a_challenge_replaces_the_saved_one() {
                 "kbd [123456]"
             ]
         );
-        assert_eq!(saved_in(&fake).as_deref(), Some("right"));
+        assert_eq!(saved_in(&fake).as_deref(), Some(saved));
     }
 }
 
 #[tokio::test]
 async fn a_second_password_does_not_replace_the_saved_one() {
-    let fake = keyring_with(b"right");
-    let (result, _) = Attempt {
-        script: Script {
-            offers: vec![KBD],
-            rounds: vec![ask("Password: ", "right"), ask("LDAP password: ", "second")],
-            ..Script::default()
-        },
-        sources: vec![Box::new(keyring(&fake))],
-        dialogs: vec![Some("second")],
-        ..Attempt::default()
+    for second_prompt in ["LDAP password: ", "Password: "] {
+        let fake = keyring_with(b"right");
+        let (result, _) = Attempt {
+            script: Script {
+                offers: vec![KBD],
+                rounds: vec![ask("Password: ", "right"), ask(second_prompt, "second")],
+                ..Script::default()
+            },
+            sources: vec![Box::new(keyring(&fake))],
+            dialogs: vec![Some("second")],
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        result.unwrap();
+        assert_eq!(saved_in(&fake).as_deref(), Some("right"), "{second_prompt}");
     }
-    .run()
-    .await;
-    result.unwrap();
-    assert_eq!(saved_in(&fake).as_deref(), Some("right"));
+}
+
+#[tokio::test]
+async fn a_one_time_password_is_the_users_and_is_not_saved() {
+    for prompt in ["TOTP password: ", "HOTP password: "] {
+        let fake = keyring_with(b"right");
+        let (result, log) = Attempt {
+            script: Script {
+                offers: vec![KBD],
+                rounds: vec![ask(prompt, "123456")],
+                ..Script::default()
+            },
+            sources: vec![Box::new(keyring(&fake))],
+            dialogs: vec![Some("123456")],
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        result.unwrap();
+        assert_eq!(
+            log,
+            [format!("dialog {}", prompt.trim()), "kbd [123456]".into()]
+        );
+        assert_eq!(saved_in(&fake).as_deref(), Some("right"));
+    }
 }
 
 /// Neither a correction that fails nor one whose second factor does.

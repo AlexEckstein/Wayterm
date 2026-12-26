@@ -44,8 +44,8 @@ impl fmt::Display for AuthMethodKind {
 pub enum AuthOutcome {
     Success,
     /// Every method failed. `methods_remaining` lists the ones the session
-    /// does not use, so a method's absence proves the server rejected it or
-    /// does not offer it.
+    /// does not use. One missing from it did not sign in: the server
+    /// rejected it or does not offer it, or it failed before it was sent.
     Failed {
         reason: String,
         methods_remaining: Vec<AuthMethodKind>,
