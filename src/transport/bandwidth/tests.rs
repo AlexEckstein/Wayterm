@@ -50,3 +50,14 @@ fn the_meter_needs_two_samples_and_skips_resets() {
     };
     assert_eq!(meter.add(other, start + Duration::from_secs(8)), None);
 }
+
+#[test]
+fn the_largest_counters_still_give_a_rate() {
+    let start = Instant::now();
+    for (millis, expected) in [(2000, u64::MAX / 2), (1, u64::MAX)] {
+        let mut meter = RateMeter::default();
+        meter.add(counters(0, 0), start);
+        let rate = meter.add(counters(u64::MAX, 0), start + Duration::from_millis(millis));
+        assert_eq!(rate.map(|r| r.rx_per_sec), Some(expected));
+    }
+}

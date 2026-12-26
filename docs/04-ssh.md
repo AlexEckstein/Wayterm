@@ -221,6 +221,20 @@ host segment restarts the shown tab's script with the new flags.
   any dataset reports, since a quota only lowers it. Each dataset is as
   full as its pool, and the total counts the pool once.
 
+The host decides how much the script prints and which numbers, so neither
+is trusted:
+
+- An unterminated line over 4 KiB is dropped.
+- A mount table or one group's `df` holds at most 4096 entries and 1 MiB
+  of text (`disks::MAX_ENTRIES`, `MAX_TEXT`), and past either it is
+  dropped whole, never cut short: a total over some of the filesystems
+  would be wrong. Without its mount table a round has no filesystems, so
+  the disk segment hides; without its `df` lines a group keeps its last
+  figures and counts as late. The next round starts afresh.
+- A line whose size in bytes, or whose CPU times summed, do not fit 64
+  bits is dropped like any other malformed one. Sums across filesystems
+  saturate, and shares and rates are worked out in 128 bits.
+
 The stream holds the connection only while its channel opens, so it
 never keeps a released connection alive. Switching tabs, a drop or a
 disconnect drops the receiver; the stream then closes its channel, and
@@ -636,6 +650,9 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   stays on the host until the mount answers, one per group each time the
   tab is shown while it hangs. A group never read since the tab was shown
   shows no filesystems until its `df` finishes.
+- A host with more than 4096 mounts, or 1 MiB of mount points and device
+  names, shows no disk segment. A group whose `df` alone passes the limits
+  reads in the tooltip as one whose `df` has not finished.
 - The shown SSH tab holds one exec channel for its figures, on top of its
   shell and SFTP, which counts against the server's `MaxSessions` (10 by
   default).
