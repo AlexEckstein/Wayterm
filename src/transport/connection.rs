@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::transport::auth::{AuthConfig, AuthOutcome, ChallengeResponder, authenticate_chain};
 use crate::transport::credentials::CredentialManager;
+use crate::transport::handshake::{HandshakeTimeout, ServerClock};
 use crate::transport::hostkey::{HostKeyDecision, HostKeyFacts, HostKeyVerifier};
 use crate::transport::traffic::Traffic;
 use crate::transport::types::TransportError;
@@ -279,6 +280,8 @@ fn key_needs_passphrase(path: &str) -> bool {
 pub enum HandlerError {
     #[error(transparent)]
     Ssh(#[from] russh::Error),
+    #[error(transparent)]
+    Timeout(#[from] HandshakeTimeout),
     /// The verifier refused the server's key (doc 04): its own outcome,
     /// `TransportError::HostKeyRejected`, never a connect failure.
     #[error("host key rejected for {0}")]
@@ -295,6 +298,7 @@ pub struct AppClientHandler {
     port: u16,
     verifier: HostKeyVerifier,
     traffic: Arc<Traffic>,
+    clock: Arc<ServerClock>,
 }
 
 impl AppClientHandler {
@@ -306,7 +310,14 @@ impl AppClientHandler {
             port,
             verifier,
             traffic: Traffic::new(false),
+            clock: Arc::default(),
         }
+    }
+
+    /// Stop `clock` while the host key is checked, which may wait on the user.
+    pub(crate) fn with_clock(mut self, clock: Arc<ServerClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Count incoming channel data into `traffic`.
@@ -340,7 +351,7 @@ impl client::Handler for AppClientHandler {
             key_type: key.algorithm().to_string(),
             fingerprint_sha256: key.fingerprint(HashAlg::Sha256).to_string(),
         };
-        match self.verifier.verify(&facts, key) {
+        match self.clock.paused(|| self.verifier.verify(&facts, key)) {
             HostKeyDecision::Accept
             | HostKeyDecision::AcceptAndSave
             | HostKeyDecision::AcceptAndSaveSession => Ok(true),

@@ -16,12 +16,12 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use russh::client;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::store::model::{AuthMethod as StoredMethod, SessionConfig, expand_tilde};
 use crate::transport::connection::{AppClientHandler, AuthMethod, SshConnection};
+use crate::transport::handshake::Handshake;
 use crate::transport::supervisor::{
     ConnectParams, ConnectionSupervisor, HopAuth, authenticated, client_config, connect_error,
 };
@@ -160,11 +160,16 @@ pub async fn dial_via_jump(
         session = %session,
         "dialing through the jump host"
     );
-    let result = match jump_conn.open_direct_tcpip(&target.host, target.port).await {
-        Ok(channel) => connect_inner(channel.into_stream(), target, auth)
+    let handshake = Handshake::start(target);
+    let opened = handshake
+        .within(jump_conn.open_direct_tcpip(&target.host, target.port))
+        .await;
+    let result = match opened {
+        Err(timeout) => Err(timeout.into()),
+        Ok(Ok(channel)) => connect_inner(channel.into_stream(), &handshake, target, auth)
             .await
             .map(|conn| conn.holding_jump(Arc::clone(jump_conn))),
-        Err(err @ (TransportError::ChannelError(_) | TransportError::ConnectionFailed(_)))
+        Ok(Err(err @ (TransportError::ChannelError(_) | TransportError::ConnectionFailed(_))))
             if ssh_w_fallback =>
         {
             tracing::warn!(
@@ -174,11 +179,11 @@ pub async fn dial_via_jump(
                 "direct-tcpip through the jump host failed; falling back to ssh -W"
             );
             match SshWStream::spawn(jump, &target.host, target.port).await {
-                Ok(stream) => connect_inner(stream, target, auth).await,
+                Ok(stream) => connect_inner(stream, &handshake, target, auth).await,
                 Err(err) => Err(err),
             }
         }
-        Err(err) => Err(err),
+        Ok(Err(err)) => Err(err),
     };
     match &result {
         Ok(_) => tracing::info!(
@@ -200,10 +205,12 @@ pub async fn dial_via_jump(
     result
 }
 
-/// Run the target's SSH session over `stream`: full host-key verification
-/// (never skipped) plus the standard auth chain, as a direct dial does.
+/// Run the target's SSH session over `stream`: the key exchange in what
+/// `handshake` has left, with full host-key verification (never skipped),
+/// then the standard auth chain, as a direct dial does.
 async fn connect_inner<S>(
     stream: S,
+    handshake: &Handshake<'_>,
     target: &ConnectParams,
     auth: &HopAuth,
 ) -> Result<SshConnection, TransportError>
@@ -214,7 +221,8 @@ where
     let handler = AppClientHandler::new(target.host.clone(), target.port, auth.verifier.clone())
         .with_traffic(Arc::clone(&traffic));
     let stream = CountingStream::new(stream, Arc::clone(&traffic));
-    let handle = client::connect_stream(client_config(target, auth), stream, handler)
+    let handle = handshake
+        .connect(client_config(target, auth), stream, handler)
         .await
         .map_err(|err| connect_error(&target.host, err))?;
     authenticated(handle, target, auth, traffic).await

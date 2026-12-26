@@ -6,6 +6,7 @@
 //! (doc 07) to the same connection.
 
 use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +14,8 @@ use std::time::Duration;
 use gtk4::glib;
 use gtk4::prelude::*;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use vte4::prelude::*;
 
 use super::terminal::finish_connect;
@@ -138,11 +141,10 @@ pub(super) fn start(
         port,
         username,
     };
+    let attempt = state(page).attempt.borrow().clone();
     // Jump sessions dial through their bastion (doc 04 §Jump hosts): the
     // dial closure below is the only branch that differs, and everything
     // downstream receives the same `Arc<SshConnection>`.
-    // The prompt closures block until the user answers, so the dial must
-    // not occupy a reactor worker.
     let dial = if uses_jump_dial(session) {
         let jump_id = session.jump_session_id.expect("uses_jump_dial checked");
         let Some(jump_cfg) = resolve_jump_config(notebook, page, session, jump_id, &host, port)
@@ -154,18 +156,12 @@ pub(super) fn start(
         trusted.push((jump_cfg.id, jump_auth.verifier.session_keys().clone()));
         // Plain data: the blocking pool owns this copy (`Rc` is not `Send`).
         let target: SessionConfig = (**session).clone();
-        tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(jump::dial_with_jump(
-                &supervisor,
-                &jump_cfg,
-                &jump_auth,
-                &target,
-                &auth,
-            ))
+        spawn_dial(attempt, &trusted, async move {
+            jump::dial_with_jump(&supervisor, &jump_cfg, &jump_auth, &target, &auth).await
         })
     } else {
-        tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(supervisor.get_or_connect(&params, &auth))
+        spawn_dial(attempt, &trusted, async move {
+            supervisor.get_or_connect(&params, &auth).await
         })
     };
 
@@ -176,9 +172,10 @@ pub(super) fn start(
         // accepted even when the dial then failed, was cancelled or was
         // superseded.
         save_accepted_keys(page_store(&page).as_deref(), &trusted);
-        // Superseded or cancelled: a late connection is just dropped, which
-        // releases it to the supervisor.
+        // Superseded or cancelled: a connection made just before is
+        // dropped, which releases it to the supervisor.
         if current_gen(&page) != generation {
+            tracing::info!(host = %host, port, session = session.id, "connect attempt dropped");
             return;
         }
         let error = match result {
@@ -193,6 +190,34 @@ pub(super) fn start(
         };
         show_failure(&notebook, &page, &session, &error, &host, port);
     });
+}
+
+/// Run `dial` until it ends or `attempt` is cancelled, which drops it; other
+/// attempts on the same host dial for themselves and go on. The prompt
+/// closures block until the user answers, so it runs on the blocking pool,
+/// never on a reactor worker. A cancel waits for a host-key question already
+/// put to the user, since the key they accept joins `trusted`.
+fn spawn_dial<T: Send + 'static>(
+    attempt: CancellationToken,
+    trusted: &[(i64, SessionKeySet)],
+    dial: impl Future<Output = Result<T, TransportError>> + Send + 'static,
+) -> JoinHandle<Result<T, TransportError>> {
+    let trusted: Vec<SessionKeySet> = trusted.iter().map(|(_, keys)| keys.clone()).collect();
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(async {
+            let cancelled = async {
+                attempt.cancelled().await;
+                for keys in &trusted {
+                    keys.decided().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = cancelled => Err(TransportError::Cancelled),
+                result = dial => result,
+            }
+        })
+    })
 }
 
 /// How the hop `session` describes authenticates (doc 04): its stored
@@ -657,6 +682,77 @@ mod tests {
         drop(bridge);
         tokio::task::yield_now().await;
         assert!(probe.upgrade().is_none(), "the engine outlived its bridge");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_attempt_drops_its_dial() {
+        let attempt = CancellationToken::new();
+        let held = Arc::new(());
+        let probe = Arc::downgrade(&held);
+        let dial = spawn_dial(attempt.clone(), &[], async move {
+            let _held = held;
+            std::future::pending::<Result<(), _>>().await
+        });
+        attempt.cancel();
+        assert!(matches!(
+            dial.await.expect("the dial's task"),
+            Err(TransportError::Cancelled)
+        ));
+        assert!(probe.upgrade().is_none(), "the dial runs on");
+    }
+
+    /// The user is still reading the changed-key question when the attempt
+    /// is cancelled: what they accept is there to save once the dial ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancel_waits_for_an_open_host_key_question() {
+        use russh::keys::PrivateKey;
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+
+        use crate::transport::hostkey::{HostKeyDecision, HostKeyFacts};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let (answer, answer_rx) = std::sync::mpsc::channel();
+        let (asked_tx, answer_rx) = (
+            std::sync::Mutex::new(asked_tx),
+            std::sync::Mutex::new(answer_rx),
+        );
+        let keys = SessionKeySet::new([host_key("OLD")]);
+        let verifier = HostKeyVerifier::asking(
+            HostKeyPolicy::Strict,
+            Arc::new(move |_, _| {
+                asked_tx.lock().unwrap().send(()).unwrap();
+                answer_rx.lock().unwrap().recv().unwrap()
+            }),
+            Some(Arc::from(dir.path().join("known_hosts"))),
+        )
+        .with_session_keys(keys.clone());
+        let attempt = CancellationToken::new();
+        let dial = spawn_dial(attempt.clone(), &[(1, keys.clone())], async move {
+            // As russh does: the check runs in the session's own task.
+            tokio::spawn(async move {
+                let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+                let facts = HostKeyFacts {
+                    host: "box.test".into(),
+                    port: 22,
+                    key_type: "ssh-ed25519".into(),
+                    fingerprint_sha256: String::new(),
+                };
+                verifier.verify(&facts, key.public_key())
+            });
+            std::future::pending::<Result<(), _>>().await
+        });
+        tokio::task::block_in_place(|| asked.recv()).expect("the question");
+        attempt.cancel();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!dial.is_finished(), "the cancel overtook the question");
+
+        answer.send(HostKeyDecision::AcceptAndSaveSession).unwrap();
+        assert!(matches!(
+            dial.await.expect("the dial's task"),
+            Err(TransportError::Cancelled)
+        ));
+        assert_eq!(keys.added().len(), 1, "the accepted key was lost");
     }
 
     fn host_key(key: &str) -> SessionHostKey {
