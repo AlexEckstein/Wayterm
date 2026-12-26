@@ -2,6 +2,7 @@
 //! figures (doc 03 §Status bar). Display-free: [`super::StatusBar`] only
 //! renders it.
 
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use gtk4::glib;
@@ -408,6 +409,40 @@ pub fn endpoint_segment(host: &str, port: u16, session: Option<&SessionInfo>) ->
         tooltip: lines.join("\n"),
         ..Default::default()
     })
+}
+
+/// The warning on a VNC tab, whatever its state: VNC has no encryption.
+/// `None` when the traffic stays on this machine, as through a tunnel.
+pub fn unencrypted_segment(tab: &TabStatus) -> Option<Segment> {
+    let vnc = tab.session.as_ref()?.kind == SessionType::VNC;
+    if !vnc || tab.host.is_empty() || is_loopback(&tab.host) {
+        return None;
+    }
+    Some(Segment {
+        text: "Unencrypted".to_string(),
+        tooltip: "VNC does not encrypt the screen or what you type.\n\
+                  Tunnel it over SSH on untrusted networks."
+            .to_string(),
+        color: Some(FILLING),
+        ..Default::default()
+    })
+}
+
+/// Whether `host`, as written, is this machine. Names other than
+/// `localhost` are not looked up, so they never are.
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim();
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<IpAddr>() {
+        Ok(ip) => ip.to_canonical().is_loopback(),
+        Err(_) => host
+            .strip_suffix('.')
+            .unwrap_or(host)
+            .eq_ignore_ascii_case("localhost"),
+    }
 }
 
 fn kind_name(kind: &SessionType) -> &'static str {
