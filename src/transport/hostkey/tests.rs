@@ -327,6 +327,14 @@ fn recording_creates_a_private_ssh_directory() {
     assert!(path.is_file());
 }
 
+/// russh's default host-key algorithms without RSA over SHA-1.
+fn default_offer() -> Vec<Algorithm> {
+    let mut offer = Preferred::DEFAULT.key.to_vec();
+    let sha1 = offer.iter().position(|a| a.as_str() == "ssh-rsa").unwrap();
+    offer.remove(sha1);
+    offer
+}
+
 #[test]
 fn the_types_of_recorded_keys_are_offered_first() {
     let dir = tempfile::tempdir().unwrap();
@@ -336,7 +344,7 @@ fn the_types_of_recorded_keys_are_offered_first() {
         HostKeyDecision::Reject,
         Some(path.clone()),
     );
-    let default = Preferred::DEFAULT.key;
+    let default = default_offer();
     assert_eq!(v.key_preference("localhost", 13265), default, "no file");
 
     std::fs::write(
@@ -359,11 +367,11 @@ fn the_types_of_recorded_keys_are_offered_first() {
     std::fs::write(&path, "[localhost]:13265 ssh-rsa AAAAB3NzaC1yc2E\n").unwrap();
     let order = v.key_preference("localhost", 13265);
     assert!(
-        order[..3]
+        order[..2]
             .iter()
             .all(|algorithm| matches!(algorithm, Algorithm::Rsa { .. }))
     );
-    assert_eq!(order[3], Algorithm::Ed25519);
+    assert_eq!(order[2], Algorithm::Ed25519);
 }
 
 // ---------------------------------------------------------------------------
@@ -718,22 +726,22 @@ fn the_types_of_session_trusted_keys_are_offered_first() {
     let order = v.key_preference("localhost", 13265);
     assert_eq!(order[0], p256, "no known_hosts entry");
     assert_eq!(order[1], Algorithm::Ed25519, "the rest keep their order");
-    assert_eq!(order.len(), Preferred::DEFAULT.key.len());
+    assert_eq!(order.len(), default_offer().len());
 
     // Beside known_hosts' types, in the default order.
     std::fs::write(&path, "[localhost]:13265 ssh-rsa AAAAB3NzaC1yc2E\n").unwrap();
     let order = v.key_preference("localhost", 13265);
-    let first: Vec<_> = order.iter().take(4).cloned().collect();
+    let first: Vec<_> = order.iter().take(3).cloned().collect();
     assert!(first.contains(&p256), "{first:?}");
     assert!(
         first[..]
             .iter()
             .filter(|algorithm| matches!(algorithm, Algorithm::Rsa { .. }))
             .count()
-            == 3
+            == 2
     );
     assert!(!first.contains(&Algorithm::Ed25519));
-    assert_eq!(order[4], Algorithm::Ed25519);
+    assert_eq!(order[3], Algorithm::Ed25519);
 }
 
 #[test]
