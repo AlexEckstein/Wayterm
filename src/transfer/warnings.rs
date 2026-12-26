@@ -4,7 +4,7 @@
 //! safe to show here: one line each, nothing invisible, nothing endless.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::{Display, Write};
+use std::fmt::Write;
 use std::net::IpAddr;
 
 use crate::store::SessionStore;
@@ -214,19 +214,19 @@ fn forwards(rules: &[&ForwardRule]) -> String {
 fn endpoint(host: &str, port: u16) -> String {
     let host = shorten(host, MAX_VALUE);
     if host.contains(':') {
-        quote(format_args!("[{host}]:{port}"))
+        quote(&format!("[{host}]:{port}"))
     } else {
-        quote(format_args!("{host}:{port}"))
+        quote(&format!("{host}:{port}"))
     }
 }
 
 /// An imported value in quotes, which it cannot close early.
 fn quoted(value: &str) -> String {
-    quote(shorten(value, MAX_VALUE))
+    quote(&shorten(value, MAX_VALUE))
 }
 
-fn quote(value: impl Display) -> String {
-    let value = visible(&value.to_string()).replace('"', "\\\"");
+fn quote(value: &str) -> String {
+    let value = visible(value).replace('"', "\\\"");
     format!("\"{value}\"")
 }
 

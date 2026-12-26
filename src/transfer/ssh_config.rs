@@ -88,8 +88,7 @@ impl Scanner {
 
     fn host_line(&mut self, patterns: &[String]) -> Context {
         if patterns.is_empty() {
-            self.report
-                .warn("a Host line with no pattern was ignored".to_string());
+            self.report.warn("a Host line with no pattern was ignored");
         }
         let mut targets = Vec::new();
         for pattern in patterns {
