@@ -562,6 +562,54 @@ pub(super) mod gtk_tests {
         window.destroy();
     }
 
+    /// Only a VNC tab to another machine carries the mark, and it comes and
+    /// goes with the tab. The sessions have no host, so nothing is dialled;
+    /// the test publishes the endpoints itself.
+    pub(in crate::ui) fn the_unencrypted_mark_follows_the_tab() {
+        use crate::store::model::{SessionConfig, SessionType};
+        use crate::ui::tabs::publish_status;
+        let app = gtk4::Application::new(
+            Some("com.alex-eckstein.wayterm.mark-test"),
+            gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gio::Cancellable>).expect("register");
+        let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+        store
+            .set_setting(settings::backup::IMPORT_OFFERED_KEY, "1")
+            .unwrap();
+        let main = MainWindow::new(
+            &app,
+            store.clone(),
+            Rc::new(RefCell::new(HotkeyEngine::new())),
+        );
+        let window = main.window().clone();
+        let notebook = find::<gtk4::Notebook>(window.upcast_ref()).expect("the notebook");
+        for (session_type, host, port) in [
+            (SessionType::VNC, "192.0.2.10", 5900),
+            (SessionType::VNC, "127.0.0.1", 5900),
+            (SessionType::RDP, "192.0.2.10", 3389),
+        ] {
+            let session = SessionConfig {
+                name: host.into(),
+                session_type,
+                ..Default::default()
+            };
+            SessionTab::open(&notebook, &session, &store);
+            let page = current_page(&notebook).expect("the new tab");
+            publish_status(&page, TransportState::Connected, host, port);
+        }
+        let marked = |page: u32| {
+            notebook.set_current_page(Some(page));
+            status_text(&window).contains("Unencrypted")
+        };
+        for (page, expected) in [(0, false), (1, true), (2, false), (1, true), (3, false)] {
+            assert_eq!(marked(page), expected, "page {page}");
+        }
+        assert!(marked(1));
+        assert!(status_text(&window).starts_with("Connected | 192.0.2.10:5900 | Unencrypted"));
+        window.destroy();
+    }
+
     /// Every action in doc 11's table has a window action behind it and a
     /// shortcut in the window's dispatcher; the tab actions move between
     /// tabs; terminal shortcuts keep firing with focus off the terminal;

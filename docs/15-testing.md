@@ -63,8 +63,9 @@ build without it, which CI's `minimal` job keeps passing.
   commit SHA with its version in a trailing comment, so a moved tag
   cannot change what runs; Dependabot updates the SHA and comment
   together. Both wait seven days after a release before proposing it;
-  security updates do not wait. The Rust toolchain is installed with the
-  runner's own `rustup`, not an action.
+  security updates do not wait. The release build images' digests are
+  updated too, three days after a push (doc 14 §Build images). The Rust
+  toolchain is installed with the runner's own `rustup`, not an action.
 
 ## Unit and display-free tests
 

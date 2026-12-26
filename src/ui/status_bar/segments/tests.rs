@@ -13,8 +13,8 @@ use super::{
     ColorKind, ConnectedSince, CpuUse, DiskReading, FILLING, FULL, Host, HostFigures, Item,
     LiveStatus, SessionInfo, StaleDisks, TabStatus, Uptime, bandwidth_segment, cpu_segment,
     disk_segment, elapsed_segment, endpoint_segment, format_elapsed, format_rate, format_uptime,
-    fullness_color, memory_segment, savings_segment, shorten, state_color, state_segment,
-    uptime_segment,
+    fullness_color, is_loopback, memory_segment, savings_segment, shorten, state_color,
+    state_segment, unencrypted_segment, uptime_segment,
 };
 
 fn ssh_session() -> SessionInfo {
@@ -631,6 +631,80 @@ fn only_a_connected_tab_counts_its_time() {
         shown(&tab, &LiveStatus::default()),
         [Item::State, Item::Endpoint]
     );
+}
+
+#[test]
+fn loopback_is_read_off_the_host_as_written() {
+    for host in [
+        "localhost",
+        "LocalHost",
+        "localhost.",
+        " localhost ",
+        "127.0.0.1",
+        "127.8.9.10",
+        "::1",
+        "0:0:0:0:0:0:0:1",
+        "[::1]",
+        "::ffff:127.0.0.1",
+        "[::ffff:127.0.0.1]",
+    ] {
+        assert!(is_loopback(host), "{host}");
+    }
+    for host in [
+        "",
+        "192.168.1.5",
+        "128.0.0.1",
+        "0.0.0.0",
+        "::",
+        "::2",
+        "::ffff:10.0.0.1",
+        "[2001:db8::1]",
+        "desk",
+        "localhost.example.com",
+        "127.0.0.1.example.com",
+        "[localhost]",
+        "[::1",
+    ] {
+        assert!(!is_loopback(host), "{host}");
+    }
+}
+
+#[test]
+fn a_vnc_tab_to_another_machine_is_marked_in_every_state() {
+    let vnc = |state, host: &str| TabStatus {
+        state,
+        host: host.to_string(),
+        port: 5900,
+        session: Some(SessionInfo {
+            kind: SessionType::VNC,
+            ..ssh_session()
+        }),
+        since: None,
+    };
+    for state in [
+        TransportState::Connecting,
+        TransportState::Connected,
+        TransportState::Disconnected,
+        TransportState::Error("refused".to_string()),
+    ] {
+        let mark = unencrypted_segment(&vnc(state, "desk")).expect("marked");
+        assert_eq!(mark.text, "Unencrypted");
+    }
+    assert_eq!(
+        unencrypted_segment(&vnc(TransportState::Connected, "::1")),
+        None
+    );
+    assert_eq!(
+        unencrypted_segment(&vnc(TransportState::Disconnected, "")),
+        None,
+        "no endpoint yet"
+    );
+    assert_eq!(unencrypted_segment(&connected_tab()), None, "SSH");
+    let home = TabStatus {
+        session: None,
+        ..connected_tab()
+    };
+    assert_eq!(unencrypted_segment(&home), None);
 }
 
 #[test]

@@ -55,9 +55,11 @@ mod gtk_tests {
         gtk4::init().expect("gtk init");
         super::dialogs::auth::gtk_tests::server_text_is_plain_wrapped_and_scrolls();
         super::dialogs::auth::gtk_tests::only_a_servers_dialog_carries_the_note();
+        super::dialogs::auth::gtk_tests::answers_are_read_as_typed();
         super::dialogs::session::gtk_tests::tmux_group_entry_follows_name_until_user_edits();
         super::dialogs::session::gtk_tests::jump_picker_and_forward_editor();
         super::dialogs::session::gtk_tests::terminal_overrides_prefill_and_follow_the_type();
+        super::dialogs::session::gtk_tests::vnc_says_it_is_not_encrypted();
         super::dialogs::session::gtk_tests::fields_scroll_and_spins_leave_the_wheel();
         super::dialogs::session::gtk_tests::a_saved_secret_shows_and_is_forgotten_on_ok_only();
         super::dialogs::session::gtk_tests::a_refused_passphrase_store_keeps_the_dialog_open();
@@ -81,6 +83,7 @@ mod gtk_tests {
         super::panels::sftp_sidebar::gtk_tests::a_dropped_sidebar_is_freed();
         super::status_bar::gtk_tests::segments_follow_the_state_with_tooltips();
         super::status_bar::gtk_tests::hidden_items_are_not_shown();
+        super::status_bar::gtk_tests::no_setting_hides_the_unencrypted_mark();
         super::panels::side_dock::gtk_tests::icon_tabs_switch_the_panel();
         super::panels::side_dock::gtk_tests::the_panel_is_as_wide_as_its_page();
         super::panels::side_dock::gtk_tests::sftp_panel_follows_the_current_tab();
@@ -121,6 +124,7 @@ mod gtk_tests {
         super::tabs::rdp::gtk_tests::rdp_child_follows_the_area_and_dies_with_the_page();
         super::tabs::bar::gtk_tests::plus_follows_the_tabs_then_pins_when_they_scroll();
         super::main_window::gtk_tests::items_reach_the_bar_before_any_switch();
+        super::main_window::gtk_tests::the_unencrypted_mark_follows_the_tab();
         super::main_window::gtk_tests::every_shortcut_has_an_action();
     }
 }
