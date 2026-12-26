@@ -210,8 +210,10 @@ one entry. The Bitwarden source keys on the session name instead.
   russh wipes the password it is given, but not keyboard-interactive answers,
   a PuTTY key's passphrase, or the packets it assembles before encrypting
   them. GTK holds what is typed in a dialog until that closes, and can leave
-  copies behind. A core dump, swap, or a process that may read Wayterm's
-  memory can reveal such a remnant.
+  copies behind; the fields that save or change a secret (§Saving and
+  deleting, §Saved credentials) are also read through a copy that is not
+  wiped. A core dump, swap, or a process that may read Wayterm's memory can
+  reveal such a remnant.
 - Wayterm does not mark itself undumpable (`PR_SET_DUMPABLE`), which would
   keep these remnants out of core dumps and away from the user's other
   processes. xdg-desktop-portal identifies an unsandboxed caller through
