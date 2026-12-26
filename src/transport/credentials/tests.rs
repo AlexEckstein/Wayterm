@@ -2,14 +2,17 @@ use std::sync::Mutex;
 
 use super::*;
 
-struct MockSource {
+pub(crate) struct MockSource {
     name: &'static str,
     secret: Option<&'static [u8]>,
     storable: bool,
 }
 
 impl MockSource {
-    fn boxed(name: &'static str, secret: Option<&'static [u8]>) -> Box<dyn CredentialSource> {
+    pub(crate) fn boxed(
+        name: &'static str,
+        secret: Option<&'static [u8]>,
+    ) -> Box<dyn CredentialSource> {
         Box::new(Self {
             name,
             secret,
@@ -94,10 +97,12 @@ fn debug_names_sources_but_never_secrets() {
 /// queried attribute with an equal value; creating with `replace` swaps out
 /// an item with identical attributes.
 #[derive(Default)]
-struct FakeKeyring {
+pub(crate) struct FakeKeyring {
     items: Mutex<Vec<(String, Attributes, Vec<u8>)>>,
     /// Every call fails with this reason (backend unreachable).
     broken: Option<&'static str>,
+    /// Writes fail with this reason (a locked collection).
+    read_only: Option<&'static str>,
 }
 
 impl FakeKeyring {
@@ -108,8 +113,15 @@ impl FakeKeyring {
         })
     }
 
+    pub(crate) fn read_only(reason: &'static str) -> Self {
+        Self {
+            read_only: Some(reason),
+            ..Self::default()
+        }
+    }
+
     /// An item as the real schema (or another libsecret client) writes it.
-    fn seed(&self, attributes: &[(&str, &str)], secret: &[u8]) {
+    pub(crate) fn seed(&self, attributes: &[(&str, &str)], secret: &[u8]) {
         let attributes = attributes
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -118,12 +130,18 @@ impl FakeKeyring {
         self.items.lock().unwrap().push(item);
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.items.lock().unwrap().len()
     }
 
     fn check(&self) -> Result<(), String> {
         self.broken.map_or(Ok(()), |reason| Err(reason.to_string()))
+    }
+
+    fn check_write(&self) -> Result<(), String> {
+        self.check()?;
+        self.read_only
+            .map_or(Ok(()), |reason| Err(reason.to_string()))
     }
 }
 
@@ -150,15 +168,35 @@ impl KeyringBackend for FakeKeyring {
     }
 
     fn create(&self, label: &str, attributes: &Attributes, secret: &[u8]) -> Result<(), String> {
-        self.check()?;
+        self.check_write()?;
         let mut items = self.items.lock().unwrap();
         items.retain(|(_, item, _)| item != attributes);
         items.push((label.to_string(), attributes.clone(), secret.to_vec()));
         Ok(())
     }
 
+    fn overwrite(
+        &self,
+        attributes: &Attributes,
+        old: &[u8],
+        new: &[u8],
+    ) -> Result<Option<bool>, String> {
+        self.check_write()?;
+        let mut replaced = None;
+        for (_, item, stored) in self.items.lock().unwrap().iter_mut() {
+            if matches(item, attributes) {
+                let current = stored == old;
+                if current {
+                    *stored = new.to_vec();
+                }
+                replaced = Some(current || replaced == Some(true));
+            }
+        }
+        Ok(replaced)
+    }
+
     fn delete(&self, attributes: &Attributes, session_id: &str) -> Result<usize, String> {
-        self.check()?;
+        self.check_write()?;
         let mut items = self.items.lock().unwrap();
         let before = items.len();
         items.retain(|(_, item, _)| !(matches(item, attributes) && serves(item, session_id)));
@@ -169,11 +207,19 @@ impl KeyringBackend for FakeKeyring {
 const SCHEMA_ATTR: (&str, &str) = ("xdg:schema", "com.alex-eckstein.wayterm.Session");
 const APP_ATTR: (&str, &str) = ("application", "com.alex-eckstein.wayterm");
 
-fn keyring(fake: &Arc<FakeKeyring>) -> KeyringSource {
+/// An item another tool made for session "prod-db": no session id.
+pub(crate) const NAME_ONLY_PASSWORD: [(&str, &str); 4] = [
+    SCHEMA_ATTR,
+    APP_ATTR,
+    ("session_name", "prod-db"),
+    ("secret_type", "password"),
+];
+
+pub(crate) fn keyring(fake: &Arc<FakeKeyring>) -> KeyringSource {
     KeyringSource::with_backend("42", "prod-db", Arc::clone(fake) as Arc<dyn KeyringBackend>)
 }
 
-fn secret(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+pub(crate) fn secret(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(bytes.to_vec())
 }
 
@@ -327,7 +373,7 @@ fn an_unreachable_keyring_is_a_miss_not_a_secret() {
 }
 
 /// The captured line holding `message`, or a panic showing all of them.
-fn logged_line<'a>(output: &'a str, message: &str) -> &'a str {
+pub(crate) fn logged_line<'a>(output: &'a str, message: &str) -> &'a str {
     output
         .lines()
         .find(|line| line.contains(message))
@@ -399,6 +445,95 @@ fn store_writes_one_labelled_item_and_replaces_it() {
     assert_eq!(label, "Wayterm — prod-db (password)");
     assert_eq!(attributes, &store_attributes("42", "prod-db", "password"));
     assert_eq!(stored, b"second");
+}
+
+/// A renamed session's entry still carries the old name: replacing must
+/// not leave the stale entry beside a new one.
+#[test]
+fn replace_overwrites_the_entry_of_a_renamed_session() {
+    let fake = Arc::new(FakeKeyring::default());
+    let source = keyring(&fake);
+    source
+        .store("42", "old-name", "password", &secret(b"stale"))
+        .unwrap();
+    source
+        .store("43", "staging", "password", &secret(b"theirs"))
+        .unwrap();
+    let replaced = source.replace("42", "password", &secret(b"stale"), &secret(b"new"));
+    assert!(replaced.unwrap());
+    assert_eq!(fake.len(), 2);
+    assert_eq!(&*source.lookup("42", "password").unwrap(), b"new");
+    assert_eq!(&*source.lookup("43", "password").unwrap(), b"theirs");
+}
+
+#[test]
+fn replace_leaves_an_item_found_by_name_and_outranks_it() {
+    let fake = Arc::new(FakeKeyring::default());
+    fake.seed(&NAME_ONLY_PASSWORD, b"theirs");
+    let source = keyring(&fake);
+    let replaced = source.replace("42", "password", &secret(b"theirs"), &secret(b"new"));
+    assert!(replaced.unwrap());
+    assert_eq!(&*source.lookup("42", "password").unwrap(), b"new");
+    let items = fake.items.lock().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].2, b"theirs");
+}
+
+/// The session may be edited or deleted while a connect is running.
+#[test]
+fn replace_leaves_an_entry_changed_or_deleted_since_the_lookup() {
+    let fake = Arc::new(FakeKeyring::default());
+    let source = keyring(&fake);
+    let replace = || {
+        source
+            .replace("42", "password", &secret(b"stale"), &secret(b"typed"))
+            .unwrap()
+    };
+    assert!(!replace(), "deleted");
+    assert_eq!(fake.len(), 0);
+
+    fake.seed(&NAME_ONLY_PASSWORD, b"theirs, changed");
+    assert!(!replace(), "another tool's item changed");
+    assert_eq!(fake.len(), 1);
+
+    source
+        .store("42", "prod-db", "password", &secret(b"edited"))
+        .unwrap();
+    assert!(!replace(), "saved anew in the session dialog");
+    assert_eq!(&*source.lookup("42", "password").unwrap(), b"edited");
+}
+
+#[test]
+fn a_saved_secret_is_looked_up_without_asking_and_replaced_where_it_was() {
+    let fake = Arc::new(FakeKeyring::default());
+    let prompt = || PromptSource::new(Arc::new(|_, _| Some(secret(b"typed"))));
+    let mgr =
+        CredentialManager::for_session("42", vec![Box::new(keyring(&fake)), Box::new(prompt())]);
+    assert!(mgr.lookup_saved("password").is_none());
+    assert_eq!(&*mgr.ask("password").unwrap(), b"typed");
+
+    // Bitwarden's stays: it is read-only, and nothing moves to the keyring.
+    let mgr = CredentialManager::for_session(
+        "42",
+        vec![
+            Box::new(keyring(&fake)),
+            MockSource::boxed("bitwarden", Some(b"vault")),
+            Box::new(prompt()),
+        ],
+    );
+    let saved = mgr.lookup_saved("password").unwrap();
+    assert_eq!(&*saved.secret, b"vault");
+    assert!(matches!(
+        mgr.replace(&saved, "password", &secret(b"new")),
+        Err(CredentialError::Unavailable(_))
+    ));
+    assert_eq!(fake.len(), 0);
+
+    fake.seed(&NAME_ONLY_PASSWORD, b"stale");
+    let saved = mgr.lookup_saved("password").unwrap();
+    assert_eq!(&*saved.secret, b"stale");
+    assert!(mgr.replace(&saved, "password", &secret(b"new")).unwrap());
+    assert_eq!(&*mgr.lookup_saved("password").unwrap().secret, b"new");
 }
 
 #[test]

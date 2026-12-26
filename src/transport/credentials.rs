@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
+use crate::transport::auth::Identities;
+
 mod chain;
 pub use chain::{
     KEYRING_UNAVAILABLE_HINT, credential_sources, prompt_instructions, prompt_label, prompt_source,
@@ -34,6 +36,27 @@ pub trait CredentialSource: Send + Sync {
     ) -> Result<(), CredentialError> {
         Err(CredentialError::Unavailable(format!(
             "{} cannot store credentials",
+            self.source_name()
+        )))
+    }
+
+    /// Whether a lookup asks the user.
+    fn interactive(&self) -> bool {
+        false
+    }
+
+    /// Replace `old`, which a lookup found here, unless it has been changed
+    /// or deleted since; whether it was replaced. Sources that cannot store
+    /// report [`CredentialError::Unavailable`].
+    fn replace(
+        &self,
+        _session_id: &str,
+        _secret_type: &str,
+        _old: &Zeroizing<Vec<u8>>,
+        _new: &Zeroizing<Vec<u8>>,
+    ) -> Result<bool, CredentialError> {
+        Err(CredentialError::Unavailable(format!(
+            "{} cannot replace credentials",
             self.source_name()
         )))
     }
@@ -67,6 +90,10 @@ impl PromptSource {
 impl CredentialSource for PromptSource {
     fn lookup(&self, session_id: &str, secret_type: &str) -> Option<Zeroizing<Vec<u8>>> {
         (self.prompt)(session_id, secret_type)
+    }
+
+    fn interactive(&self) -> bool {
+        true
     }
 
     fn source_name(&self) -> &str {
@@ -141,6 +168,14 @@ trait KeyringBackend: Send + Sync {
     ) -> Result<Option<Zeroizing<Vec<u8>>>, String>;
     /// Create or replace the item with exactly these attributes.
     fn create(&self, label: &str, attributes: &Attributes, secret: &[u8]) -> Result<(), String>;
+    /// Give each matching item that still holds `old` the secret `new`;
+    /// whether any did, or `None` when no item matches.
+    fn overwrite(
+        &self,
+        attributes: &Attributes,
+        old: &[u8],
+        new: &[u8],
+    ) -> Result<Option<bool>, String>;
     /// Delete every matching item that [`serves`] `session_id`; returns
     /// how many there were.
     fn delete(&self, attributes: &Attributes, session_id: &str) -> Result<usize, String>;
@@ -193,6 +228,25 @@ impl KeyringBackend for Oo7Backend {
         Self::run(
             |keyring| async move { keyring.create_item(label, attributes, secret, true).await },
         )
+    }
+
+    fn overwrite(
+        &self,
+        attributes: &Attributes,
+        old: &[u8],
+        new: &[u8],
+    ) -> Result<Option<bool>, String> {
+        Self::run(|keyring| async move {
+            let mut replaced = None;
+            for item in keyring.search_items(attributes).await? {
+                let current = item.secret().await?.as_bytes() == old;
+                if current {
+                    item.set_secret(new).await?;
+                }
+                replaced = Some(current || replaced == Some(true));
+            }
+            Ok(replaced)
+        })
     }
 
     fn delete(&self, attributes: &Attributes, session_id: &str) -> Result<usize, String> {
@@ -331,6 +385,40 @@ impl CredentialSource for KeyringSource {
                 secret,
             )
             .map_err(CredentialError::StoreError)
+    }
+
+    /// Overwrites in place: a renamed session's entry still carries the old
+    /// name, so storing anew would leave two entries under one id. When the
+    /// lookup hit an item by name, that item is another tool's and stays;
+    /// the new entry wins over it, being keyed on the id.
+    fn replace(
+        &self,
+        session_id: &str,
+        secret_type: &str,
+        old: &Zeroizing<Vec<u8>>,
+        new: &Zeroizing<Vec<u8>>,
+    ) -> Result<bool, CredentialError> {
+        let by_id = search_attributes(KeyedBy::Id(session_id), secret_type);
+        let replaced = self
+            .backend
+            .overwrite(&by_id, old, new)
+            .map_err(CredentialError::StoreError)?;
+        if let Some(replaced) = replaced {
+            return Ok(replaced);
+        }
+        let Some(name) = self.name_fallback(session_id) else {
+            return Ok(false);
+        };
+        let by_name = search_attributes(KeyedBy::Name(name), secret_type);
+        let found = self
+            .backend
+            .find(&by_name, session_id)
+            .map_err(CredentialError::StoreError)?;
+        if found.as_ref() != Some(old) {
+            return Ok(false);
+        }
+        self.store(session_id, name, secret_type, new)?;
+        Ok(true)
     }
 
     fn source_name(&self) -> &str {
@@ -514,10 +602,17 @@ fn kill(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// A secret found without asking the user, and the source that had it.
+pub struct SavedSecret {
+    pub secret: Zeroizing<Vec<u8>>,
+    source: usize,
+}
+
 /// Sources in priority order; the first hit wins.
 pub struct CredentialManager {
     sources: Vec<Box<dyn CredentialSource>>,
     session_id: String,
+    identities: Identities,
 }
 
 impl CredentialManager {
@@ -532,11 +627,56 @@ impl CredentialManager {
         Self {
             sources,
             session_id: session_id.to_string(),
+            identities: Identities::default(),
         }
+    }
+
+    /// Let the session sign in with `identities`; without this it has no
+    /// agent and no default key files.
+    pub fn with_identities(mut self, identities: Identities) -> Self {
+        self.identities = identities;
+        self
+    }
+
+    pub fn identities(&self) -> &Identities {
+        &self.identities
     }
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// The session's secret from the sources that do not ask the user.
+    pub fn lookup_saved(&self, secret_type: &str) -> Option<SavedSecret> {
+        self.sources
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| !source.interactive())
+            .find_map(|(index, source)| {
+                Some(SavedSecret {
+                    secret: source.lookup(&self.session_id, secret_type)?,
+                    source: index,
+                })
+            })
+    }
+
+    /// Ask the user for the session's secret; `None` when they cancelled.
+    pub fn ask(&self, secret_type: &str) -> Option<Zeroizing<Vec<u8>>> {
+        self.sources
+            .iter()
+            .filter(|source| source.interactive())
+            .find_map(|source| source.lookup(&self.session_id, secret_type))
+    }
+
+    /// Replace `saved` with `secret` in the source it came from; `false`
+    /// when that no longer holds `saved`.
+    pub fn replace(
+        &self,
+        saved: &SavedSecret,
+        secret_type: &str,
+        secret: &Zeroizing<Vec<u8>>,
+    ) -> Result<bool, CredentialError> {
+        self.sources[saved.source].replace(&self.session_id, secret_type, &saved.secret, secret)
     }
 
     pub fn lookup(&self, session_id: &str, secret_type: &str) -> Option<Zeroizing<Vec<u8>>> {
@@ -577,4 +717,4 @@ impl fmt::Debug for CredentialManager {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

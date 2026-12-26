@@ -13,7 +13,8 @@ a release blocker, not a feature gap.
 
 Code: `src/transport/` — `connection.rs` (`SshConnection`, the russh
 handler), `supervisor.rs` (the pool), `ssh.rs` (`SSHTransport`),
-`hostkey.rs`, `auth.rs`, `jump.rs`, `forward.rs`, `traffic.rs`,
+`hostkey.rs`, `auth.rs` (the chain; `auth/password.rs`,
+`auth/identities.rs`), `jump.rs`, `forward.rs`, `traffic.rs`,
 `host_stats.rs`, `bandwidth.rs`, `load.rs`, `disks.rs`, `remote_script.rs`;
 `src/ui/tabs/ssh.rs` (the
 SSH connect flow), `src/ui/dialogs/` — `hostkey.rs`, `auth.rs`,
@@ -336,10 +337,10 @@ method enables, falling through on failure:
 
 | Stored method | Tried |
 |---|---|
-| `password` | the looked-up password; a wrong one is re-prompted **once** ("Password (retry): "); then keyboard-interactive |
+| `password` | §Password sessions |
 | `key` | the key at `key_path`; a passphrase is looked up only if the key is encrypted |
-| `agent` | every identity `SSH_AUTH_SOCK` offers |
-| `keyboard-interactive` | each `InfoRequest` round goes to the challenge dialog, one field per prompt, masked when `echo` is false, up to 32 rounds |
+| `agent` | every key the agent holds (§Keys and agents) |
+| `keyboard-interactive` | each `InfoRequest` round goes to the challenge dialog, one field per prompt, masked when `echo` is false, up to 32 rounds; a round with no prompts is answered without a dialog |
 | `none` | nothing: authentication fails |
 
 The RSA signature hash is negotiated (`best_supported_rsa_hash`), never
@@ -347,15 +348,80 @@ hardcoded.
 
 The result is `Success`, `Cancelled` (any prompt dismissed: the connect
 aborts cleanly, no error screen) or `Failed { reason, methods_remaining }`,
-where `methods_remaining` lists the methods never attempted — so a
-method's absence proves it was tried and rejected. Unreachable host, host
-key rejected, auth failure and cancel are distinct outcomes in the UI.
-Secrets are `Zeroizing`, never logged, never in SQLite; failure reasons
-name the method and never contain a credential.
+where `methods_remaining` lists the methods the session does not use. A
+method missing from it did not sign in: the server rejected it or does not
+offer it, or it failed before it was sent, such as a key file that cannot
+be read. Unreachable host, host key rejected, auth failure and cancel are
+distinct outcomes in the UI. Secrets are `Zeroizing`, never logged, never
+in SQLite; failure reasons name the method and never contain a credential.
 
 The challenge dialog (`src/ui/dialogs/auth.rs`) is one UI for password
 prompts, key passphrases and keyboard-interactive rounds; answers are
 never logged or trimmed.
+
+### Password sessions
+
+The chain first sends a `none` request, as OpenSSH does, to learn which
+methods the server offers; sshd does not count it as a failed attempt.
+Then:
+
+1. **The saved password** (keyring, then Bitwarden, doc 05), if there is
+   one, is used directly: no key is offered.
+2. **Keys**, only without a saved password: the agent's, then the default
+   key files (§Keys and agents). At most 3 are offered, and none once the
+   server stops listing `publickey`, so that the password and its retry
+   still fit in sshd's `MaxAuthTries` (6). Encrypted key files are skipped,
+   since unlocking one is a prompt too.
+3. **The prompt**, only when no key was accepted and the server takes a
+   password. Cancelling it cancels the connect.
+
+The password goes to the `password` method if the server offers it. A
+rejected one is re-prompted **once** ("Password (retry): "); one the server
+accepts as the first of several factors is not. Keyboard-interactive runs
+last, if offered, and the password answers its first round when all of
+this holds:
+
+- the password has not been sent yet: one the `password` method took or
+  rejected is never sent again;
+- the round has exactly one prompt, with `echo` false;
+- the prompt contains "password" and no word that marks a one-time code or
+  a password change ("One-time password", "TOTP password", "Password &
+  verification code", "New password").
+
+Every other round goes to the challenge dialog. When an exchange the
+password answered fails, one more runs with the user answering every
+round.
+
+**A corrected password replaces the saved one.** When the server rejected
+the keyring's password and accepted the one typed instead — at the retry
+prompt, or at the only password prompt of a later keyboard-interactive
+exchange — the session's keyring entry is updated once authentication has
+succeeded (doc 05 §Saving and deleting). A second password prompt within
+the same exchange is no rejection: it may ask for a second factor, so
+nothing is saved.
+
+### Keys and agents
+
+The agent is the first of these sockets that accepts a connection and
+lists at least one key within 5 s:
+
+1. `SSH_AUTH_SOCK`;
+2. under `$XDG_RUNTIME_DIR`: `ssh-agent.socket`, `ssh-agent`, `gcr/ssh`,
+   `keyring/ssh`, `gnupg/S.gpg-agent.ssh`. A desktop launcher may start
+   Wayterm without `SSH_AUTH_SOCK` while an agent is running.
+
+Only sockets owned by the current user are used. Without an agent, an
+`agent` session fails with "no SSH agent found", or with "the SSH agent
+holds no keys" when one answered empty.
+
+The default key files are `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa`. A
+key the agent holds as well is offered once. Only password sessions use
+them: a `key` session tries its own key alone, an `agent` session the
+agent alone.
+
+`Identities` holds the sockets and paths. It travels with the session's
+`CredentialManager` and is empty by default, so only the app's own
+managers reach the user's agent and `~/.ssh`; tests never do.
 
 ## Tmux session persistence
 
@@ -457,8 +523,11 @@ same rule editor, so both accept exactly the same input.
 - **russh 0.64:** keyboard-interactive is client-driven
   (`authenticate_keyboard_interactive_start`/`_respond`, responses
   `Success | Failure | InfoRequest { prompts }`); agent auth via
-  `AgentClient::connect_env` → `request_identities` →
+  `AgentClient::connect_uds` → `request_identities` →
   `authenticate_publickey_with`.
+- **russh 0.66:** `AuthResult::Failure` and the keyboard-interactive
+  `Failure` carry `remaining_methods` and `partial_success`. A failure
+  that lists no method ends the session.
 - **russh 0.65:** `known_hosts::learn_known_hosts_path` appends an entry
   (lookups are Wayterm's own, §Host key verification), and
   `Preferred::DEFAULT.key` is the host-key algorithm list that
@@ -479,6 +548,14 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   port keeps it, and a key the new host does not present makes it read as
   changed rather than unknown.
 - A denied changed key shows on the tab as a plain host-key rejection.
+- Agent certificates are not offered, only plain keys. Of several agents,
+  only the first that holds a key is asked, and only the default key
+  files are tried: `~/.ssh/config` `IdentityFile` entries are not read at
+  connect time.
+- A password session that has a saved password offers no key, so a server
+  that wants a key **and** a password refuses it.
+- The password prompt is recognised by its English wording; a localised
+  one goes to the challenge dialog.
 - Host certificates are rejected; there is no CA support, so
   `@cert-authority` lines in known_hosts are skipped.
 - A host that replaced its key with one of another type is reported as

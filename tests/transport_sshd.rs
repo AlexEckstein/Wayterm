@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
-use zeroize::Zeroizing;
 
 use common::*;
 use wayterm::sftp::{SftpClient, SftpCommand, ShellCwdProbe, commands::DirEntry};
@@ -192,11 +191,13 @@ async fn auth_failure_returns_failed_with_methods_remaining() {
     let Some(f) = fixture() else { return };
 
     let mut handle = connect_raw(&f).await;
+    let creds = password_creds("definitely-wrong-password");
     let config = AuthConfig {
+        credentials: &creds,
         key_path: None,
         key_passphrase: None,
-        password: Some(Zeroizing::new(b"definitely-wrong-password".to_vec())),
         try_agent: false,
+        try_password: true,
         try_keyboard_interactive: false,
         challenge_responder: None,
     };
