@@ -258,14 +258,25 @@ fn visible(text: &str) -> String {
 }
 
 fn is_hidden(c: char) -> bool {
-    if c.is_ascii() {
-        return c.is_ascii_control();
-    }
-    // `str::escape_debug` escapes what Unicode calls unprintable; a leading
-    // letter keeps it from escaping a combining mark as well.
-    let mut buf = String::from("a");
-    buf.push(c);
-    buf.escape_debug().nth(1) == Some('\\')
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'                       // soft hyphen
+                | '\u{34f}'                // combining grapheme joiner
+                | '\u{61c}'                // Arabic letter mark
+                | '\u{115f}'..='\u{1160}'  // Hangul fillers
+                | '\u{17b4}'..='\u{17b5}'  // Khmer inherent vowels
+                | '\u{180b}'..='\u{180f}'  // Mongolian selectors
+                | '\u{200b}'..='\u{200f}'  // zero-width, direction marks
+                | '\u{2028}'..='\u{202e}'  // line separators, bidi
+                | '\u{2060}'..='\u{206f}'  // invisible operators, bidi isolates
+                | '\u{2800}'               // blank Braille pattern
+                | '\u{3164}'               // Hangul filler
+                | '\u{feff}'               // byte order mark
+                | '\u{ffa0}'               // halfwidth Hangul filler
+                | '\u{fff0}'..='\u{fffb}'  // interlinear annotation
+                | '\u{e0000}'..='\u{e0fff}' // tags, variation selectors
+        )
 }
 
 #[cfg(test)]
