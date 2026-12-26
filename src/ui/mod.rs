@@ -89,6 +89,8 @@ mod gtk_tests {
         super::icons::gtk_tests::custom_svg_resolves_and_picker_round_trips();
         super::dialogs::folder::gtk_tests::edit_folder_prefills_name_and_icon();
         super::settings::gtk_tests::pages_and_general_switches();
+        super::settings::credentials::saved::gtk_tests::the_table_changes_and_forgets();
+        super::settings::credentials::saved::gtk_tests::a_change_needs_the_secret_typed_twice();
         super::tabs::gtk_tests::terminal_notifications_reach_the_desktop_hook();
         super::tabs::gtk_tests::focusing_a_tab_moves_focus_to_its_terminal();
         super::tabs::gtk_tests::reconnect_does_not_steal_focus();

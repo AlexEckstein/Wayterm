@@ -198,7 +198,7 @@ pub(super) mod gtk_tests {
     use super::*;
 
     /// Every descendant of type `W`, in tree order.
-    fn descendants<W: IsA<gtk4::Widget>>(widget: &gtk4::Widget, found: &mut Vec<W>) {
+    pub(super) fn descendants<W: IsA<gtk4::Widget>>(widget: &gtk4::Widget, found: &mut Vec<W>) {
         if let Some(hit) = widget.downcast_ref::<W>() {
             found.push(hit.clone());
         }
@@ -336,7 +336,7 @@ pub(super) mod gtk_tests {
     }
 
     /// Spin the main loop until `done`; numeric controls save on a timer.
-    fn wait_for(done: impl Fn() -> bool) {
+    pub(super) fn wait_for(done: impl Fn() -> bool) {
         let context = gtk4::glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !done() {

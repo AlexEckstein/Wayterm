@@ -19,6 +19,8 @@ mod chain;
 pub use chain::{
     KEYRING_UNAVAILABLE_HINT, credential_sources, prompt_instructions, prompt_label, prompt_source,
 };
+mod saved;
+pub use saved::{SavedCredential, SavedCredentials};
 
 /// One place credentials can come from, consulted in priority order.
 pub trait CredentialSource: Send + Sync {
@@ -74,6 +76,8 @@ pub enum CredentialError {
     /// The secret was stored, but clearing older entries failed.
     #[error("an entry under an earlier session name may remain: {0}")]
     StaleEntry(String),
+    #[error("it is no longer in the keyring")]
+    Missing,
 }
 
 /// `(session_id, secret_type) -> secret`; `None` = the user cancelled.
@@ -172,6 +176,14 @@ trait KeyringBackend: Send + Sync {
     /// Whether an item [`Self::find`] would answer from exists, told from
     /// its attributes: the secret is never read.
     fn exists(&self, attributes: &Attributes, session_id: &str) -> Result<bool, String>;
+    /// The attributes of every matching item; no secret is read.
+    fn list(&self, attributes: &Attributes) -> Result<Vec<Attributes>, String>;
+    /// Unlock the keyring, which may ask the user for its password. `Err`
+    /// when they refuse.
+    fn unlock(&self) -> Result<(), String>;
+    /// Give the items with exactly these attributes a new secret, without
+    /// reading the old one; returns how many there were.
+    fn set_secret(&self, attributes: &Attributes, secret: &[u8]) -> Result<usize, String>;
     /// Create or replace the item with exactly these attributes.
     fn create(&self, label: &str, attributes: &Attributes, secret: &[u8]) -> Result<(), String>;
     /// Give each matching item that still holds `old` the secret `new`;
@@ -242,6 +254,34 @@ impl KeyringBackend for Oo7Backend {
                 }
             }
             Ok(false)
+        })
+    }
+
+    fn list(&self, attributes: &Attributes) -> Result<Vec<Attributes>, String> {
+        Self::run(|keyring| async move {
+            let mut found = Vec::new();
+            for item in keyring.search_items(attributes).await? {
+                found.push(item.attributes().await?);
+            }
+            Ok(found)
+        })
+    }
+
+    fn unlock(&self) -> Result<(), String> {
+        Self::run(|keyring| async move { keyring.unlock().await })
+    }
+
+    fn set_secret(&self, attributes: &Attributes, secret: &[u8]) -> Result<usize, String> {
+        Self::run(|keyring| async move {
+            let mut changed = 0;
+            // The search also returns items that carry more than these.
+            for item in keyring.search_items(attributes).await? {
+                if item.attributes().await? == *attributes {
+                    item.set_secret(secret).await?;
+                    changed += 1;
+                }
+            }
+            Ok(changed)
         })
     }
 
