@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::io;
+use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -31,7 +32,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -101,6 +102,19 @@ impl EngineInner {
     fn emit(&self, rule_id: RuleId, state: ForwardState) {
         let _ = self.events.try_send(ForwardEvent { rule_id, state });
     }
+
+    /// Record a connection accepted on `socket`, so stopping its rule aborts
+    /// it. Aborts it here if that already happened, even if the rule is
+    /// serving again on another socket.
+    fn track(&self, id: RuleId, socket: &Arc<Mutex<Socket>>, conn: JoinHandle<()>) {
+        match lock(&self.tasks).get_mut(&id) {
+            Some(entry) if Arc::ptr_eq(&entry.socket, socket) => {
+                entry.conns.retain(|h| !h.is_finished());
+                entry.conns.push(conn);
+            }
+            _ => conn.abort(),
+        }
+    }
 }
 
 /// A rule's listening socket, shared by its task and the engine. An aborted
@@ -113,6 +127,19 @@ enum Socket {
 }
 
 impl Socket {
+    /// Bind the first of `addrs` that works; `false` if the rule was stopped
+    /// first. Nothing awaits between that check and `Open`, so a stop never
+    /// misses a bound socket.
+    fn open(&mut self, addrs: &[SocketAddr]) -> io::Result<bool> {
+        if matches!(self, Socket::Closed) {
+            return Ok(false);
+        }
+        let listener = std::net::TcpListener::bind(addrs)?;
+        listener.set_nonblocking(true)?;
+        *self = Socket::Open(TcpListener::from_std(listener)?);
+        Ok(true)
+    }
+
     /// Stop listening. Dropping the listener is not enough: a child forked
     /// for a shell or a helper holds a copy of it until it execs, and the
     /// port stays open that long. A shutdown reaches every copy.
@@ -294,8 +321,23 @@ async fn serve_rule(
         "" => "127.0.0.1",
         addr => addr,
     };
-    let listener = match TcpListener::bind((bind_addr, rule.bind_port)).await {
-        Ok(listener) => listener,
+    let opened = match lookup_host((bind_addr, rule.bind_port)).await {
+        Ok(addrs) => {
+            let addrs: Vec<SocketAddr> = addrs.collect();
+            // `Listening` goes out under the lock, so it never follows the
+            // `Stopped` of a rule stopped meanwhile.
+            let mut socket = lock(&socket);
+            let opened = socket.open(&addrs);
+            if matches!(opened, Ok(true)) {
+                inner.emit(id, ForwardState::Listening);
+            }
+            opened
+        }
+        Err(err) => Err(err),
+    };
+    match opened {
+        Ok(true) => {}
+        Ok(false) => return,
         Err(err) => {
             tracing::warn!(
                 rule = id,
@@ -307,16 +349,6 @@ async fn serve_rule(
             let error = format!("bind {bind_addr}:{} failed: {err}", rule.bind_port);
             return inner.emit(id, ForwardState::LastFailed { error });
         }
-    };
-    {
-        // `Listening` goes out under the lock, so it never follows the
-        // `Stopped` of a rule stopped meanwhile.
-        let mut socket = lock(&socket);
-        if matches!(*socket, Socket::Closed) {
-            return;
-        }
-        *socket = Socket::Open(listener);
-        inner.emit(id, ForwardState::Listening);
     }
     tracing::info!(
         rule = id,
@@ -342,13 +374,7 @@ async fn serve_rule(
             Arc::clone(&active),
             stream,
         ));
-        let mut tasks = lock(&inner.tasks);
-        if let Some(entry) = tasks.get_mut(&id) {
-            entry.conns.retain(|h| !h.is_finished());
-            entry.conns.push(conn);
-        }
-        // Else this rule was stopped mid-accept: the spawned task still
-        // serves its one connection, then ends with the listener gone.
+        inner.track(id, &socket, conn);
     }
 }
 
