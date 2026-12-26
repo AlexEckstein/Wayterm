@@ -42,10 +42,10 @@ pub fn prompt_label(secret_type: &str) -> &'static str {
 /// A prompt with one masked field: `ask` gets the field's label and
 /// returns the answer, `None` when the user cancelled.
 pub fn prompt_source(
-    ask: impl Fn(&'static str) -> Option<String> + Send + Sync + 'static,
+    ask: impl Fn(&'static str) -> Option<Zeroizing<String>> + Send + Sync + 'static,
 ) -> PromptSource {
     PromptSource::new(Arc::new(move |_session_id, secret_type| {
-        ask(prompt_label(secret_type)).map(|answer| Zeroizing::new(answer.into_bytes()))
+        ask(prompt_label(secret_type)).map(|answer| Zeroizing::new(answer.as_bytes().to_vec()))
     }))
 }
 
@@ -87,7 +87,7 @@ mod tests {
         let log = asked.clone();
         let prompt = prompt_source(move |label| {
             log.lock().unwrap().push(label);
-            Some("typed".to_string())
+            Some(Zeroizing::new("typed".to_string()))
         });
         let answer = prompt.lookup("1", "key_passphrase").expect("answered");
         assert_eq!(answer.as_slice(), b"typed");

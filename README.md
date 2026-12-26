@@ -71,7 +71,7 @@ cargo build --release --no-default-features
 - AppImage: pkg2appimage recipe `packaging/appimage/wayterm.yml`, built from the `.deb` in CI.
 - Arch Linux: `cd packaging/arch && makepkg -si` builds and installs the checked-out commit.
 - RPM (Fedora): `packaging/rpm/build.sh` builds the checked-out commit into `target/rpm/RPMS/`.
-- Releases: pushing a `v*` tag runs `.github/workflows/release.yml`, which attaches the `.deb`, AppImage, Arch package and RPM to the GitHub Release.
+- Releases: pushing a `v*` tag runs `.github/workflows/release.yml`, which attaches the `.deb`, AppImage, Arch package and RPM to the GitHub Release, with checksums and build provenance (see `docs/14-packaging.md`).
 
 ## Stack
 
@@ -106,3 +106,8 @@ cargo build --release --no-default-features
 16. [Diagnostics logging](docs/16-diagnostics-logging.md)
 
 Contributors and agents: read [AGENTS.md](AGENTS.md) first.
+
+## Security
+
+Report a vulnerability privately, not in a public issue:
+[SECURITY.md](SECURITY.md) says how, and which versions get fixes.

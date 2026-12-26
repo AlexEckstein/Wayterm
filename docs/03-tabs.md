@@ -259,12 +259,14 @@ only). A corrupt list costs one launch's layout, never the launch.
 `src/ui/status_bar.rs` shows the current tab in segments, divided by
 separators, each with a tooltip that adds detail. What each segment
 shows is decided display-free in `status_bar/segments.rs`, one `Item`
-per segment; the bar only renders the items in order:
+per segment; the bar only renders the items in order, then the
+unencrypted mark, which is no `Item` as it has no switch:
 
 | Segment | Shows | Tooltip |
 |---|---|---|
 | State | a colored dot (green connected, yellow connecting/verifying/authenticating/reconnecting, red disconnected or failed) and the state ("Connected", "Reconnecting (attempt 2)…", an error's message) | the state with the endpoint ("Connected to example.com:22"); an error's whole message, which the bar may cut short |
 | Endpoint | `host:port`; a local or serial tab's transport description (shell path, `device@baud`) | the session's name and type, then host, port, user and jump host, or the shell or serial line |
+| Unencrypted | an open padlock and "Unencrypted", in amber, on a VNC tab in any state, unless its host is this machine: `localhost`, `127.0.0.0/8`, `::1` or an IPv4-mapped loopback address, as written in the session and never looked up (doc 08 §No encryption) | that VNC encrypts neither the screen nor what is typed, and to tunnel it over SSH |
 | Time connected | `m:ss`, `h:mm:ss` from an hour on, while connected | the local time the connection came up |
 | CPU | how busy the host's CPUs were over the last 2 s ("CPU 12%"): an SSH tab's server (doc 04 §Server figures) or a local shell's machine (doc 06 §Local shell) | the core count and the 1, 5 and 15 minute load averages |
 | RAM | the share of the host's memory in use, what is not available ("RAM 41%") | the memory used, total and available, and the swap used |
@@ -273,10 +275,10 @@ per segment; the bar only renders the items in order:
 | Uptime | how long an SSH tab's server has been up once it answered (doc 04 §Server figures), or a local shell's machine (doc 06 §Local shell): "Up 12d 4h", `5h 12m`, `42m` | the full duration ("Uptime: 12 days, 4 hours, 7 minutes") and the local time it booted |
 | Compression | what compression saves on an SSH connection once measured ("Compression saves 53%", doc 04 §Compression savings) | the bytes received and the uncompressed estimate |
 
-The state and the endpoint sit on the left, the CPU, RAM, disk,
-bandwidth, uptime, time and saving on the right. A segment with nothing
-to show is hidden, and a separator shows only between two shown segments
-on the same side. The host figures' tooltips (CPU, RAM, disk, bandwidth,
+The state, the endpoint and the unencrypted mark sit on the left, the
+CPU, RAM, disk, bandwidth, uptime, time and saving on the right. A
+segment with nothing to show is hidden, and a separator shows only
+between two shown segments on the same side. The host figures' tooltips (CPU, RAM, disk, bandwidth,
 uptime) open with the machine in bold, the server's host name or "This
 computer", over `Label: value` lines, and do not wrap, so the disk table
 keeps one filesystem per line; only the state's tooltip, which may carry
@@ -289,9 +291,9 @@ field can show (the formatters' output at their widest, such as "CPU
 reserves that width, measuring again when the font changes. Their digits
 are tabular, so any figure of the same shape is as wide. The bandwidth's
 received and sent rates are each a field of their own, so neither arrow
-moves; the state and the endpoint take their own width. Held text sits
-at the start of its width, except the disk's and the uptime's, which are
-centred between their separators. The disk segment's colour follows
+moves; the state, the endpoint and the unencrypted mark take their own
+width. Held text sits at the start of its width, except the disk's and the
+uptime's, which are centred between their separators. The disk segment's colour follows
 its fullest filesystem rather than the total, so one filling filesystem
 warns even when the total has room. While connected the bar ticks every second, reading the time from
 when the page published Connected, and the uptime and saving from the
@@ -302,8 +304,10 @@ status router shows only the current page's updates.
 Which segments show is one global setting, a switch per segment on the
 Settings window's Customize page (doc 13 §Customize), the same for every
 tab and session; all show by default. A hidden segment is never shown,
-and the separators close up around it. `status_bar/settings.rs` holds the
-shown `Items`, and each window's status router follows a change at once.
+and the separators close up around it. The unencrypted mark is a warning,
+so it has no switch and shows whatever is hidden.
+`status_bar/settings.rs` holds the shown `Items`, and each window's status
+router follows a change at once.
 
 The host figures are sampled only for the shown tab, and only those whose
 segments are shown. When the router shows a connected page it starts that
@@ -372,9 +376,9 @@ alert's, so repeated alerts replace each other.
   tray available; only a new watcher does.
 - The Ghostty backend's grid is not measured before connecting: its
   transport opens at 24×80 and resizes on the first allocation.
-- The status bar's segments can be hidden but not reordered or moved to
-  the other side, and the choice is global: a session cannot show its
-  own.
+- The status bar's segments can be hidden (all but the unencrypted mark)
+  but not reordered or moved to the other side, and the choice is global:
+  a session cannot show its own.
 - The status bar's tooltips need a pointer: its segments take no
   keyboard focus, so their detail is not reachable from the keyboard.
 - A figure past its segment's widest text (100 hours connected, 1000

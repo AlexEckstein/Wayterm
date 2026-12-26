@@ -48,7 +48,10 @@ impl CpuMeter {
         let percent = self.last.and_then(|last| {
             let total = times.total.checked_sub(last.total)?;
             let busy = times.busy.checked_sub(last.busy)?;
-            (total > 0 && busy <= total).then(|| ((busy * 100 + total / 2) / total) as u8)
+            (total > 0 && busy <= total).then(|| {
+                let (busy, total) = (u128::from(busy), u128::from(total));
+                ((busy * 100 + total / 2) / total) as u8
+            })
         });
         self.last = Some(times);
         percent
@@ -68,7 +71,7 @@ pub fn cpu_times(fields: &str) -> Option<CpuTimes> {
     if times.len() < 4 {
         return None;
     }
-    let total = times.iter().sum();
+    let total = times.iter().try_fold(0u64, |sum, &t| sum.checked_add(t))?;
     let idle = times[3] + times.get(4).copied().unwrap_or(0);
     Some(CpuTimes {
         busy: total - idle,
@@ -98,7 +101,7 @@ pub fn parse_memory(line: &str) -> Option<Memory> {
     let rest = line.trim().strip_prefix(MEMORY)?;
     let kib: Vec<u64> = rest
         .split(' ')
-        .map(|field| field.parse::<u64>().ok().map(|kib| kib * 1024))
+        .map(|field| field.parse::<u64>().ok()?.checked_mul(1024))
         .collect::<Option<_>>()?;
     let [total, available, swap_total, swap_free] = kib[..] else {
         return None;

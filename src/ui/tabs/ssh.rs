@@ -236,10 +236,20 @@ fn hop_auth(session: &SessionConfig, store: Option<&SessionStore>) -> HopAuth {
         method: jump::hop_auth_method(session),
         creds: credential_manager(session.id, &session.name, store),
         verifier,
-        responder: Some(auth::challenge_responder(session.name.clone())),
+        responder: Some(auth::challenge_responder(
+            session.name.clone(),
+            hop_account(session),
+        )),
         keepalive: Keepalive::from_options(session.ssh_options.as_ref()),
         compression: session.ssh_options.as_ref().is_some_and(|o| o.compression),
     }
+}
+
+/// `user@host` of the hop `session` describes, as its server's prompts are
+/// headed.
+fn hop_account(session: &SessionConfig) -> String {
+    let part = |value: &Option<String>| value.clone().unwrap_or_default();
+    format!("{}@{}", part(&session.username), part(&session.host))
 }
 
 /// The host keys `session` trusts, read fresh from its row so a redial
@@ -753,6 +763,17 @@ mod tests {
             Err(TransportError::Cancelled)
         ));
         assert_eq!(keys.added().len(), 1, "the accepted key was lost");
+    }
+
+    #[test]
+    fn each_hop_is_named_by_its_own_account() {
+        let hop = |host: &str| SessionConfig {
+            username: Some("alex".into()),
+            host: Some(host.into()),
+            ..Default::default()
+        };
+        assert_eq!(hop_account(&hop("bastion")), "alex@bastion");
+        assert_eq!(hop_account(&hop("web1.lan")), "alex@web1.lan");
     }
 
     fn host_key(key: &str) -> SessionHostKey {

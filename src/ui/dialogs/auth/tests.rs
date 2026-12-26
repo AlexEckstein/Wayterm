@@ -3,8 +3,6 @@
 
 use std::sync::Arc;
 
-use crate::transport::auth::{ChallengePrompt, ChallengeResponder};
-
 use super::*;
 
 /// Own the default main context for the test's body, so
@@ -34,6 +32,11 @@ fn prompt(text: &str, echo: bool) -> ChallengePrompt {
         prompt: text.to_string(),
         echo,
     }
+}
+
+fn answers(texts: &[&str]) -> Vec<Zeroizing<String>> {
+    let own = |text: &&str| Zeroizing::new(text.to_string());
+    texts.iter().map(own).collect()
 }
 
 #[test]
@@ -79,124 +82,122 @@ fn window_title_names_the_target() {
 }
 
 #[test]
-fn instructions_label_passes_through_and_drops_blanks() {
-    assert_eq!(
-        instructions_label(Some("  Enter your OTP  ")),
-        Some("Enter your OTP".to_string())
-    );
-    assert_eq!(instructions_label(Some("   ")), None);
-    assert_eq!(instructions_label(None), None);
+fn the_headings_name_the_asker() {
+    assert_eq!(server_heading("alex@bastion"), "alex@bastion asks:");
+    let own = own_heading("prod");
+    assert!(own.contains("Wayterm") && own.contains("prod"), "{own}");
 }
 
 #[test]
 fn responses_match_prompt_count_and_order() {
     let prompts = [prompt("Password: ", false), prompt("OTP: ", true)];
-    let fields = vec!["hunter2".to_string(), "123456".to_string()];
-    let responses = responses_from_fields(&prompts, &fields);
-    assert_eq!(responses, vec!["hunter2".to_string(), "123456".to_string()]);
+    let fields = answers(&["hunter2", "123456"]);
+    let responses = responses_from_fields(&prompts, fields);
+    assert_eq!(responses, answers(&["hunter2", "123456"]));
     assert_eq!(responses.len(), prompts.len());
 }
 
 #[test]
 fn responses_pad_missing_entries() {
     let prompts = [prompt("a", false), prompt("b", true), prompt("c", false)];
-    let fields = vec!["one".to_string()];
+    let fields = answers(&["one"]);
     assert_eq!(
-        responses_from_fields(&prompts, &fields),
-        vec!["one".to_string(), String::new(), String::new()]
+        responses_from_fields(&prompts, fields),
+        answers(&["one", "", ""])
     );
 }
 
 #[test]
 fn responses_drop_extra_entries() {
     let prompts = [prompt("a", false)];
-    let fields = vec!["one".to_string(), "two".to_string()];
-    assert_eq!(
-        responses_from_fields(&prompts, &fields),
-        vec!["one".to_string()]
-    );
+    let fields = answers(&["one", "two"]);
+    assert_eq!(responses_from_fields(&prompts, fields), answers(&["one"]));
 }
 
 #[test]
 fn responses_of_no_prompts_is_empty() {
-    assert!(responses_from_fields(&[], &["stray".to_string()]).is_empty());
+    assert!(responses_from_fields(&[], answers(&["stray"])).is_empty());
 }
 
 #[test]
 fn responses_keep_secrets_verbatim() {
     // Passwords must not be trimmed: a leading or trailing space is significant.
     let prompts = [prompt("Passphrase: ", false)];
-    let fields = vec!["  pad d e  ".to_string()];
+    let fields = answers(&["  pad d e  "]);
     assert_eq!(
-        responses_from_fields(&prompts, &fields),
-        vec!["  pad d e  ".to_string()]
+        responses_from_fields(&prompts, fields),
+        answers(&["  pad d e  "])
     );
 }
 
+fn challenge(asker: Asker, prompts: &[ChallengePrompt]) -> Challenge {
+    Challenge {
+        asker,
+        instructions: None,
+        prompts: prompts.to_vec(),
+    }
+}
+
+fn responder_with<R>(runner: R) -> ChallengeResponder
+where
+    R: Fn(&str, &str, &Challenge) -> Option<Vec<Zeroizing<String>>> + Send + Sync + 'static,
+{
+    challenge_responder_with("prod".to_string(), "alex@bastion".to_string(), runner)
+}
+
 #[test]
-fn challenge_responder_forwards_prompts_to_the_runner() {
+fn challenge_responder_forwards_the_challenge_to_the_runner() {
     let _ctx = acquire_default_ctx();
-    let responder = challenge_responder_with("bastion".to_string(), |name, instr, prompts| {
-        assert_eq!(name, "bastion");
-        assert_eq!(instr, None);
-        Some(
-            prompts
-                .iter()
-                .map(|p| if p.echo { "echo" } else { "secret" }.to_string())
-                .collect(),
-        )
+    let asked = challenge(
+        Asker::Server {
+            name: Some("2FA".into()),
+        },
+        &[prompt("Password: ", false), prompt("OTP: ", true)],
+    );
+    let expected = asked.clone();
+    let responder = responder_with(move |name, _, challenge| {
+        assert_eq!(name, "prod");
+        assert_eq!(*challenge, expected);
+        Some(answers(&["one", "two"]))
     });
-
-    let prompts = [prompt("Password: ", false), prompt("OTP: ", true)];
-    let answers = responder(&prompts).expect("responder must answer");
-    assert_eq!(answers, vec!["secret".to_string(), "echo".to_string()]);
+    assert_eq!(
+        responder(&asked).expect("answered"),
+        answers(&["one", "two"])
+    );
 }
 
+/// The retry of a wrong password comes through the same responder, but
+/// Wayterm asks it.
 #[test]
-fn challenge_responder_propagates_cancellation() {
+fn the_responder_heads_each_challenge_by_its_asker() {
     let _ctx = acquire_default_ctx();
-    let responder = challenge_responder_with("bastion".to_string(), |_, _, _| None);
-    let prompts = [prompt("Password: ", false)];
-    assert!(responder(&prompts).is_none());
+    let responder = responder_with(|_, heading, _| Some(answers(&[heading])));
+    let server = challenge(Asker::Server { name: None }, &[prompt("Password: ", false)]);
+    assert_eq!(
+        responder(&server).unwrap(),
+        answers(&[&server_heading("alex@bastion")])
+    );
+    let own = Challenge::own("Password (retry): ", None);
+    assert_eq!(responder(&own).unwrap(), answers(&[&own_heading("prod")]));
 }
 
+/// The auth chain calls the responder once per round; a cancelled round must
+/// keep reporting cancellation rather than caching an answer.
 #[test]
-fn challenge_responder_cancellation_is_repeatable_across_rounds() {
+fn challenge_responder_propagates_every_cancellation() {
     let _ctx = acquire_default_ctx();
-    // The auth chain calls the responder once per InfoRequest; a cancelled
-    // round must keep reporting cancellation rather than caching an answer.
-    let responder = challenge_responder_with("bastion".to_string(), |_, _, _| None);
-    let prompts = [prompt("Password: ", false)];
+    let responder = responder_with(|_, _, _| None);
     for _ in 0..3 {
-        assert!(responder(&prompts).is_none());
+        assert!(responder(&Challenge::own("Password: ", None)).is_none());
     }
 }
 
 #[test]
 fn challenge_responder_is_send_and_sync() {
     // No guard needed: never invokes a context, only moves the Arc across threads.
-    fn assert_send_sync(_: &ChallengeResponder) {}
-    let responder: ChallengeResponder = challenge_responder("bastion");
-    assert_send_sync(&responder);
-    // Also prove it can be handed to another thread, as the transport does.
-    let moved = responder.clone();
+    let responder = challenge_responder("prod", "alex@bastion");
     let handle = std::thread::spawn(move || {
-        let _ = Arc::strong_count(&moved);
+        let _ = Arc::strong_count(&responder);
     });
     handle.join().expect("responder moved across threads");
-}
-
-#[test]
-fn challenge_responder_handles_empty_prompt_set() {
-    let _ctx = acquire_default_ctx();
-    // The closure signature carries no opinion about an empty prompt set; the
-    // dialog itself short-circuits to `None` (see `run_challenges`).
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen_ok = seen.clone();
-    let responder = challenge_responder_with("bastion".to_string(), move |_, _, prompts| {
-        seen_ok.lock().expect("lock").push(prompts.len());
-        Some(Vec::new())
-    });
-    assert_eq!(responder(&[]).unwrap_or_default(), Vec::<String>::new());
-    assert_eq!(*seen.lock().expect("lock"), vec![0]);
 }

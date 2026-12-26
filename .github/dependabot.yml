@@ -4,6 +4,11 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    # Wait a week after a crate release before proposing it, so a hijacked
+    # crate has time to be caught before its build script or proc macro
+    # runs here. Security updates are not held back.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     groups:
       # Minor/patch bumps ride one PR; major bumps stay separate for review.
@@ -32,6 +37,22 @@ updates:
     open-pull-requests-limit: 5
     groups:
       actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "chore"
+
+  # The release build images, pinned by digest.
+  - package-ecosystem: docker
+    directory: "/.github/containers"
+    schedule:
+      interval: weekly
+    # Counted from the last push of `latest`. Arch pushes about weekly, so a
+    # week's wait would hold its updates back for good.
+    cooldown:
+      default-days: 3
+    groups:
+      release-images:
         patterns:
           - "*"
     commit-message:

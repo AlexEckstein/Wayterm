@@ -342,6 +342,23 @@ mod tests {
     }
 
     #[test]
+    fn a_newline_in_a_remote_path_or_error_does_not_start_a_log_line() {
+        let (buffer, guard) = crate::logging::tests::capture(None);
+        TransferRecord::start("download", 9, "/local/c.txt", "/remote/c\nforged")
+            .finish(&Err("no such file: c\r\nforged".into()));
+        drop(guard);
+        let output = buffer.contents();
+
+        assert_eq!(output.lines().count(), 2, "{output}");
+        assert!(output.contains(r"remote=/remote/c\nforged"), "{output}");
+        let failed = line(&output, "transfer failed").expect("no failure line");
+        assert!(
+            failed.contains(r"error=no such file: c\r\nforged"),
+            "{failed}"
+        );
+    }
+
+    #[test]
     fn a_record_dropped_unfinished_logs_a_cancel() {
         let (buffer, guard) = crate::logging::tests::capture(None);
         drop(TransferRecord::start(

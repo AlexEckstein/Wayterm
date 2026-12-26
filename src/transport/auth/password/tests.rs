@@ -1,7 +1,7 @@
 use super::*;
 
-fn prompt(text: &str, echo: bool) -> ChallengePrompt {
-    ChallengePrompt {
+fn prompt(text: &str, echo: bool) -> Prompt {
+    Prompt {
         prompt: text.into(),
         echo,
     }

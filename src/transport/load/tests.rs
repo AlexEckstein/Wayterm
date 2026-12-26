@@ -81,3 +81,20 @@ fn the_meter_needs_two_samples_and_skips_resets() {
         Some(100)
     );
 }
+
+#[test]
+fn figures_past_u64_are_no_sample() {
+    const MAX: u64 = u64::MAX;
+    assert_eq!(cpu_times(&format!("{MAX} 0 0 1")), None);
+    assert_eq!(cpu_times(&format!("0 0 0 {MAX} {MAX}")), None);
+    assert_eq!(parse_memory(&format!("wayterm-mem:{MAX} 1 1 1")), None);
+    assert_eq!(parse_memory(&format!("wayterm-mem:1 1 1 {MAX}")), None);
+}
+
+#[test]
+fn the_largest_times_still_give_a_share() {
+    let mut meter = CpuMeter::default();
+    meter.add(CpuTimes { busy: 0, total: 0 });
+    let times = cpu_times(&format!("{} 0 0 0", u64::MAX)).unwrap();
+    assert_eq!(meter.add(times), Some(100));
+}

@@ -15,10 +15,12 @@ use crate::transport::connection::AppClientHandler;
 use crate::transport::credentials::CredentialManager;
 use crate::transport::types::TransportError;
 
+mod challenge;
 mod identities;
 mod password;
+pub use challenge::{Asker, Challenge, ChallengePrompt, ChallengeResponder};
 pub use identities::Identities;
-use password::SessionPassword;
+use password::{SessionPassword, asks_password};
 
 /// An auth method, as reported in [`AuthOutcome::Failed`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,17 +56,6 @@ pub enum AuthOutcome {
     Cancelled,
 }
 
-/// One prompt of a keyboard-interactive round.
-#[derive(Clone, Debug)]
-pub struct ChallengePrompt {
-    pub prompt: String,
-    pub echo: bool,
-}
-
-/// Answers server challenges (the GTK dialog, or a test closure). `None`
-/// means the user cancelled. Also used for the one wrong-password re-prompt.
-pub type ChallengeResponder = Arc<dyn Fn(&[ChallengePrompt]) -> Option<Vec<String>> + Send + Sync>;
-
 /// What the chain may try; absent fields skip their method.
 pub struct AuthConfig<'a> {
     /// Where the password comes from when the chain gets to it, and which
@@ -75,6 +66,7 @@ pub struct AuthConfig<'a> {
     pub try_agent: bool,
     pub try_password: bool,
     pub try_keyboard_interactive: bool,
+    /// Answers the server's rounds, and the one wrong-password re-prompt.
     pub challenge_responder: Option<ChallengeResponder>,
 }
 
@@ -285,7 +277,7 @@ async fn keyboard_interactive_exchange(
         password.exchange_started();
     }
     for _ in 0..MAX_ROUNDS {
-        let prompts = match response {
+        let (name, instructions, prompts) = match response {
             KeyboardInteractiveAuthResponse::Success => {
                 if let Some(password) = &mut password {
                     password.exchange_accepted();
@@ -295,30 +287,31 @@ async fn keyboard_interactive_exchange(
             KeyboardInteractiveAuthResponse::Failure {
                 remaining_methods, ..
             } => return Ok(Exchange::Rejected(remaining_methods)),
-            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => prompts,
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => (name, instructions, prompts),
         };
-        let prompts: Vec<ChallengePrompt> = prompts
-            .into_iter()
-            .map(|p| ChallengePrompt {
-                prompt: p.prompt,
-                echo: p.echo,
-            })
-            .collect();
+        let challenge = Challenge::from_server(&name, &instructions, &prompts)?;
         // russh cannot abort a round mid-flow, so a cancel stops answering.
         let answers = if prompts.is_empty() {
             // Nothing to ask (sshd with PAM ends its exchange this way), but
             // the server waits for the empty answer (RFC 4256 §3.4).
             Some(Vec::new())
         } else if let Some(password) = &mut password {
-            password.answer_round(&prompts, responder)
+            password.answer_round(&challenge, asks_password(&prompts), responder)
         } else {
-            responder(&prompts)
+            responder(&challenge)
         };
-        let Some(answers) = answers else {
+        let Some(mut answers) = answers else {
             return Ok(Exchange::Cancelled);
         };
+        // russh takes plain strings and does not wipe them. Moved rather
+        // than copied, so there is no second copy.
+        let answers = answers.iter_mut().map(|a| std::mem::take(&mut **a));
         response = handle
-            .authenticate_keyboard_interactive_respond(answers)
+            .authenticate_keyboard_interactive_respond(answers.collect())
             .await
             .map_err(|e| format!("kbd-interactive respond: {e}"))?;
     }
