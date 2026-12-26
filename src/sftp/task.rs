@@ -261,6 +261,12 @@ async fn delete(sftp: &SftpSession, path: &str) -> Result<(), String> {
     .map_err(text)
 }
 
+/// The mode a download creates its file with. Its owner can always read
+/// and write it: a retry has to reopen the file, and an editor to save it.
+fn download_mode(remote: Option<u32>) -> u32 {
+    remote.unwrap_or(0) & 0o777 | 0o600
+}
+
 async fn download_file(
     sftp: &SftpSession,
     remote_path: &str,
@@ -268,9 +274,16 @@ async fn download_file(
     progress: &mpsc::Sender<Progress>,
 ) -> Result<u64, String> {
     let mut remote = sftp.open(remote_path).await.map_err(text)?;
-    let attrs = remote.metadata().await.ok();
-    let total = attrs.and_then(|attrs| attrs.size).unwrap_or(0);
-    let mut local = tokio::fs::File::create(local_path).await.map_err(text)?;
+    let attrs = remote.metadata().await.unwrap_or_default();
+    let total = attrs.size.unwrap_or(0);
+    let mut local = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(download_mode(attrs.permissions))
+        .open(local_path)
+        .await
+        .map_err(text)?;
     let transferred = copy_with_progress(&mut remote, &mut local, total, progress).await?;
     // tokio writes in the background: only the flush reports a failed last
     // write (a full disk), which would leave the local file short.

@@ -162,14 +162,49 @@ file transfers). Inside the sandbox the keyring source uses the portal
 where `build.rs` downloads the pinned Zig and builds libghostty-vt for a
 baseline CPU (doc 02 §libghostty-vt pin),
 builds the AppImage from it out of verified inputs (§AppImage),
-builds the Arch package with `makepkg` in an `archlinux:latest`
-container and the RPM with `rpmbuild` in a `fedora:latest` one, and
-attaches all four to the GitHub Release for that tag. A manual run (`workflow_dispatch`) builds the artifacts without releasing. The
-workflow's token is read-only; only the job that publishes, which runs no
-build, gets one that can write. The `deb` job fails before building
-unless the tag matches `Cargo.toml`'s `version`, and the Release's notes
-are generated from the merged PRs, then edited to lead with what the
+builds the Arch package with `makepkg` in an Arch container and the RPM
+with `rpmbuild` in a Fedora one (§Build images), and attaches all four,
+with their `SHA256SUMS`, to the GitHub Release for that tag. No job
+restores a cache, so nothing an earlier run left behind reaches a
+package. A manual run (`workflow_dispatch`) builds the artifacts and
+`SHA256SUMS` without attesting or releasing them. The `deb` job fails
+before building unless the tag matches `Cargo.toml`'s `version`. The
+Release's notes start with how to verify a download, followed by a list
+generated from the merged PRs; they are then edited to lead with what the
 release is, how to install it, and its limitations.
+
+The workflow's token is read-only. Two jobs, which run no build, get more:
+`provenance` can sign and store attestations, and `release` can write to
+the repository.
+
+### Verifying a download
+
+`SHA256SUMS` catches a damaged or incomplete download. It comes from the
+same page as the packages, so it does not show where they came from.
+Build provenance does: `actions/attest-build-provenance` signs a statement
+that this repository's workflow built each file, `SHA256SUMS` included,
+from the tag's commit. Checking it needs the GitHub CLI, signed in:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+gh attestation verify <file> --repo AlexEckstein/Wayterm --source-ref refs/tags/v<version>
+```
+
+### Build images
+
+`.github/containers/Dockerfile` pins the Arch and Fedora images by the
+digest of their `latest` tag, and the workflow's `images` job reads them
+from it. The file is never built: Dependabot does not update a workflow's
+`container:` key, but it does update the digest in a `FROM` line, and
+proposes one once `latest` has been out for three days.
+
+A pin fixes the image, not what is installed in it: `pacman` and `dnf`
+still fetch the distribution's current, signed packages. On an old Arch
+image the keyring may not know the keys that sign them, so the `arch` job
+creates a local signing key and upgrades `archlinux-keyring` before
+anything else.
+
+### Steps
 
 A release goes out like this:
 
@@ -190,7 +225,9 @@ A release goes out like this:
 5. The annotated tag `v<version>` is pushed; a published tag is never
    moved.
 6. The workflow publishes the Release, the notes get their lead
-   paragraph, and the assets are verified from the published release.
+   paragraph, and the assets are downloaded from the published release
+   and verified (§Verifying a download). Rerunning the workflow writes the
+   notes again, without the edits.
 
 ## Limitations
 
@@ -203,6 +240,13 @@ A release goes out like this:
   is not verified, nor is handing a file opened from the SFTP sidebar to
   another application (doc 07 §Opening files).
 - The AppImage, `.deb`, Arch package and RPM target x86_64 only.
+- The packages carry no signature of their own, so `apt`, `pacman` and
+  `dnf` cannot check them; only the attestation shows where they came
+  from. Releases up to 0.3.1 have neither an attestation nor `SHA256SUMS`.
+- The pins cover the two build images, not the packages installed in them
+  or on the Ubuntu runner, nor the Rust toolchain, which is the current
+  stable. No pull request check runs in the pinned images, so a new digest
+  is tried by a `workflow_dispatch` run.
 - The RPM is built on the newest Fedora. It requires library sonames
   and glibc 2.39 symbols, not Fedora package versions, but it has been
   installed on no system yet, and older Fedora releases, RHEL and
