@@ -1,12 +1,14 @@
 //! The Credentials settings page: the Bitwarden source's switch and CLI
-//! path, and whether the keyring and the CLI answer (doc 05 §Credential
-//! sources). Every change is saved at once; the chain reads the rows at
-//! each connect.
+//! path, whether the keyring and the CLI answer (doc 05 §Credential
+//! sources), and the [`saved`] credentials. Every change is saved at once;
+//! the chain reads the rows at each connect.
 //!
 //! The settings rows and the probe classification are display-free;
 //! [`page`] only renders them. Unlike the General switches, a missing
 //! `bitwarden.enabled` row reads as **off**: running an external CLI is
 //! opt-in.
+
+pub mod saved;
 
 use std::rc::Rc;
 
@@ -14,7 +16,9 @@ use gtk4::glib;
 use gtk4::prelude::*;
 
 use crate::store::SessionStore;
-use crate::transport::credentials::{BitwardenStatus, KeyringSource, bitwarden_status};
+use crate::transport::credentials::{
+    BitwardenStatus, KeyringSource, SavedCredentials, bitwarden_status,
+};
 
 // ---------------------------------------------------------------------------
 // Display-free data layer
@@ -107,7 +111,8 @@ pub fn bitwarden_status_text(status: &BitwardenStatus) -> String {
 // GTK layer
 // ---------------------------------------------------------------------------
 
-/// The page widget: the Bitwarden switch and path over the two status rows.
+/// The page widget: the Bitwarden switch and path, the two status rows, and
+/// the saved credentials under the keyring's.
 pub fn page(store: Rc<SessionStore>) -> gtk4::Widget {
     let settings = CredentialSettings::load(&store);
 
@@ -139,8 +144,8 @@ pub fn page(store: Rc<SessionStore>) -> gtk4::Widget {
     let list = super::boxed_list();
     list.append(&labelled_row("Use Bitwarden", &switch));
     list.append(&labelled_row("Bitwarden CLI path", &bin));
-    list.append(&super::row(&[keyring_status.upcast_ref()]));
     list.append(&bitwarden_row);
+    list.append(&super::row(&[keyring_status.upcast_ref()]));
 
     probe_keyring_into(&keyring_status);
     if settings.bitwarden_enabled {
@@ -186,6 +191,7 @@ pub fn page(store: Rc<SessionStore>) -> gtk4::Widget {
         super::heading("Credential sources").upcast_ref(),
         intro.upcast_ref(),
         list.upcast_ref(),
+        saved::section(store, SavedCredentials::default()).upcast_ref(),
     ])
 }
 
@@ -205,18 +211,19 @@ fn status_label(text: &str) -> gtk4::Label {
 fn probe_keyring_into(label: &gtk4::Label) {
     let label = label.clone();
     glib::MainContext::default().spawn_local(async move {
-        let available = on_runtime_pool(probe_keyring).await;
+        let available = on_runtime_pool(probe_keyring).await.unwrap_or(false);
         label.set_text(keyring_status_text(available));
     });
 }
 
-/// Run `probe` on tokio's blocking pool: the keyring needs a runtime on its
-/// thread, which GLib's pool threads lack.
-async fn on_runtime_pool(probe: impl FnOnce() -> bool + Send + 'static) -> bool {
-    match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => runtime.spawn_blocking(probe).await.unwrap_or(false),
-        Err(_) => false,
-    }
+/// Run `call` on tokio's blocking pool: the keyring needs a runtime on its
+/// thread, which GLib's pool threads lack. `None` without a runtime, or when
+/// `call` panicked.
+async fn on_runtime_pool<T: Send + 'static>(
+    call: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    runtime.spawn_blocking(call).await.ok()
 }
 
 /// Run `<bin> status` off the UI thread and show the one-line result.
@@ -290,8 +297,9 @@ mod tests {
     #[tokio::test]
     async fn the_keyring_probe_runs_inside_the_runtime() {
         let in_runtime = || tokio::runtime::Handle::try_current().is_ok();
-        assert!(on_runtime_pool(in_runtime).await);
-        assert!(!on_runtime_pool(|| panic!("probe failed")).await);
+        assert_eq!(on_runtime_pool(in_runtime).await, Some(true));
+        let panicked: Option<bool> = on_runtime_pool(|| panic!("probe failed")).await;
+        assert_eq!(panicked, None);
     }
 
     #[test]

@@ -92,8 +92,10 @@ drops lines from open tabs.
 
 ### Credentials
 
-The Bitwarden switch and CLI path, and whether the keyring and the CLI
-answer (doc 05 §Settings).
+The Bitwarden switch and CLI path, whether the CLI and the keyring answer
+(doc 05 §Settings), and under the keyring a table of the saved credentials,
+each with Change and Forget (doc 05 §Saved credentials). No secret is
+shown.
 
 ### Keyboard Shortcuts
 
