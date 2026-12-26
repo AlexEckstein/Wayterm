@@ -114,8 +114,13 @@ runs `bw status --nointeraction` without `BW_SESSION` and keeps only the
   passphrase to keyring** (disabled until one is typed). On OK the session
   is saved first, then the secret goes to the keyring under the saved
   session's id. A refused store is shown inline ("Could not store
-  password: …") and the session stays saved. A passphrase is not checked
+  password: …") and the session stays saved. When the secret was stored
+  but an entry from before a rename could not be cleared, the line says
+  that instead ("Saved the password, but …"). A passphrase is not checked
   against the key file. No other secret type has a save control.
+- **Off the UI thread.** The keyring may wait for the user to unlock it, so
+  OK stores or removes on tokio's blocking pool; the dialog stays open,
+  its buttons disabled, until that is done.
 - **Saved secrets show.** Editing a session whose secret the keyring
   already holds, the field reads "saved in the keyring; type to replace".
   The dialog asks on tokio's blocking pool while it is open; until the
@@ -135,6 +140,9 @@ runs `bw status --nointeraction` without `BW_SESSION` and keeps only the
   is. A password is never saved this way when none was saved before, when
   Bitwarden supplied it, or when authentication fails. A keyring failure
   is logged and never fails the connect.
+- **One change at a time.** Storing, replacing and removing hold one
+  process-wide lock across their keyring calls, so a save in the dialog and
+  a correction from a running connect cannot undo each other.
 - **Delete with the session.** Deleting a session deletes its keyring
   entries for every secret type. A keyring failure is logged and never
   blocks the delete.
@@ -159,4 +167,8 @@ one entry. The Bitwarden source keys on the session name instead.
 - A secret typed at the prompt is not offered for saving; it only replaces
   a saved SSH password the server rejected.
 - Deleting a session whose corrected password was stored beside another
-  tool's item removes Wayterm's entry and leaves that item.
+  tool's item removes Wayterm's entry and leaves that item. **Forget**
+  does too; the item then shows as saved the next time the dialog opens,
+  and a second Forget removes it.
+- An item that carries only a session name serves every session of that
+  name, so Forget in one of them removes it for all.
