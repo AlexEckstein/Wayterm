@@ -124,6 +124,12 @@ mod gtk_tests {
         super::tabs::vnc::gtk_tests::vnc_view_draws_and_routes_input();
         super::tabs::rdp::gtk_tests::rdp_embed_builds_and_tracks();
         super::tabs::rdp::gtk_tests::rdp_child_follows_the_area_and_dies_with_the_page();
+        super::tabs::key_offer::gtk_tests::the_bar_offers_and_leaves_the_keyboard_alone();
+        super::tabs::key_offer::gtk_tests::each_answer_is_kept();
+        super::tabs::key_offer::gtk_tests::only_a_newly_opened_tab_offers_and_only_once();
+        super::tabs::key_offer::gtk_tests::the_bar_ends_with_the_connection();
+        super::tabs::key_offer::gtk_tests::a_long_name_leaves_the_buttons_in_a_narrow_tab();
+        super::tabs::key_offer::gtk_tests::switching_to_the_tab_never_focuses_the_bar();
         super::tabs::bar::gtk_tests::plus_follows_the_tabs_then_pins_when_they_scroll();
         super::main_window::gtk_tests::items_reach_the_bar_before_any_switch();
         super::main_window::gtk_tests::the_unencrypted_mark_follows_the_tab();

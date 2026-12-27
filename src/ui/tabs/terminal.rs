@@ -18,8 +18,8 @@ use vte4::prelude::*;
 
 use super::views::{set_terminal_area, show_error_view};
 use super::{
-    RedialReply, SessionTab, TabType, bump_gen, close_tab, current_gen, current_page, local,
-    publish_page_state, publish_status, settle_redial, ssh, start_connect, state,
+    RedialReply, SessionTab, TabType, bump_gen, close_tab, current_gen, current_page, key_offer,
+    local, publish_page_state, publish_status, settle_redial, ssh, start_connect, state,
 };
 use crate::macros::InputTap;
 use crate::store::model::SessionConfig;
@@ -125,7 +125,8 @@ pub(super) async fn finish_connect(
     appearance::apply_to(&*backend, session);
     let widget = backend.widget();
     translucency::follow(&widget);
-    set_terminal_area(page, &widget);
+    let area = key_offer::terminal_area(notebook, page, session, &widget);
+    set_terminal_area(page, &area);
     for _ in 0..ALLOC_WAIT_STEPS {
         if widget.width() > 0 && widget.height() > 0 {
             break;
@@ -461,7 +462,9 @@ fn redial(notebook: &gtk4::Notebook, page: &gtk4::Widget, reply: RedialReply) {
 /// transport and the sidebar's SFTP task (or the connection it keeps for
 /// its first show) — so the supervisor can evict a dead session and the
 /// next attempt dials fresh; a live shared one is simply handed out again.
+/// The key login offer ends with the connection it was made on.
 fn release_connection(notebook: &gtk4::Notebook, page: &gtk4::Widget) {
+    key_offer::hide(page);
     ssh::stop_forward_engine(page);
     close_terminal(page);
     ssh::release_sidebar(notebook, page);
