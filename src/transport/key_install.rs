@@ -15,7 +15,7 @@ use crate::transport::connection::{AuthMethod, SshConnection};
 use crate::transport::credentials::CredentialManager;
 use crate::transport::hostkey::HostKeyVerifier;
 use crate::transport::jump::{dial_jump_host, dial_target, hop_params};
-use crate::transport::keys::{KeyError, unlock};
+use crate::transport::keys::{KeyError, is_plain, public_line, unlock};
 use crate::transport::remote_script::run_script;
 use crate::transport::supervisor::{ConnectionSupervisor, HopAuth, Keepalive, dial_direct};
 use crate::transport::types::TransportError;
@@ -26,7 +26,6 @@ const SCRIPT: &str = include_str!("key_install/install.sh");
 const MARKER: &str = "wayterm-key:";
 /// Login-shell startup files may print this much before the result.
 const MAX_OUTPUT: usize = 256 * 1024;
-const MAX_COMMENT: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Installed {
@@ -87,33 +86,19 @@ pub async fn install_within(
     result
 }
 
-/// [`SCRIPT`] for `key`. What it embeds is limited to characters that mean
-/// nothing inside single quotes.
+/// [`SCRIPT`] for the [`public_line`] of `key`. What it embeds is limited to
+/// characters that mean nothing inside single quotes.
 fn install_script(key: &PublicKey) -> Result<String, InstallError> {
-    let unusable = || InstallError::failed("the public key cannot be written as a line of text");
-    let bare = PublicKey::new(key.key_data().clone(), "")
-        .to_openssh()
-        .map_err(|_| unusable())?;
-    let (kind, blob) = bare.trim().split_once(' ').ok_or_else(unusable)?;
-    let plain = |text: &str, extra: &str| {
-        !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    let line = public_line(key);
+    let mut words = line.splitn(3, ' ');
+    let (kind, blob) = (words.next(), words.next());
+    let (Some(kind), Some(blob), true) = (kind, blob, line.chars().all(is_plain)) else {
+        return Err(InstallError::failed(
+            "the public key cannot be written as a line of text",
+        ));
     };
-    if !plain(kind, "-.@") || !plain(blob, "+/=") {
-        return Err(unusable());
-    }
-    let comment = plain_comment(key.comment().as_str_lossy());
+    let comment = words.next().unwrap_or_default();
     Ok(format!("t='{kind}' b='{blob}' c='{comment}'\n{SCRIPT}"))
-}
-
-fn plain_comment(comment: &str) -> String {
-    let plain = |c: char| match c {
-        'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '-' | '@' => c,
-        _ => '_',
-    };
-    comment.chars().take(MAX_COMMENT).map(plain).collect()
 }
 
 /// The result line's meaning; `None` without one. Nothing else the server

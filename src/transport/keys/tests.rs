@@ -357,7 +357,10 @@ fn the_public_line_is_one_line_whatever_the_comment() {
     let line = public_line(&key);
     assert_eq!(line, format!("ssh-ed25519 {blob} a_ssh-rsa AAAA ______ b_"));
     key.set_comment("");
-    assert_eq!(public_line(&key), format!("ssh-ed25519 {blob}"));
+    let bare = format!("ssh-ed25519 {blob}");
+    assert_eq!(public_line(&key), bare);
+    key.set_comment("x".repeat(5000));
+    assert_eq!(public_line(&key).len(), bare.len() + 1 + MAX_COMMENT);
 }
 
 #[test]

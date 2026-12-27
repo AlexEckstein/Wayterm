@@ -199,16 +199,19 @@ fn safe(text: &str) -> String {
         .collect()
 }
 
-/// A comment that cannot end its line, open a quote or reach a shell.
+/// Whether `c` can stand in a [`public_line`]: none of these ends the line,
+/// opens a quote or reaches a shell.
+pub(crate) fn is_plain(c: char) -> bool {
+    c.is_ascii_alphanumeric() || " .,_-+=:@/".contains(c)
+}
+
+/// `comment` cut to a length, with every character that is not plain as `_`.
 fn clean_comment(comment: &str) -> String {
     comment
         .trim()
         .chars()
         .take(MAX_COMMENT)
-        .map(|c| match c {
-            c if c.is_ascii_alphanumeric() || " .,_-+=:@/".contains(c) => c,
-            _ => '_',
-        })
+        .map(|c| if is_plain(c) { c } else { '_' })
         .collect()
 }
 

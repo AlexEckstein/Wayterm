@@ -358,6 +358,7 @@ fn a_hostile_comment_stays_a_comment() {
             format!("\"; {touch}; \""),
             format!("x\n{touch}\nssh-rsa AAAAevil"),
             format!("x\\'; {touch} #"),
+            "alex laptop".to_string(),
             "%s%n\\n\r\0é".to_string(),
         ] {
             let account = Account {
@@ -369,20 +370,12 @@ fn a_hostile_comment_stays_a_comment() {
             assert_eq!(account.install(), Ok(Installed::Added), "{comment:?}");
             let content = account.content();
             assert_eq!(content.lines().count(), 1, "{content}");
-            let words: Vec<&str> = content.trim_end().split(' ').collect();
-            assert_eq!(words[..2].join(" "), account.bare_key());
-            assert_eq!(words[2], plain_comment(&comment));
-            assert_eq!(words.len(), 3);
+            // The same line that the dialog shows to add by hand.
+            assert_eq!(content, format!("{}\n", public_line(&account.key)));
+            assert!(content.starts_with(&account.bare_key()));
             assert!(!witness.exists(), "{comment:?} ran");
         }
     });
-}
-
-#[test]
-fn comments_are_limited_to_plain_characters_and_a_length() {
-    assert_eq!(plain_comment("wayterm@my-pc_1.lan"), "wayterm@my-pc_1.lan");
-    assert_eq!(plain_comment("a b'\"$`\\\n\u{202e}é"), "a_b________");
-    assert_eq!(plain_comment(&"x".repeat(5000)).len(), MAX_COMMENT);
 }
 
 #[test]

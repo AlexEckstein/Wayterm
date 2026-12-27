@@ -565,7 +565,9 @@ offer after a password sign-in).
   with mode 0600 and `<name>.pub` with 0644; `~/.ssh` is created with 0700
   when missing. When either name is taken, `_2`, `_3`, … follows.
 - **Comment.** `wayterm@<this computer's name>`, so a line in the server's
-  `authorized_keys` tells which machine it came from.
+  `authorized_keys` tells which machine it came from. The line is the same
+  whether Wayterm adds it or the user does: a character of the comment that
+  could mean something to a shell becomes `_`.
 - **The row** stores the path as `~/.ssh/…` (doc 09 §Schema). Passphrases
   are doc 05 §Key passphrases.
 
