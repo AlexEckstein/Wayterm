@@ -7,15 +7,15 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{gdk, glib};
 
 use crate::store::SessionStore;
 use crate::store::model::{SessionConfig, SessionType};
 use crate::ui::icons::{FOLDER_ICON, resolve_icon, session_type_icon};
 use crate::ui::panels::session_tree::{SessionRow, collect_rows};
 use crate::ui::tabs::SessionTab;
-use crate::ui::widgets::{set_margins, window_of};
+use crate::ui::widgets::{close_on_escape, set_margins, window_of};
 
 /// The session id a local-shell tab records (tab persistence stores it):
 /// no saved session has it, as SQLite assigns ids from 1.
@@ -192,17 +192,7 @@ pub fn show(notebook: &gtk4::Notebook, store: &Rc<SessionStore>) {
         open(&notebook, &store, picked.session_id);
     });
 
-    let keys = gtk4::EventControllerKey::new();
-    let for_keys = window.clone();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gdk::Key::Escape {
-            for_keys.close();
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-    window.add_controller(keys);
+    close_on_escape(&window);
 
     let scrolled = gtk4::ScrolledWindow::builder()
         .child(&list)

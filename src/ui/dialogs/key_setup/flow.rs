@@ -15,14 +15,13 @@ use std::sync::Arc;
 use russh::keys::PublicKey;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use zeroize::Zeroizing;
 
 use super::passphrase::{AtStake, OpenKeyring, Opened, Passphrases, SavedPassphrase, Secret};
 use crate::store::SessionStore;
 use crate::store::model::{AuthMethod, SessionConfig, SessionType, collapse_tilde, expand_tilde};
 use crate::transport::connection::SshConnection;
 use crate::transport::credentials::KeyringSource;
-use crate::transport::key_install::{self, InstallError, ProofJump};
+use crate::transport::key_install::{self, InstallError, ProofError, ProofJump};
 use crate::transport::keys::{self, Account, ExistingKey, KeyError, KeyFile, KeyKind};
 use crate::transport::supervisor::{ConnectionSupervisor, HopAuth};
 use crate::transport::types::TransportError;
@@ -30,7 +29,7 @@ use crate::ui::dialogs::session::collect_peer_sessions;
 use crate::ui::settings::credentials::{CredentialSettings, on_runtime_pool};
 use crate::ui::tabs::dial::{Dial, Hop, save_accepted_keys, spawn_dial};
 
-/// Under a proof the server refused, since it does not say why.
+/// Under a proof the server refused without a reason to be seen.
 pub(super) const REFUSED_HINT: &str = "It does not say why. A common cause is a home directory there \
      that others may write to: “chmod go-w ~” on the server ends that. The server may also read \
      its keys from another file.";
@@ -70,18 +69,16 @@ pub(super) fn refusal(session: &SessionConfig) -> Option<&'static str> {
 }
 
 /// The path of the key `session` signs in with already. Setting up another
-/// could replace the passphrase that opens it. Reads the file.
-pub(crate) fn key_in_use(session: &SessionConfig, home: Option<&Path>) -> Option<String> {
-    let path = key_to_check(session)?;
-    let file = expand_tilde(path, home);
-    matches!(keys::inspect(Path::new(&file)), KeyFile::Key { .. }).then(|| path.to_string())
-}
-
-/// The file [`key_in_use`] has to look at, if any.
-pub(crate) fn key_to_check(session: &SessionConfig) -> Option<&str> {
-    (session.auth_method == Some(AuthMethod::Key))
-        .then_some(session.key_path.as_deref())
-        .flatten()
+/// could replace the passphrase that opens it. Reads the file, off the UI
+/// thread.
+pub(crate) async fn key_in_use(session: &SessionConfig, home: Option<&Path>) -> Option<String> {
+    if session.auth_method != Some(AuthMethod::Key) {
+        return None;
+    }
+    let path = session.key_path.clone()?;
+    let file = expand_tilde(&path, home);
+    let look = move || matches!(keys::inspect(Path::new(&file)), KeyFile::Key { .. });
+    on_runtime_pool(look).await?.then_some(path)
 }
 
 /// The steps, in the order they are taken.
@@ -394,35 +391,27 @@ impl Setup {
                     config: &hop.session,
                     auth,
                 });
-                // It opened the key, so it is text.
-                let passphrase =
-                    passphrase.map(|p| Zeroizing::new(String::from_utf8_lossy(&p).into_owned()));
                 let verifier = auth.target.verifier.clone();
                 let target = &dial.target.session;
-                key_install::verify(target, &file, passphrase, verifier, jump).await
+                Ok(key_install::verify(target, &file, passphrase, verifier, jump).await)
             })
             .await;
-        match proven {
-            Ok(()) => self.switch().await,
-            Err(Failed::Dial(TransportError::Cancelled)) => Outcome::Unproven {
-                reason: "The sign-in to the jump host was cancelled.".into(),
-                hint: None,
-            },
-            Err(err) => {
-                let refused = matches!(
-                    &err,
-                    Failed::Dial(TransportError::AuthFailed(why))
-                        if why.contains("server rejected key")
-                );
-                Outcome::Unproven {
-                    reason: match refused {
-                        true => "The server refused the key.".into(),
-                        false => format!("{err}."),
-                    },
-                    hint: refused.then_some(REFUSED_HINT),
-                }
+        let (reason, hint) = match proven {
+            Ok(Ok(())) => return self.switch().await,
+            Ok(Err(ProofError::JumpHost(TransportError::Cancelled))) => {
+                ("The sign-in to the jump host was cancelled.".into(), None)
             }
-        }
+            Ok(Err(ProofError::JumpHost(err))) => {
+                (format!("The jump host could not be used: {err}."), None)
+            }
+            Ok(Err(ProofError::Refused(note))) => (
+                format!("The server refused the key{note}."),
+                note.is_empty().then_some(REFUSED_HINT),
+            ),
+            Ok(Err(ProofError::Other(err))) => (format!("{err}."), None),
+            Err(err) => (format!("{err}."), None),
+        };
+        Outcome::Unproven { reason, hint }
     }
 
     /// Run `call` as a tab runs its dial, and save the host keys the user
@@ -631,8 +620,12 @@ impl Work {
             Protection::Typed { passphrase, save } => (Some(passphrase), save),
             Protection::None => (None, false),
         };
-        let key = keys::generate(kind, passphrase.as_ref(), &keys::key_comment())
-            .map_err(|err| Stopped::because(format!("No key was made: {err}.")))?;
+        let key = keys::generate(
+            kind,
+            passphrase.as_deref().map(String::as_str),
+            &keys::key_comment(),
+        )
+        .map_err(|err| Stopped::because(format!("No key was made: {err}.")))?;
         self.go_on()?;
 
         self.enter(Step::SaveKey);

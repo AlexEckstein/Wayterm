@@ -25,10 +25,10 @@ use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use wayterm::store::model::{HostKeyPolicy, SessionConfig};
-use wayterm::transport::connection::SshConnection;
+use wayterm::transport::connection::{AuthMethod, SshConnection};
 use wayterm::transport::hostkey::{HostKeyDecision, HostKeyVerifier};
 use wayterm::transport::key_install::{
-    InstallError, Installed, ProofJump, install, install_within, verify,
+    InstallError, Installed, ProofError, ProofJump, install, install_within, verify,
 };
 use wayterm::transport::supervisor::{ConnectParams, ConnectionSupervisor};
 use wayterm::transport::types::TransportError;
@@ -325,15 +325,15 @@ impl KeyFile {
     }
 }
 
-async fn proof(port: u16, key: &KeyFile, passphrase: Option<&str>) -> Result<(), TransportError> {
+async fn proof(port: u16, key: &KeyFile, passphrase: Option<&str>) -> Result<(), ProofError> {
     let passphrase = passphrase.map(|p| Zeroizing::new(p.to_string()));
     let verifier = common::accept_all_verifier();
     verify(&session(1, port), &key.path(), passphrase, verifier, None).await
 }
 
-fn auth_failure(result: Result<(), TransportError>) -> String {
+fn auth_failure(result: Result<(), ProofError>) -> String {
     match result {
-        Err(TransportError::AuthFailed(reason)) => reason,
+        Err(ProofError::Other(TransportError::AuthFailed(reason))) => reason,
         other => panic!("expected a failed authentication, got {other:?}"),
     }
 }
@@ -425,9 +425,12 @@ async fn a_key_the_server_rejects_is_not_followed_by_anything_else() {
     let key = KeyFile::new(None);
     let (port, seen) = start_server(Script::default()).await;
 
-    let reason = auth_failure(proof(port, &key, None).await);
+    let result = proof(port, &key, None).await;
 
-    assert!(reason.contains("rejected"), "{reason}");
+    assert!(
+        matches!(&result, Err(ProofError::Refused(note)) if note.is_empty()),
+        "{result:?}"
+    );
     assert_eq!(seen.auth(), ["key"]);
     seen.until_live(0).await;
 }
@@ -506,7 +509,10 @@ async fn a_rejected_host_key_fails_the_proof_before_the_key_is_offered() {
     let result = verify(&session(1, port), &key.path(), None, verifier, None).await;
 
     assert!(
-        matches!(result, Err(TransportError::HostKeyRejected(_))),
+        matches!(
+            result,
+            Err(ProofError::Other(TransportError::HostKeyRejected(_)))
+        ),
         "{result:?}"
     );
     assert!(seen.auth().is_empty());
@@ -531,7 +537,10 @@ async fn a_jumped_session_is_proven_through_its_jump_host() {
 
     let without = verify(&target, &key.path(), None, verifier.clone(), None).await;
     assert!(
-        matches!(without, Err(TransportError::ConnectionFailed(_))),
+        matches!(
+            without,
+            Err(ProofError::Other(TransportError::ConnectionFailed(_)))
+        ),
         "{without:?}"
     );
     assert_eq!(seen.dials(), 0, "never dialed around the jump host");
@@ -551,6 +560,39 @@ async fn a_jumped_session_is_proven_through_its_jump_host() {
     seen.until_live(0).await;
     // The supervisor lets the hop go once the proof has.
     jump_seen.until_live(0).await;
+}
+
+/// The jump host turns its own session's key down, which says nothing about
+/// the key to prove.
+#[tokio::test]
+async fn a_jump_host_that_refuses_its_own_key_is_not_the_server_refusing_this_one() {
+    let (key, jump_key) = (KeyFile::new(None), KeyFile::new(None));
+    let (jump_port, _) = start_server(Script::default()).await;
+    let (port, seen) = start_server(Script::default()).await;
+    let target = SessionConfig {
+        jump_session_id: Some(1),
+        ..session(2, port)
+    };
+    let mut auth = common::no_auth();
+    auth.method = AuthMethod::Key {
+        path: jump_key.path(),
+        passphrase: None,
+    };
+    let through = ProofJump {
+        supervisor: &ConnectionSupervisor::new(),
+        config: &session(1, jump_port),
+        auth: &auth,
+    };
+    let verifier = common::accept_all_verifier();
+    let result = verify(&target, &key.path(), None, verifier, Some(through)).await;
+    assert!(
+        matches!(
+            result,
+            Err(ProofError::JumpHost(TransportError::AuthFailed(_)))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(seen.dials(), 0);
 }
 
 #[tokio::test]

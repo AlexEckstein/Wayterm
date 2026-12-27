@@ -10,11 +10,12 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::store::model::{SessionConfig, expand_tilde};
+use crate::transport::auth::KEY_REJECTED;
 use crate::transport::connection::{AuthMethod, SshConnection};
 use crate::transport::credentials::CredentialManager;
 use crate::transport::hostkey::HostKeyVerifier;
-use crate::transport::jump::{dial_with_jump, hop_params};
-use crate::transport::keys::{KeyError, unlock};
+use crate::transport::jump::{dial_jump_host, dial_target, hop_params};
+use crate::transport::keys::{KeyError, is_plain, public_line, unlock};
 use crate::transport::remote_script::run_script;
 use crate::transport::supervisor::{ConnectionSupervisor, HopAuth, Keepalive, dial_direct};
 use crate::transport::types::TransportError;
@@ -25,7 +26,6 @@ const SCRIPT: &str = include_str!("key_install/install.sh");
 const MARKER: &str = "wayterm-key:";
 /// Login-shell startup files may print this much before the result.
 const MAX_OUTPUT: usize = 256 * 1024;
-const MAX_COMMENT: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Installed {
@@ -86,33 +86,19 @@ pub async fn install_within(
     result
 }
 
-/// [`SCRIPT`] for `key`. What it embeds is limited to characters that mean
-/// nothing inside single quotes.
+/// [`SCRIPT`] for the [`public_line`] of `key`. What it embeds is limited to
+/// characters that mean nothing inside single quotes.
 fn install_script(key: &PublicKey) -> Result<String, InstallError> {
-    let unusable = || InstallError::failed("the public key cannot be written as a line of text");
-    let bare = PublicKey::new(key.key_data().clone(), "")
-        .to_openssh()
-        .map_err(|_| unusable())?;
-    let (kind, blob) = bare.trim().split_once(' ').ok_or_else(unusable)?;
-    let plain = |text: &str, extra: &str| {
-        !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    let line = public_line(key);
+    let mut words = line.splitn(3, ' ');
+    let (kind, blob) = (words.next(), words.next());
+    let (Some(kind), Some(blob), true) = (kind, blob, line.chars().all(is_plain)) else {
+        return Err(InstallError::failed(
+            "the public key cannot be written as a line of text",
+        ));
     };
-    if !plain(kind, "-.@") || !plain(blob, "+/=") {
-        return Err(unusable());
-    }
-    let comment = plain_comment(key.comment().as_str_lossy());
+    let comment = words.next().unwrap_or_default();
     Ok(format!("t='{kind}' b='{blob}' c='{comment}'\n{SCRIPT}"))
-}
-
-fn plain_comment(comment: &str) -> String {
-    let plain = |c: char| match c {
-        'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '-' | '@' => c,
-        _ => '_',
-    };
-    comment.chars().take(MAX_COMMENT).map(plain).collect()
 }
 
 /// The result line's meaning; `None` without one. Nothing else the server
@@ -147,10 +133,35 @@ pub struct ProofJump<'a> {
     pub auth: &'a HopAuth,
 }
 
+/// Why a proof failed.
+#[derive(Debug, Error)]
+pub enum ProofError {
+    /// The server turned the key down. Holds the note about RSA signatures
+    /// that explains it, or nothing.
+    #[error("the server refused the key{0}")]
+    Refused(String),
+    /// The server itself was not reached.
+    #[error("the jump host could not be used: {0}")]
+    JumpHost(TransportError),
+    #[error(transparent)]
+    Other(#[from] TransportError),
+}
+
+/// Tell a refused key apart from the target's other failures.
+fn target_error(err: TransportError) -> ProofError {
+    match &err {
+        TransportError::AuthFailed(reason) => match reason.strip_prefix(KEY_REJECTED) {
+            Some(note) => ProofError::Refused(note.into()),
+            None => err.into(),
+        },
+        _ => err.into(),
+    }
+}
+
 /// Prove that the key at `key_path` signs in to `target`: a new connection,
 /// never a pooled one, that offers this key alone and asks for no secret.
 /// It is closed again whatever the outcome, and dropping the future ends the
-/// dial. `Cancelled` can only come from the jump hop.
+/// dial.
 ///
 /// `verifier` is the target session's own, so an unknown or changed host key
 /// may ask the user: like a connect, this can block its thread.
@@ -160,7 +171,7 @@ pub async fn verify(
     passphrase: Option<Zeroizing<String>>,
     verifier: HostKeyVerifier,
     jump: Option<ProofJump<'_>>,
-) -> Result<(), TransportError> {
+) -> Result<(), ProofError> {
     let path = expand_tilde(key_path, std::env::home_dir().as_deref());
     check_key_opens(&path, passphrase.clone()).await?;
     let auth = HopAuth {
@@ -171,28 +182,25 @@ pub async fn verify(
         keepalive: Keepalive::from_options(target.ssh_options.as_ref()),
         compression: target.ssh_options.as_ref().is_some_and(|o| o.compression),
     };
-    let disconnected = match jump {
+    let dialed = match jump {
         Some(jump) => {
-            dial_with_jump(jump.supervisor, jump.config, jump.auth, target, &auth)
-                .await?
-                .disconnect()
+            let hop = dial_jump_host(jump.supervisor, jump.config, jump.auth, target)
                 .await
+                .map_err(ProofError::JumpHost)?;
+            dial_target(&hop, jump.config, target, &auth).await
         }
         None if target.jump_session_id.is_some() => {
             return Err(TransportError::ConnectionFailed(format!(
                 "session '{}' has a jump host, which the check was not given",
                 target.name
-            )));
+            ))
+            .into());
         }
-        None => {
-            dial_direct(&hop_params(target)?, &auth)
-                .await?
-                .disconnect()
-                .await
-        }
+        None => dial_direct(&hop_params(target)?, &auth).await,
     };
-    // The proof is made by then: a server that hangs up first is fine.
-    drop(disconnected);
+    let conn = dialed.map_err(target_error)?;
+    // The proof is made: a server that hangs up first is fine.
+    let _ = conn.disconnect().await;
     tracing::info!(session = target.id, "the key signs in");
     Ok(())
 }
@@ -212,10 +220,9 @@ async fn check_key_opens(
 }
 
 fn key_opens(path: &Path, passphrase: Option<Zeroizing<String>>) -> Result<(), String> {
-    let given = passphrase.map(|p| Zeroizing::new(p.as_bytes().to_vec()));
-    match unlock(path, given.as_ref()) {
+    match unlock(path, passphrase.as_deref().map(String::as_str)) {
         Ok(_) => Ok(()),
-        Err(KeyError::Locked) if given.is_none() => {
+        Err(KeyError::Locked) if passphrase.is_none() => {
             Err("the key file is encrypted and no passphrase was given".into())
         }
         Err(KeyError::Locked) => Err("the passphrase does not open the key file".into()),

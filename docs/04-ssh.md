@@ -565,7 +565,9 @@ offer after a password sign-in).
   with mode 0600 and `<name>.pub` with 0644; `~/.ssh` is created with 0700
   when missing. When either name is taken, `_2`, `_3`, … follows.
 - **Comment.** `wayterm@<this computer's name>`, so a line in the server's
-  `authorized_keys` tells which machine it came from.
+  `authorized_keys` tells which machine it came from. The line is the same
+  whether Wayterm adds it or the user does: a character of the comment that
+  could mean something to a shell becomes `_`.
 - **The row** stores the path as `~/.ssh/…` (doc 09 §Schema). Passphrases
   are doc 05 §Key passphrases.
 
@@ -622,7 +624,9 @@ since a setup of the same session in another window may have saved its own. A
 failure shows the reason, with **Verify again**, and changes nothing; the
 key files, the saved passphrase and a line already added on the server stay
 for the next try. When the server refused the key, a hint names the usual
-causes: a home directory that others may write to, or another key file.
+causes: a home directory that others may write to, or another key file. A
+server that may only take RSA keys with SHA-1 signatures is named as such
+instead, and so is a jump host whose own sign-in fails.
 
 A server that wants a key **and** another factor fails the proof, so the
 session stays as it is.

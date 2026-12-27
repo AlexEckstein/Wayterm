@@ -1,10 +1,8 @@
 //! The first page's rules and wording, display-free: what is offered, what
 //! must be filled in, and the [`Plan`] the choices make.
 
-use zeroize::Zeroizing;
-
 use super::flow::{Existing, Found, KeyChoice, Plan, Protection};
-use super::passphrase::AtStake;
+use super::passphrase::{AtStake, Secret};
 use crate::transport::keys::{Account, KeyKind};
 use crate::ui::settings::credentials::saved::check_typed;
 
@@ -30,12 +28,12 @@ pub(super) enum Protect {
 #[derive(Clone)]
 pub(super) struct Form {
     pub(super) use_existing: bool,
-    pub(super) existing_passphrase: Zeroizing<String>,
+    pub(super) existing_passphrase: Secret,
     pub(super) save_existing: bool,
     pub(super) kind: usize,
     pub(super) protect: Protect,
-    pub(super) typed: Zeroizing<String>,
-    pub(super) repeated: Zeroizing<String>,
+    pub(super) typed: Secret,
+    pub(super) repeated: Secret,
     pub(super) save_typed: bool,
     pub(super) by_hand: bool,
 }
@@ -45,7 +43,7 @@ impl Form {
     pub(super) fn first(found: &Found) -> Self {
         Self {
             use_existing: found.existing.is_some(),
-            existing_passphrase: Zeroizing::default(),
+            existing_passphrase: Secret::default(),
             save_existing: found.keyring,
             kind: 0,
             protect: if found.keyring {
@@ -53,8 +51,8 @@ impl Form {
             } else {
                 Protect::Typed
             },
-            typed: Zeroizing::default(),
-            repeated: Zeroizing::default(),
+            typed: Secret::default(),
+            repeated: Secret::default(),
             save_typed: found.keyring,
             by_hand: false,
         }
@@ -71,20 +69,19 @@ impl Form {
     }
 
     pub(super) fn plan(&self, found: &Found) -> Plan {
-        let bytes = |text: &Zeroizing<String>| Zeroizing::new(text.as_bytes().to_vec());
         let key = match self.existing(found) {
             Some(existing) => KeyChoice::Existing {
                 key: existing.key.clone(),
                 typed: existing
                     .ask
-                    .then(|| (bytes(&self.existing_passphrase), self.save_existing)),
+                    .then(|| (self.existing_passphrase.clone(), self.save_existing)),
             },
             None => KeyChoice::New {
                 kind: KINDS[self.kind.min(KINDS.len() - 1)].0,
                 protection: match self.protect {
                     Protect::Generated => Protection::Generated,
                     Protect::Typed => Protection::Typed {
-                        passphrase: bytes(&self.typed),
+                        passphrase: self.typed.clone(),
                         save: self.save_typed,
                     },
                     Protect::None => Protection::None,

@@ -98,6 +98,7 @@ impl World {
 
     /// Write a key for `session`'s account under its default name.
     fn key_file(&self, session: &SessionConfig, passphrase: Option<&Secret>) -> String {
+        let passphrase = passphrase.map(|p| p.as_str());
         let key = keys::generate(KeyKind::Ed25519, passphrase, "test").unwrap();
         keys::write(&self.ssh_dir(), &self.account(session), &key).unwrap();
         self.default_path(session)
@@ -337,8 +338,7 @@ async fn a_failed_try_to_add_the_key_can_be_repeated() {
     let world = World::fresh().await;
     let session = world.session("web", |_| {});
     let right = world.password.lock().unwrap().clone();
-    let wrong = String::from_utf8(generate_passphrase().to_vec()).unwrap();
-    *world.password.lock().unwrap() = Some(wrong);
+    *world.password.lock().unwrap() = Some(generate_passphrase().to_string());
     let setup = world.setup(&session);
     let failed = |outcome: Outcome, reason: &str| match outcome {
         Outcome::AddByHand(Some(why)) => assert!(why.contains(reason), "{why}"),
@@ -526,12 +526,13 @@ async fn the_key_that_is_switched_to_has_its_passphrase_saved() {
     first.start(by_hand(new_key(Protection::Generated))).await;
     second.start(by_hand(new_key(Protection::Generated))).await;
     let file = world.file(&first.key().unwrap().1);
-    assert!(unlock(&file, world.saved(&session).as_ref()).is_err());
+    let opens = || unlock(&file, world.saved(&session).as_ref().map(|p| p.as_str())).is_ok();
+    assert!(!opens());
     let outcome = first.switch_unproven().await;
     assert_eq!(outcome, Outcome::SwitchedUnproven);
     let row = world.row(session.id);
     assert_eq!(world.file(row.key_path.as_ref().unwrap()), file);
-    assert!(unlock(&file, world.saved(&session).as_ref()).is_ok());
+    assert!(opens());
 
     // One that is not to be saved is not saved over the other one either.
     let session = world.session("db", |s| s.username = Some("db".into()));
@@ -668,6 +669,25 @@ async fn a_jumped_session_is_set_up_through_its_jump_host() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_jump_host_that_cannot_be_used_is_named_as_the_cause() {
+    let world = World::fresh().await;
+    let own = world.session("own", |s| s.username = Some("jump".into()));
+    let unknown = world.file(&world.key_file(&own, None));
+    let bastion = world.session("bastion", |s| {
+        s.auth_method = Some(AuthMethod::Key);
+        s.key_path = Some(unknown.display().to_string());
+    });
+    let session = world.session("web", |s| s.jump_session_id = Some(bastion.id));
+    let setup = world.setup(&session);
+    setup.start(by_hand(new_key(Protection::None))).await;
+    let Outcome::Unproven { reason, hint } = setup.prove().await else {
+        panic!("the jump host does not know its key");
+    };
+    assert!(reason.contains("jump host"), "{reason}");
+    assert_eq!(hint, None, "the server never saw the key");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_saved_password_goes_only_when_told_to() {
     let world = World::fresh().await;
     let session = world.session("web", |_| {});
@@ -697,19 +717,20 @@ async fn only_ssh_sessions_without_a_usable_key_are_set_up() {
 
     let home = Some(world.home.path());
     let path = world.key_file(&session, None);
-    let with = |method, path: Option<&str>| {
+    let with = async |method, path: Option<&str>| {
         let session = SessionConfig {
             auth_method: Some(method),
             key_path: path.map(str::to_string),
             ..session.clone()
         };
-        key_in_use(&session, home)
+        key_in_use(&session, home).await
     };
-    assert_eq!(with(AuthMethod::Key, Some(&path)), Some(path.clone()));
-    assert_eq!(with(AuthMethod::Password, Some(&path)), None);
-    assert_eq!(with(AuthMethod::Key, None), None);
-    assert_eq!(with(AuthMethod::Key, Some("~/.ssh/gone")), None);
-    assert_eq!(with(AuthMethod::Key, Some(&format!("{path}.pub"))), None);
+    let (key, public) = (AuthMethod::Key, format!("{path}.pub"));
+    assert_eq!(with(key.clone(), Some(&path)).await, Some(path.clone()));
+    assert_eq!(with(AuthMethod::Password, Some(&path)).await, None);
+    assert_eq!(with(key.clone(), None).await, None);
+    assert_eq!(with(key.clone(), Some("~/.ssh/gone")).await, None);
+    assert_eq!(with(key, Some(&public)).await, None);
 }
 
 fn found(keyring: bool, existing: Option<bool>) -> Found {
@@ -754,7 +775,7 @@ fn the_form_waits_for_a_passphrase_where_one_is_needed() {
     assert_eq!(form.check(&locked), (true, ""));
     assert!(matches!(
         form.plan(&locked).key,
-        KeyChoice::Existing { typed: Some((given, true)), .. } if given.as_slice() == b"a"
+        KeyChoice::Existing { typed: Some((given, true)), .. } if given.as_str() == "a"
     ));
 
     let mut form = Form::first(&none);

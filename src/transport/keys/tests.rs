@@ -18,7 +18,7 @@ fn web() -> Account {
     account("deploy", "web.example.com", 22)
 }
 
-fn ed25519(passphrase: Option<&Zeroizing<Vec<u8>>>) -> NewKey {
+fn ed25519(passphrase: Option<&str>) -> NewKey {
     generate(KeyKind::Ed25519, passphrase, "wayterm@desk").unwrap()
 }
 
@@ -80,8 +80,7 @@ fn a_key_with_a_passphrase_opens_with_that_one_only() {
     let key = ed25519(Some(&passphrase));
     let path = write(dir.path(), &web(), &key).unwrap();
 
-    let text = std::str::from_utf8(&passphrase).unwrap();
-    let loaded = load_secret_key(&path, Some(text)).unwrap();
+    let loaded = load_secret_key(&path, Some(&passphrase)).unwrap();
     assert_eq!(loaded.public_key(), key.public());
     assert!(matches!(
         load_secret_key(&path, None),
@@ -90,20 +89,16 @@ fn a_key_with_a_passphrase_opens_with_that_one_only() {
     assert!(load_secret_key(&path, Some("wrong")).is_err());
 
     assert_eq!(&unlock(&path, Some(&passphrase)).unwrap(), key.public());
-    for wrong in [&b"wrong"[..], b"", b"\xff"] {
-        let wrong = Zeroizing::new(wrong.to_vec());
-        assert!(matches!(unlock(&path, Some(&wrong)), Err(KeyError::Locked)));
+    for wrong in ["wrong", ""] {
+        assert!(matches!(unlock(&path, Some(wrong)), Err(KeyError::Locked)));
     }
     assert!(matches!(unlock(&path, None), Err(KeyError::Locked)));
 }
 
 #[test]
-fn a_passphrase_a_connect_could_not_use_is_refused() {
-    for bad in [&b""[..], b"\xff\xfe"] {
-        let bad = Zeroizing::new(bad.to_vec());
-        let result = generate(KeyKind::Ed25519, Some(&bad), "c");
-        assert!(matches!(result, Err(KeyError::BadPassphrase)));
-    }
+fn an_empty_passphrase_is_refused() {
+    let result = generate(KeyKind::Ed25519, Some(""), "c");
+    assert!(matches!(result, Err(KeyError::EmptyPassphrase)));
 }
 
 #[test]
@@ -142,7 +137,7 @@ fn an_rsa_key_is_written_under_a_name_of_its_own() {
 fn openssh_reads_the_files() {
     let dir = tempdir().unwrap();
     let passphrase = generate_passphrase();
-    let text = std::str::from_utf8(&passphrase).unwrap();
+    let text = passphrase.as_str();
     for (key, given) in [(ed25519(None), ""), (ed25519(Some(&passphrase)), text)] {
         let path = write(dir.path(), &web(), &key).unwrap();
         let Some(line) = ssh_keygen(&["-y", "-P", given, "-f"], &path) else {
@@ -316,24 +311,20 @@ fn the_longest_name_fits_a_file_system() {
 fn generated_passphrases_are_32_random_characters() {
     let (one, other) = (generate_passphrase(), generate_passphrase());
     assert_eq!(one.len(), 32);
-    assert!(one.iter().all(|c| matches!(c, b'a'..=b'z' | b'2'..=b'7')));
+    assert!(one.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')));
     assert_ne!(one, other);
 }
 
 #[test]
 fn debug_output_and_errors_hold_no_secret() {
     let passphrase = generate_passphrase();
-    let text = std::str::from_utf8(&passphrase).unwrap();
+    let text = passphrase.as_str();
     let dir = tempdir().unwrap();
     let key = ed25519(Some(&passphrase));
     let debug = format!("{key:?}");
     assert_eq!(debug, "NewKey { kind: Ed25519, encrypted: true, .. }");
     let path = write(dir.path(), &web(), &key).unwrap();
-    let error = unlock(
-        &path,
-        Some(&Zeroizing::new(format!("{text}x").into_bytes())),
-    )
-    .unwrap_err();
+    let error = unlock(&path, Some(&format!("{text}x"))).unwrap_err();
     assert!(!format!("{error:?} {error}").contains(text));
 }
 
@@ -357,7 +348,10 @@ fn the_public_line_is_one_line_whatever_the_comment() {
     let line = public_line(&key);
     assert_eq!(line, format!("ssh-ed25519 {blob} a_ssh-rsa AAAA ______ b_"));
     key.set_comment("");
-    assert_eq!(public_line(&key), format!("ssh-ed25519 {blob}"));
+    let bare = format!("ssh-ed25519 {blob}");
+    assert_eq!(public_line(&key), bare);
+    key.set_comment("x".repeat(5000));
+    assert_eq!(public_line(&key).len(), bare.len() + 1 + MAX_COMMENT);
 }
 
 #[test]
@@ -434,7 +428,7 @@ fn an_encrypted_pem_key_shows_the_public_key_beside_it() {
     let passphrase = generate_passphrase();
     let path = dir.path().join("pem");
     let mut pem = Vec::new();
-    encode_pkcs8_pem_encrypted(&key.private, &passphrase, 1000, &mut pem).unwrap();
+    encode_pkcs8_pem_encrypted(&key.private, passphrase.as_bytes(), 1000, &mut pem).unwrap();
     std::fs::write(&path, &pem).unwrap();
     assert_eq!(key_at(&path), (true, None));
     assert!(matches!(unlock(&path, None), Err(KeyError::Locked)));

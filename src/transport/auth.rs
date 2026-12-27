@@ -90,6 +90,10 @@ impl fmt::Debug for AuthConfig<'_> {
     }
 }
 
+/// How a chain's failure reason starts when the server turned the session's
+/// key down. A note about RSA signatures may follow.
+pub(crate) const KEY_REJECTED: &str = "publickey: server rejected key";
+
 /// Run the chain (doc 04 §Authentication). Failure reasons name the method and never
 /// contain a credential.
 ///
@@ -115,8 +119,8 @@ pub async fn authenticate_chain(
 
     if let Some(key_path) = &config.key_path {
         match try_key_auth(handle, username, key_path, config.key_passphrase.as_ref()).await {
-            Ok(true) => return Ok(AuthOutcome::Success),
-            Ok(false) => last_reason = "publickey: server rejected key".into(),
+            Ok(KeyAnswer::Accepted) => return Ok(AuthOutcome::Success),
+            Ok(KeyAnswer::Rejected(note)) => last_reason = format!("{KEY_REJECTED}{note}"),
             Err(reason) => last_reason = format!("publickey: {reason}"),
         }
     } else {
@@ -249,12 +253,18 @@ async fn try_agent_auth(
     Err(format!("no identity accepted by server{}", offers.note))
 }
 
+enum KeyAnswer {
+    Accepted,
+    /// With [`Offers::note`].
+    Rejected(&'static str),
+}
+
 async fn try_key_auth(
     handle: &mut Handle<AppClientHandler>,
     username: &str,
     key_path: &str,
     passphrase: Option<&Zeroizing<Vec<u8>>>,
-) -> Result<bool, String> {
+) -> Result<KeyAnswer, String> {
     let passphrase = passphrase.map(|p| Zeroizing::new(String::from_utf8_lossy(p).into_owned()));
     let key = load_secret_key(
         Path::new(key_path),
@@ -267,7 +277,7 @@ async fn try_key_auth(
     }
     for (key, hash_alg) in offers.attempts {
         match offer_key(handle, username, key, hash_alg).await? {
-            AuthResult::Success => return Ok(true),
+            AuthResult::Success => return Ok(KeyAnswer::Accepted),
             AuthResult::Failure {
                 partial_success: true,
                 ..
@@ -278,10 +288,7 @@ async fn try_key_auth(
             AuthResult::Failure { .. } => {}
         }
     }
-    if offers.note.is_empty() {
-        return Ok(false);
-    }
-    Err(format!("server rejected key{}", offers.note))
+    Ok(KeyAnswer::Rejected(offers.note))
 }
 
 async fn offer_key(
