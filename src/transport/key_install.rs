@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use russh::keys::{PublicKey, load_secret_key};
+use russh::keys::PublicKey;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -14,6 +14,7 @@ use crate::transport::connection::{AuthMethod, SshConnection};
 use crate::transport::credentials::CredentialManager;
 use crate::transport::hostkey::HostKeyVerifier;
 use crate::transport::jump::{dial_with_jump, hop_params};
+use crate::transport::keys::{KeyError, unlock};
 use crate::transport::remote_script::run_script;
 use crate::transport::supervisor::{ConnectionSupervisor, HopAuth, Keepalive, dial_direct};
 use crate::transport::types::TransportError;
@@ -206,18 +207,17 @@ async fn check_key_opens(
 }
 
 fn key_opens(path: &Path, passphrase: Option<Zeroizing<String>>) -> Result<(), String> {
-    use russh::keys::Error::KeyIsEncrypted;
-
-    let given = passphrase.as_ref().map(|p| p.as_str());
-    let Err(err) = load_secret_key(path, given) else {
-        return Ok(());
-    };
-    let encrypted = matches!(load_secret_key(path, None), Err(KeyIsEncrypted));
-    Err(match (encrypted, given) {
-        (true, None) => "the key file is encrypted and no passphrase was given".into(),
-        (true, Some(_)) => "the passphrase does not open the key file".into(),
-        (false, _) => format!("cannot use the key file {}: {err}", path.display()),
-    })
+    let given = passphrase.map(|p| Zeroizing::new(p.as_bytes().to_vec()));
+    match unlock(path, given.as_ref()) {
+        Ok(_) => Ok(()),
+        Err(KeyError::Locked) if given.is_none() => {
+            Err("the key file is encrypted and no passphrase was given".into())
+        }
+        Err(KeyError::Locked) => Err("the passphrase does not open the key file".into()),
+        // It names the path itself.
+        Err(err @ KeyError::Io { .. }) => Err(format!("cannot use the key file {err}")),
+        Err(err) => Err(format!("cannot use the key file {}: {err}", path.display())),
+    }
 }
 
 #[cfg(test)]

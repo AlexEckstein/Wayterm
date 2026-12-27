@@ -8,8 +8,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use russh::keys::PrivateKey;
 use russh::keys::ssh_key::private::Ed25519Keypair;
+use russh::keys::{PrivateKey, encode_pkcs8_pem_encrypted};
 use tempfile::TempDir;
 
 use super::*;
@@ -413,4 +413,23 @@ fn only_a_whole_marked_line_is_a_result() {
     // A device that echoes what it is sent.
     let script = install_script(&random_key("x")).unwrap();
     assert_eq!(parsed(&script), None);
+}
+
+/// PKCS#8, one of the encrypted forms that are not OpenSSH's.
+#[test]
+fn an_encrypted_pem_key_is_reported_as_locked_not_as_unusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("key");
+    let passphrase = String::from_utf8(crate::transport::keys::generate_passphrase().to_vec());
+    let passphrase = Zeroizing::new(passphrase.unwrap());
+    let mut pem = Vec::new();
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+    encode_pkcs8_pem_encrypted(&key, passphrase.as_bytes(), 1000, &mut pem).unwrap();
+    fs::write(&path, pem).unwrap();
+
+    let missing = key_opens(&path, None).unwrap_err();
+    assert!(missing.contains("no passphrase was given"), "{missing}");
+    let wrong = key_opens(&path, Some(Zeroizing::new("other".into()))).unwrap_err();
+    assert!(wrong.contains("does not open the key"), "{wrong}");
+    assert_eq!(key_opens(&path, Some(passphrase)), Ok(()));
 }
