@@ -85,7 +85,7 @@ impl KeyFileField {
     }
 
     /// Call `f` with what is at the path each time that has been found out,
-    /// and with `None` once no file is chosen.
+    /// and with `None` while it is not known or no file is chosen.
     pub(in crate::ui) fn connect_checked(&self, f: impl Fn(Option<&KeyFile>) + 'static) {
         self.check.on_checked.replace(Some(Box::new(f)));
     }
@@ -107,6 +107,7 @@ impl Check {
             pending.abort();
         }
         self.status.set_text("");
+        self.tell(None);
         let path = Some(path)
             .filter(|path| !path.is_empty())
             .map(|path| PathBuf::from(expand_tilde(path, self.home.as_deref())));
@@ -143,6 +144,10 @@ impl Check {
         };
         self.status.add_css_class(class);
         self.status.remove_css_class(other);
+        self.tell(file);
+    }
+
+    fn tell(&self, file: Option<&KeyFile>) {
         if let Some(on_checked) = self.on_checked.borrow().as_ref() {
             on_checked(file);
         }

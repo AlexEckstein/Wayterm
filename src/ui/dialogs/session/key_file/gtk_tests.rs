@@ -78,11 +78,11 @@ pub(in crate::ui) fn a_stale_answer_is_dropped() {
         .expect("runtime");
     let _guard = runtime.enter();
     let field = KeyFileField::with_home(Some(home.path().into()));
-    let answers: Rc<RefCell<Vec<bool>>> = Rc::default();
+    let answers: Rc<RefCell<Vec<Option<bool>>>> = Rc::default();
     let seen = Rc::clone(&answers);
     field.connect_checked(move |file| {
-        seen.borrow_mut()
-            .push(matches!(file, Some(KeyFile::Key { .. })))
+        let is_key = file.map(|file| matches!(file, KeyFile::Key { .. }));
+        seen.borrow_mut().push(is_key);
     });
 
     // Every look waits behind this one.
@@ -92,11 +92,12 @@ pub(in crate::ui) fn a_stale_answer_is_dropped() {
     run_loop_for(SETTLE * 2);
     field.set_path(path.to_str().unwrap());
     run_loop_for(SETTLE * 2);
-    assert!(answers.borrow().is_empty());
+    assert!(answers.borrow().iter().all(Option::is_none));
+    answers.borrow_mut().clear();
     drop(release);
     wait_until("the answer arrives", || !answers.borrow().is_empty());
     run_loop_for(SETTLE);
-    assert_eq!(*answers.borrow(), [true]);
+    assert_eq!(*answers.borrow(), [Some(true)]);
     assert!(blocker.is_finished());
 }
 
@@ -125,7 +126,7 @@ pub(in crate::ui) fn the_dialog_shows_and_keeps_the_key_file() {
     assert!(passphrase.is_sensitive());
     wait_until("no passphrase is needed", || !passphrase.is_sensitive());
     w.key_file.set_path("/nonexistent-wayterm-key");
-    wait_until("one may be needed", || passphrase.is_sensitive());
+    assert!(passphrase.is_sensitive(), "one may be needed");
     assert_eq!(saved().as_deref(), Some("/nonexistent-wayterm-key"));
 
     passphrase.set_text("typed");

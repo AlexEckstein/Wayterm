@@ -16,12 +16,16 @@ use super::*;
 
 const SHELLS: [&[&str]; 4] = [&["sh"], &["dash"], &["busybox", "sh"], &["bash", "--posix"]];
 
-fn random_key(comment: &str) -> PublicKey {
+fn random_private_key() -> PrivateKey {
     let mut seed = [0u8; 32];
     fs::File::open("/dev/urandom")
         .and_then(|mut urandom| urandom.read_exact(&mut seed))
         .expect("read /dev/urandom");
-    let key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+    PrivateKey::from(Ed25519Keypair::from_seed(&seed))
+}
+
+fn random_key(comment: &str) -> PublicKey {
+    let key = random_private_key();
     PublicKey::new(key.public_key().key_data().clone(), comment)
 }
 
@@ -423,7 +427,7 @@ fn an_encrypted_pem_key_is_reported_as_locked_not_as_unusable() {
     let passphrase = String::from_utf8(crate::transport::keys::generate_passphrase().to_vec());
     let passphrase = Zeroizing::new(passphrase.unwrap());
     let mut pem = Vec::new();
-    let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+    let key = random_private_key();
     encode_pkcs8_pem_encrypted(&key, passphrase.as_bytes(), 1000, &mut pem).unwrap();
     fs::write(&path, pem).unwrap();
 

@@ -97,14 +97,16 @@ impl Form {
         }
     }
 
-    /// The warning about the passphrase a new key replaces.
+    /// The warning about the saved passphrase that the choices replace.
     pub(super) fn at_stake(&self, found: &Found) -> Option<String> {
-        let replaces = match self.protect {
-            Protect::Generated => true,
-            Protect::Typed => self.save_typed,
-            Protect::None => false,
+        let replaces = match (self.existing(found), self.protect) {
+            (Some(existing), _) if existing.ask => self.save_existing,
+            (Some(existing), _) => existing.copies,
+            (None, Protect::Generated) => true,
+            (None, Protect::Typed) => self.save_typed,
+            (None, Protect::None) => false,
         };
-        if self.existing(found).is_some() || !replaces {
+        if !replaces {
             return None;
         }
         Some(match found.at_stake.as_ref()? {

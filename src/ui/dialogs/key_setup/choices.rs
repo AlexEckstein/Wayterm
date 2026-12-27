@@ -141,7 +141,6 @@ impl Choices {
             typed_rows.upcast_ref(),
             unprotected.upcast_ref(),
             warning.upcast_ref(),
-            at_stake.upcast_ref(),
         ] {
             new_rows.append(row);
         }
@@ -152,6 +151,7 @@ impl Choices {
             existing_rows.upcast_ref(),
             new.upcast_ref(),
             new_rows.upcast_ref(),
+            at_stake.upcast_ref(),
             gtk4::Separator::new(gtk4::Orientation::Horizontal).upcast_ref(),
             by_hand.upcast_ref(),
         ] {
@@ -207,6 +207,7 @@ impl Choices {
             &self.typed,
             &self.unprotected,
             &self.save_typed,
+            &self.save_existing,
         ] {
             let changed = changed.clone();
             check.connect_toggled(move |_| changed());

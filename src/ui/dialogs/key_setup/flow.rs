@@ -22,7 +22,7 @@ use crate::store::SessionStore;
 use crate::store::model::{AuthMethod, SessionConfig, SessionType, collapse_tilde, expand_tilde};
 use crate::transport::connection::SshConnection;
 use crate::transport::credentials::KeyringSource;
-use crate::transport::key_install::{self, ProofJump};
+use crate::transport::key_install::{self, InstallError, ProofJump};
 use crate::transport::keys::{self, Account, ExistingKey, KeyError, KeyFile, KeyKind};
 use crate::transport::supervisor::{ConnectionSupervisor, HopAuth};
 use crate::transport::types::TransportError;
@@ -103,6 +103,8 @@ pub(super) struct Existing {
     pub(super) key: ExistingKey,
     /// Nothing saved opens it.
     pub(super) ask: bool,
+    /// Using it saves another session's passphrase for this one.
+    pub(super) copies: bool,
 }
 
 /// What the first page is built from.
@@ -110,7 +112,7 @@ pub(super) struct Existing {
 pub(super) struct Found {
     pub(super) keyring: bool,
     pub(super) existing: Option<Existing>,
-    /// What saving a new passphrase would lock.
+    /// What saving another passphrase would lock.
     pub(super) at_stake: Option<AtStake>,
 }
 
@@ -150,9 +152,12 @@ pub(super) enum Outcome {
         hint: Option<&'static str>,
     },
     /// The key signs in, or was to be taken on trust, but the row is no
-    /// longer the one the setup started with.
+    /// longer the one the setup started with, or a connect would not find
+    /// the key's passphrase.
     NotSwitched(String),
     Switched,
+    /// On the user's word, so the next connect is the proof.
+    SwitchedUnproven,
     Cancelled,
 }
 
@@ -162,6 +167,8 @@ struct Ready {
     key: ExistingKey,
     public: PublicKey,
     passphrase: Option<Secret>,
+    /// The setup saved the passphrase for this session.
+    save: bool,
 }
 
 pub(super) struct Setup {
@@ -276,20 +283,20 @@ impl Setup {
     }
 
     /// Switch on the user's word that the server has the key.
-    pub(super) fn switch_unproven(&self) -> Outcome {
-        if self.cancelled() {
-            return Outcome::Cancelled;
-        }
-        let outcome = self.switch();
+    pub(super) async fn switch_unproven(&self) -> Outcome {
+        let outcome = match self.switch().await {
+            Outcome::Switched => Outcome::SwitchedUnproven,
+            other => other,
+        };
         self.finished(outcome)
     }
 
     fn finished(&self, outcome: Outcome) -> Outcome {
         self.work.report.send_replace(Step::Idle);
-        let outcome = if self.cancelled() && outcome != Outcome::Switched {
-            Outcome::Cancelled
-        } else {
-            outcome
+        let outcome = match outcome {
+            Outcome::Switched | Outcome::SwitchedUnproven => outcome,
+            _ if self.cancelled() => Outcome::Cancelled,
+            _ => outcome,
         };
         tracing::info!(session = self.session.id, ?outcome, "key setup");
         outcome
@@ -352,9 +359,15 @@ impl Setup {
         match installed {
             Ok((conn, installed)) => {
                 self.conn.replace(Some(conn));
-                installed
-                    .map(|_| ())
-                    .map_err(|err| by_hand(format!("The key was not installed: {err}.")))
+                installed.map(|_| ()).map_err(|err| {
+                    by_hand(match err {
+                        InstallError::Unconfirmed(_) => format!(
+                            "The key may be on the server already, but that was not confirmed: \
+                             {err}. Verify shows whether it is."
+                        ),
+                        _ => format!("The key was not installed: {err}."),
+                    })
+                })
             }
             // The user cancelled a prompt, or the whole setup.
             Err(Failed::Dial(TransportError::Cancelled)) => Err(Outcome::Choose(None)),
@@ -390,8 +403,7 @@ impl Setup {
             })
             .await;
         match proven {
-            Ok(()) if self.cancelled() => Outcome::Cancelled,
-            Ok(()) => self.switch(),
+            Ok(()) => self.switch().await,
             Err(Failed::Dial(TransportError::Cancelled)) => Outcome::Unproven {
                 reason: "The sign-in to the jump host was cancelled.".into(),
                 hint: None,
@@ -435,12 +447,35 @@ impl Setup {
             .map_err(Failed::Dial)
     }
 
-    /// Point the row, as it is now, at the key.
-    fn switch(&self) -> Outcome {
+    /// Point the row, as it is now, at the key, if a connect finds the
+    /// passphrase of just this key: another window's setup of the same
+    /// session may have saved its own since.
+    async fn switch(&self) -> Outcome {
+        if self.cancelled() {
+            return Outcome::Cancelled;
+        }
         self.work.enter(Step::Switch);
-        let Some((_, path)) = self.key() else {
+        let Some(ready) = self.ready.borrow().clone() else {
             return Outcome::Choose(None);
         };
+        if let Some(passphrase) = ready.passphrase {
+            let passphrases = self.work.passphrases.clone();
+            let settle = move || {
+                let saved = passphrases.settle(&passphrase, ready.save)?;
+                saved.keep();
+                Ok(())
+            };
+            let settled = on_runtime_pool(settle).await;
+            if let Err(why) =
+                settled.unwrap_or_else(|| Err("The passphrase could not be checked.".into()))
+            {
+                return Outcome::NotSwitched(why);
+            }
+            if self.cancelled() {
+                return Outcome::Cancelled;
+            }
+        }
+        let path = ready.key.path;
         let mut row = match self.store.get_session(self.session.id) {
             Ok(row) => row,
             Err(rusqlite::Error::QueryReturnedNoRows) => {
@@ -540,22 +575,31 @@ impl Work {
         let keyring = self.passphrases.keyring().available();
         let home = self.home.as_deref();
         let existing = match in_hand {
-            Some(key) => Some(Existing { key, ask: false }),
+            Some(key) => Some(Existing {
+                key,
+                ask: false,
+                copies: false,
+            }),
             None => keys::find_existing(&self.account, others, &self.ssh_dir, home).map(|key| {
                 let opened = self
                     .passphrases
                     .open(&key, Path::new(&self.file(&key.path)));
-                let ask = match opened {
-                    Ok(Opened::NotEncrypted(_) | Opened::Saved(..)) => false,
+                let (ask, copies) = match opened {
+                    Ok(Opened::NotEncrypted(_) | Opened::Saved(..)) => (false, false),
                     // It has to be saved for this session too.
-                    Ok(Opened::SavedForOther(..)) => !keyring,
+                    Ok(Opened::SavedForOther(..)) => (!keyring, keyring),
                     // Any other error shows once the key is chosen.
-                    Err(err) => matches!(err, KeyError::Locked),
+                    Err(err) => (matches!(err, KeyError::Locked), false),
                 };
-                Existing { key, ask }
+                Existing { key, ask, copies }
             }),
         };
+        let own_files: Vec<String> = keys::own_files(&self.account, &self.ssh_dir)
+            .iter()
+            .map(|file| collapse_tilde(file, home))
+            .collect();
         let paths = existing.iter().map(|existing| existing.key.path.as_str());
+        let paths = paths.chain(own_files.iter().map(String::as_str));
         let own_path = self.key_path.as_deref();
         Found {
             keyring,
@@ -605,6 +649,7 @@ impl Work {
             },
             public: key.public().clone(),
             passphrase,
+            save,
         })
     }
 
@@ -630,6 +675,7 @@ impl Work {
             key,
             public,
             passphrase,
+            save,
         })
     }
 

@@ -330,6 +330,7 @@ fn spawn_state_drain(
                 TransportEvent::StateChanged(state) => {
                     if state == TransportState::Connected {
                         settle_redial(&page, Ok(()));
+                        super::state(&page).newly_opened.set(false);
                     }
                     resilience::set_tab_state(tab_id, state.clone());
                     publish_status(&page, state, &host, port);

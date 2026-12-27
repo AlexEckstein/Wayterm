@@ -40,6 +40,9 @@ pub enum InstallError {
     NoShell,
     #[error("{0}")]
     Failed(String),
+    /// The script may have run: no answer came back.
+    #[error("{0}")]
+    Unconfirmed(String),
 }
 
 impl InstallError {
@@ -61,13 +64,15 @@ pub async fn install_within(
 ) -> Result<Installed, InstallError> {
     let script = install_script(key)?;
     let result = match tokio::time::timeout(limit, run_script(conn, &script, MAX_OUTPUT)).await {
-        Err(_) => Err(InstallError::Failed(format!(
+        Err(_) => Err(InstallError::Unconfirmed(format!(
             "the server did not answer within {} s",
             limit.as_secs()
         ))),
         Ok(output) => match output.as_deref().and_then(parse_result) {
             Some(result) => result,
-            None if conn.is_closed() => Err(InstallError::failed("the connection was lost")),
+            None if conn.is_closed() => {
+                Err(InstallError::Unconfirmed("the connection was lost".into()))
+            }
             None => Err(InstallError::NoShell),
         },
     };
@@ -75,7 +80,7 @@ pub async fn install_within(
     match &result {
         Ok(installed) => tracing::info!(host = %host, port, ?installed, "public key installed"),
         Err(err) => {
-            tracing::warn!(host = %host, port, error = %err, "public key not installed");
+            tracing::warn!(host = %host, port, error = %err, "public key install failed");
         }
     }
     result

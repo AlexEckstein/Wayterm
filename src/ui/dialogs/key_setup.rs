@@ -343,10 +343,13 @@ impl Dialog {
             "Switch",
             move || {
                 with(&dialog, |dialog| {
-                    let outcome = dialog.setup.switch_unproven();
+                    let [_, switch] = proof_steps();
+                    dialog.show_progress(vec![switch]);
                     let dialog = dialog.clone();
-                    glib::MainContext::default()
-                        .spawn_local(async move { dialog.show(outcome).await });
+                    glib::MainContext::default().spawn_local(async move {
+                        let outcome = dialog.setup.switch_unproven().await;
+                        dialog.show(outcome).await;
+                    });
                 });
             },
         );
@@ -396,14 +399,12 @@ impl Dialog {
     }
 
     async fn show(self: &Rc<Self>, outcome: Outcome) {
-        if outcome == Outcome::Switched {
+        if matches!(outcome, Outcome::Switched | Outcome::SwitchedUnproven) {
             (self.switched)();
         }
         let name = &self.setup.session().name;
         let (line, path) = self.setup.key().unwrap_or_default();
-        let stays = format!(
-            "The session is unchanged. The key stays in {path}, and the next setup offers it."
-        );
+        let stays = format!("The session is unchanged. The key stays in {path}.");
         let trust = self.by_hand.get();
         let failed_to_add = matches!(outcome, Outcome::AddByHand(Some(_)));
         let page = match outcome {
@@ -423,7 +424,7 @@ impl Dialog {
                 self.report.asked_by_hand.set(true);
                 Page {
                     title: match why {
-                        Some(_) => "The key could not be added".into(),
+                        Some(_) => "The key setup is not finished".into(),
                         None => "Add the key to the server".into(),
                     },
                     text: self.where_it_goes(why.is_some()),
@@ -445,7 +446,7 @@ impl Dialog {
             Outcome::NotSwitched(why) => Page {
                 title: "The session was not switched".into(),
                 reason: Some(why),
-                text: format!("The key stays in {path}, and the next setup offers it."),
+                text: format!("The key stays in {path}."),
                 ..Page::default()
             },
             Outcome::Switched => {
@@ -458,6 +459,19 @@ impl Dialog {
                          connection."
                     ),
                     forget: self.setup.password_saved().await,
+                    ..Page::default()
+                }
+            }
+            // The saved password stays: it may be needed yet.
+            Outcome::SwitchedUnproven => {
+                self.report.asked_by_hand.set(false);
+                Page {
+                    title: format!("“{name}” is set to sign in with a key"),
+                    text: format!(
+                        "It uses {path}, which was not verified. The next connect will show \
+                         whether it works. If it does not, set the session's authentication \
+                         back to what it was."
+                    ),
                     ..Page::default()
                 }
             }

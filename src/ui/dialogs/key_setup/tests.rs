@@ -407,7 +407,7 @@ async fn a_failed_proof_changes_nothing_and_can_be_tried_again() {
     // A later setup of the same session picks the key up.
     let later = world.setup(&session);
     let existing = later.look().await.existing.expect("the key from before");
-    assert_eq!(existing.key.path, world.default_path(&session));
+    assert_eq!(existing.key.path, setup.key().unwrap().1);
     assert!(!existing.ask);
 
     world.server.refuses_keys.store(false, Ordering::SeqCst);
@@ -455,7 +455,7 @@ async fn a_cancel_ends_a_proof_that_the_server_never_answers() {
     let outcome = timeout(Duration::from_secs(20), run).await.expect("ends");
     assert_eq!(outcome, Outcome::Cancelled);
     assert_eq!(json(&world.row(session.id)), json(&session));
-    assert_eq!(setup.switch_unproven(), Outcome::Cancelled);
+    assert_eq!(setup.switch_unproven().await, Outcome::Cancelled);
     assert_eq!(json(&world.row(session.id)), json(&session));
 }
 
@@ -468,7 +468,7 @@ async fn a_key_added_by_hand_dials_nothing_and_may_be_taken_on_trust() {
     assert_eq!(outcome, Outcome::AddByHand(None));
     assert_eq!(world.dials(), 0);
     assert_eq!(json(&world.row(session.id)), json(&session));
-    assert_eq!(setup.switch_unproven(), Outcome::Switched);
+    assert_eq!(setup.switch_unproven().await, Outcome::SwitchedUnproven);
     let path = world.default_path(&session);
     assert_eq!(json(&world.row(session.id)), switched(&session, &path));
 }
@@ -494,9 +494,9 @@ async fn a_row_that_changed_meanwhile_is_switched_only_if_it_is_the_same_account
         change(&mut row);
         world.store.update_session(&row).unwrap();
 
-        let outcome = setup.switch_unproven();
+        let outcome = setup.switch_unproven().await;
         if same {
-            assert_eq!(outcome, Outcome::Switched, "change {index}");
+            assert_eq!(outcome, Outcome::SwitchedUnproven, "change {index}");
             let path = world.default_path(&session);
             assert_eq!(json(&world.row(session.id)), switched(&row, &path));
         } else {
@@ -510,10 +510,42 @@ async fn a_row_that_changed_meanwhile_is_switched_only_if_it_is_the_same_account
     let setup = world.setup(&session);
     setup.start(by_hand(new_key(Protection::None))).await;
     world.store.delete_session(session.id).unwrap();
-    let Outcome::NotSwitched(why) = setup.switch_unproven() else {
+    let Outcome::NotSwitched(why) = setup.switch_unproven().await else {
         panic!("the row is gone");
     };
     assert!(why.contains("deleted"), "{why}");
+}
+
+/// Two windows set the same session up; the later one saved its passphrase
+/// over the first one's and stopped there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_that_is_switched_to_has_its_passphrase_saved() {
+    let world = World::fresh().await;
+    let session = world.session("web", |_| {});
+    let (first, second) = (world.setup(&session), world.setup(&session));
+    first.start(by_hand(new_key(Protection::Generated))).await;
+    second.start(by_hand(new_key(Protection::Generated))).await;
+    let file = world.file(&first.key().unwrap().1);
+    assert!(unlock(&file, world.saved(&session).as_ref()).is_err());
+    let outcome = first.switch_unproven().await;
+    assert_eq!(outcome, Outcome::SwitchedUnproven);
+    let row = world.row(session.id);
+    assert_eq!(world.file(row.key_path.as_ref().unwrap()), file);
+    assert!(unlock(&file, world.saved(&session).as_ref()).is_ok());
+
+    // One that is not to be saved is not saved over the other one either.
+    let session = world.session("db", |s| s.username = Some("db".into()));
+    let setup = world.setup(&session);
+    let plan = new_key(typed(&generate_passphrase(), false));
+    setup.start(by_hand(plan)).await;
+    let other = generate_passphrase();
+    world.save(&session, KEY_PASSPHRASE, &other);
+    let Outcome::NotSwitched(why) = setup.switch_unproven().await else {
+        panic!("a connect could not open the key");
+    };
+    assert!(why.contains("Another passphrase"), "{why}");
+    assert_eq!(world.saved(&session), Some(other));
+    assert_eq!(json(&world.row(session.id)), json(&session));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -537,6 +569,7 @@ async fn another_sessions_key_comes_with_its_saved_passphrase() {
                 session: Some((other.id, "web as key".into())),
             },
             ask: false,
+            copies: true,
         }
     );
     let outcome = setup.start(use_key(&existing.key, None)).await;
@@ -688,6 +721,7 @@ fn found(keyring: bool, existing: Option<bool>) -> Found {
                 session: Some((7, "db".into())),
             },
             ask,
+            copies: false,
         }),
         at_stake: Some(AtStake::Opens("~/.ssh/k".into())),
     }
@@ -758,6 +792,19 @@ fn the_form_warns_only_about_a_passphrase_it_would_replace() {
     assert!(form.at_stake(&found).is_some());
     form.save_typed = false;
     assert_eq!(form.at_stake(&found), None);
+
+    let mut found = found;
+    let mut form = Form::first(&found);
+    let mut existing = |ask, copies| {
+        let existing = found.existing.as_mut().unwrap();
+        (existing.ask, existing.copies) = (ask, copies);
+        found.clone()
+    };
+    assert!(form.at_stake(&existing(false, true)).is_some(), "a copy");
+    let ask = existing(true, false);
+    assert!(form.at_stake(&ask).is_some(), "typed and saved");
+    form.save_existing = false;
+    assert_eq!(form.at_stake(&ask), None, "typed but not saved");
 }
 
 #[test]

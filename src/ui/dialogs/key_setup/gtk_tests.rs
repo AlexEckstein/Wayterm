@@ -222,7 +222,7 @@ pub(in crate::ui) fn a_failed_try_can_be_repeated() {
     shown.dialog.choices.go_on.emit_clicked();
     shown.until_reported();
     let report = &shown.dialog.report;
-    assert_eq!(shown.title(), "The key could not be added");
+    assert_eq!(shown.title(), "The key setup is not finished");
     assert!(report.key_rows.is_visible() && report.reason.is_visible());
     assert!(report.retry.is_visible() && !report.trust.is_visible());
     report.verify.emit_clicked();
@@ -246,6 +246,7 @@ pub(in crate::ui) fn a_key_may_be_taken_on_trust_and_keys_work_the_pages() {
     let _guard = runtime.enter();
     let world = runtime.block_on(World::new(FakeKeyring::default()));
     let session = world.session("web", |_| {});
+    world.save(&session, "password", &generate_passphrase());
     let shown = Shown::new(&world, &session);
     let (window, choices) = (&shown.dialog.window, &shown.dialog.choices);
     choices.by_hand.set_active(true);
@@ -275,7 +276,11 @@ pub(in crate::ui) fn a_key_may_be_taken_on_trust_and_keys_work_the_pages() {
         let key = (switches == 1).then_some(AuthMethod::Key);
         assert_eq!(world.row(session.id).auth_method, key);
     }
-    spin_until("the last page", || shown.title().contains("now signs in"));
+    spin_until("the last page", || {
+        shown.title().contains("is set to sign in")
+    });
+    let forget = &shown.dialog.report.forget;
+    assert!(!forget.is_visible(), "the password may be needed yet");
     assert_eq!(world.dials(), 0);
     assert!(!press(window, Key::a) && window.is_visible());
     assert!(press(window, Key::Escape) && !window.is_visible());
