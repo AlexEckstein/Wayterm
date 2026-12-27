@@ -571,10 +571,10 @@ offer after a password sign-in).
 
 **Reuse.** When the account already has a key, the dialog offers that one
 first: the key of another session with the same user, host and port, else
-the file under the default name. This is also how a setup that stopped
-half way is picked up again.
+the newest file under one of the account's names. This is also how a setup
+that stopped half way is picked up again.
 
-When the passphrase of a new key would replace a saved one that opens
+When the passphrase of the chosen key would replace a saved one that opens
 another key file of this account, or may open one that is not there, the
 first page says so.
 
@@ -593,8 +593,9 @@ key to `~/.ssh/authorized_keys`:
 - it ends an unterminated last line first, so the new key never joins it;
 - a key already there, whatever its options or comment, is not added again;
 - it runs `restorecon` where there is one;
-- it reports its result on a line of its own. No such line within 30 s, or
-  no shell at all, means that the key was not installed.
+- it reports its result on a line of its own. Without a shell there is none,
+  and the key was not installed. When 30 s pass or the connection is lost,
+  the key may be there, and the dialog says so.
 
 It changes nothing else: `sshd_config` is never touched, and the server goes
 on accepting passwords, which the last page says.
@@ -615,7 +616,9 @@ key: no agent, no password and no prompt. It checks the host key as the
 session does and goes through the same jump host. When it signs in, the row
 is read afresh and gets `auth_method` `key` and the `key_path`; nothing else
 in it changes. A row that was deleted meanwhile, or whose host, port,
-username or jump host changed, is not switched, and the dialog says so. A
+username or jump host changed, is not switched, and the dialog says so.
+Before the switch the key's passphrase is saved and looked up once more,
+since a setup of the same session in another window may have saved its own. A
 failure shows the reason, with **Verify again**, and changes nothing; the
 key files, the saved passphrase and a line already added on the server stay
 for the next try. When the server refused the key, a hint names the usual
@@ -626,7 +629,8 @@ session stays as it is.
 
 On the by-hand path, **Switch without verifying** is offered too, since that
 session may have no other way to sign in and the server may not exist yet;
-its first connect is then the proof.
+its first connect is then the proof. The last page says so and does not
+offer to forget the saved password.
 
 The saved password stays in the keyring as the way back, unless **Forget
 the saved password** is ticked on the last page. Tabs that are open keep

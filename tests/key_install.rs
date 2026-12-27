@@ -377,7 +377,7 @@ async fn a_server_without_a_shell_is_no_shell() {
 async fn a_lost_connection_is_not_a_missing_shell() {
     assert_eq!(
         install_on(Shell::HangsUp).await,
-        Err(InstallError::Failed("the connection was lost".into()))
+        Err(InstallError::Unconfirmed("the connection was lost".into()))
     );
 }
 
@@ -391,7 +391,7 @@ async fn a_silent_server_runs_into_the_time_limit() {
     let conn = pooled(&ConnectionSupervisor::new(), port).await;
     let key = common::host_key();
     let installed = install_within(&conn, key.public_key(), Duration::from_millis(200)).await;
-    let Err(InstallError::Failed(reason)) = installed else {
+    let Err(InstallError::Unconfirmed(reason)) = installed else {
         panic!("{installed:?}");
     };
     assert!(reason.contains("did not answer"), "{reason}");
