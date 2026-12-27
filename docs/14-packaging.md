@@ -186,7 +186,9 @@ Sandbox permissions: network, Wayland with X11 fallback (RDP embedding
 needs X11, doc 08 §Wayland), DRI, PulseAudio, the Secret Service
 (`org.freedesktop.secrets`), and the home directory (SSH keys and config,
 file transfers). Inside the sandbox the keyring source uses the portal
-(doc 05 §Keyring).
+(doc 05 §Keyring). The app's data is under
+`~/.var/app/com.alex_eckstein.wayterm/`, the diagnostics log in its
+`.local/state/wayterm/logs/` (doc 16).
 
 ## Release
 
@@ -275,7 +277,8 @@ A release goes out like this:
   libghostty-vt pin that differs from `build.rs`'s. Its sandbox access to
   SSH keys, the keyring and files is not verified, nor is handing a file
   opened from the SFTP sidebar to another application (doc 07 §Opening
-  files). It is not on Flathub.
+  files). A local shell tab runs the sandbox's shell, not the host's. The
+  sandbox does not let the app reach the tray. It is not on Flathub.
 - The AppImage, `.deb`, Arch package, RPM and Flatpak target x86_64 only.
 - The packages carry no signature of their own, so `apt`, `pacman` and
   `dnf` cannot check them; only the attestation shows where they came
