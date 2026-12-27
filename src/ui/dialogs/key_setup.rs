@@ -20,7 +20,7 @@ use crate::ui::main_window::SUPERVISOR_KEY;
 use crate::ui::settings::credentials::on_runtime_pool;
 use crate::ui::tabs::key_offer::KEY_SETUP_ACTION;
 use crate::ui::widgets::{
-    Modal, button_row, confirm, data, error_label, set_margins, wrapped_label,
+    Modal, button_row, close_on_escape, confirm, data, error_label, set_margins, wrapped_label,
 };
 
 mod choices;
@@ -207,17 +207,7 @@ impl Dialog {
             });
         });
 
-        // Plain GTK4 windows do not close on Escape.
-        let escape = gtk4::EventControllerKey::new();
-        let window = self.window.downgrade();
-        escape.connect_key_pressed(move |_, key, _, _| match window.upgrade() {
-            Some(window) if key == gtk4::gdk::Key::Escape => {
-                window.close();
-                glib::Propagation::Stop
-            }
-            _ => glib::Propagation::Proceed,
-        });
-        self.window.add_controller(escape);
+        close_on_escape(&self.window);
 
         // A check button would take Enter for itself.
         let enter = gtk4::EventControllerKey::new();

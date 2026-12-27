@@ -113,6 +113,20 @@ pub fn button_row(buttons: &[&gtk4::Button]) -> gtk4::Box {
     row
 }
 
+/// Close `window` on Escape, which plain GTK4 windows do not do.
+pub fn close_on_escape(window: &(impl IsA<gtk4::Window> + IsA<gtk4::Widget>)) {
+    let keys = gtk4::EventControllerKey::new();
+    let weak = window.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| match weak.upgrade() {
+        Some(window) if key == gtk4::gdk::Key::Escape => {
+            window.close();
+            glib::Propagation::Stop
+        }
+        _ => glib::Propagation::Proceed,
+    });
+    window.add_controller(keys);
+}
+
 /// A modal window built by the caller: buttons write their answer into
 /// `result` and close the window.
 pub struct Modal<T> {
@@ -189,18 +203,7 @@ pub fn prompt_text(parent: Option<&gtk4::Window>, title: &str, initial: &str) ->
     entry.set_text(initial);
     entry.set_activates_default(true);
     entry.set_hexpand(true);
-    // Plain GTK4 windows do not close on Escape.
-    let escape = gtk4::EventControllerKey::new();
-    let window = modal.window.clone();
-    escape.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk4::gdk::Key::Escape {
-            window.close();
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-    entry.add_controller(escape);
+    close_on_escape(&modal.window);
 
     let text = entry.clone();
     let buttons = ok_cancel_row(&modal, move || Some(text.text().to_string()));
@@ -306,17 +309,6 @@ pub fn confirm_with(
             on_accept();
         }
     });
-    // Plain GTK4 windows do not close on Escape.
-    let escape = gtk4::EventControllerKey::new();
-    let for_escape = window.clone();
-    escape.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk4::gdk::Key::Escape {
-            for_escape.close();
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-    window.add_controller(escape);
+    close_on_escape(&window);
     window
 }
