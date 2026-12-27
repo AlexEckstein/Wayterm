@@ -67,7 +67,13 @@ mod gtk_tests {
         super::dialogs::session::key_file_gtk_tests::the_line_follows_the_path();
         super::dialogs::session::key_file_gtk_tests::a_stale_answer_is_dropped();
         super::dialogs::session::key_file_gtk_tests::the_dialog_shows_and_keeps_the_key_file();
+        super::dialogs::key_setup::gtk_tests::a_session_is_switched_and_its_password_forgotten();
+        super::dialogs::key_setup::gtk_tests::without_a_keyring_the_choices_say_so();
+        super::dialogs::key_setup::gtk_tests::a_key_to_add_by_hand_is_shown_until_it_signs_in();
+        super::dialogs::key_setup::gtk_tests::cancelling_goes_back_and_closing_ends_the_setup();
+        super::dialogs::key_setup::gtk_tests::the_action_explains_a_refusal();
         super::dialogs::tunnels::gtk_tests::rows_status_and_toggle();
+        super::panels::session_tree::gtk_tests::the_menu_offers_key_login_where_it_can_be_set_up();
         super::panels::session_tree::gtk_tests::context_menu_is_reused_and_parented_cleanly();
         super::panels::session_tree::gtk_tests::rows_nest_expand_and_select();
         super::panels::session_tree::gtk_tests::moving_a_session_keeps_folders_open();

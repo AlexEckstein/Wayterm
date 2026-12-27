@@ -34,7 +34,7 @@ use form::{Protect, account_text};
 
 /// Characters a line of text may have before it wraps.
 const TEXT_WIDTH: i32 = 60;
-const WIDTH: i32 = 500;
+const WIDTH: i32 = 560;
 
 /// Add [`KEY_SETUP_ACTION`] to `window`; `switched` runs after a session
 /// changed.
@@ -136,12 +136,14 @@ struct Dialog {
 impl Dialog {
     fn new(setup: Setup, parent: Option<&gtk4::Window>, switched: Rc<dyn Fn()>) -> Rc<Self> {
         let window = Modal::<()>::new("Set Up Key Login", parent).window;
+        window.set_default_width(WIDTH);
         window.set_resizable(false);
         let choices = Choices::new(setup.session(), setup.account());
         let (progress, report) = (Progress::new(), Report::new());
         let stack = gtk4::Stack::new();
+        stack.set_hhomogeneous(false);
         stack.set_vhomogeneous(false);
-        stack.set_size_request(WIDTH, -1);
+
         set_margins(&stack, 18);
         for page in [&choices.root, &progress.root, &report.root] {
             stack.add_child(page);
@@ -224,6 +226,7 @@ impl Dialog {
         let dialog = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let found = dialog.setup.look().await;
+            drawn(&dialog.window).await;
             dialog.found.replace(found);
             dialog.choices.fill(&dialog.found.borrow());
         });
@@ -374,12 +377,14 @@ impl Dialog {
         };
         self.window.set_default_widget(Some(next));
         next.grab_focus();
+        // The label selects its text when the focus passes over it.
+        self.report.key.select_region(0, 0);
     }
 
     fn where_it_goes(&self) -> String {
         let account = self.setup.account();
         format!(
-            "Add this line to ~/.ssh/authorized_keys in the home directory of {} on {}, or \
+            "Add this as one line to ~/.ssh/authorized_keys in the home directory of {} on {}, or \
              paste it where your provider asks for a public key. The session changes only \
              once the key is verified.",
             account.user, account.host
@@ -416,6 +421,25 @@ fn with(dialog: &Weak<Dialog>, call: impl FnOnce(&Rc<Dialog>)) {
     }
 }
 
+/// Until `window` has been on screen for a frame: one that grows before that
+/// keeps its first size on X11.
+async fn drawn(window: &gtk4::ApplicationWindow) {
+    let (done, drawn) = tokio::sync::oneshot::channel();
+    let (done, frames) = (Cell::new(Some(done)), Cell::new(0));
+    window.add_tick_callback(move |_, _| {
+        frames.set(frames.get() + 1);
+        if frames.get() < 3 {
+            return glib::ControlFlow::Continue;
+        }
+        if let Some(done) = done.take() {
+            let _ = done.send(());
+        }
+        glib::ControlFlow::Break
+    });
+    // An error is a window that closed.
+    let _ = drawn.await;
+}
+
 /// The window closes, once: end the setup and let go of what was typed.
 fn closed(owner: &RefCell<Option<Rc<Dialog>>>) {
     let Some(dialog) = owner.take() else {
@@ -423,6 +447,7 @@ fn closed(owner: &RefCell<Option<Rc<Dialog>>>) {
     };
     dialog.setup.cancel();
     dialog.choices.clear_secrets();
+    dialog.window.set_default_widget(gtk4::Widget::NONE);
     gtk4::prelude::GtkWindowExt::set_focus(&dialog.window, gtk4::Widget::NONE);
     dialog.window.set_child(gtk4::Widget::NONE);
 }

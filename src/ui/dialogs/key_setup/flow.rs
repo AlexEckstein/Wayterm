@@ -31,9 +31,9 @@ use crate::ui::settings::credentials::{CredentialSettings, on_runtime_pool};
 use crate::ui::tabs::dial::{Dial, Hop, save_accepted_keys, spawn_dial};
 
 /// Under a proof the server refused, since it does not say why.
-pub(super) const REFUSED_HINT: &str = "The server does not say why it refuses a key. Often others \
-     may write to the home directory there, which “chmod go-w ~” on the server ends, or the \
-     server reads its keys from another file.";
+pub(super) const REFUSED_HINT: &str = "It does not say why. A common cause is a home directory there \
+     that others may write to: “chmod go-w ~” on the server ends that. The server may also read \
+     its keys from another file.";
 
 /// What the setup works with outside itself.
 #[derive(Clone)]
@@ -390,7 +390,10 @@ impl Setup {
                         if why.contains("server rejected key")
                 );
                 Outcome::Unproven {
-                    reason: format!("{err}."),
+                    reason: match refused {
+                        true => "The server refused the key.".into(),
+                        false => format!("{err}."),
+                    },
                     hint: refused.then_some(REFUSED_HINT),
                 }
             }

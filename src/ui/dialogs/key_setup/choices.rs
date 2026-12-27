@@ -70,8 +70,8 @@ impl Choices {
         let root = column(12);
         root.append(&titled(&format!("Key login for “{}”", session.name)));
         root.append(&page_label(&format!(
-            "Sign in to {} with a key instead of a password. The session changes only \
-             after the key has signed in.",
+            "Sign in to {} with a key of its own. The session changes only after the key \
+             has signed in.",
             account_text(account)
         )));
 

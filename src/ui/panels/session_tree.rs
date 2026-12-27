@@ -997,6 +997,52 @@ pub(in crate::ui) mod gtk_tests {
         window.destroy();
     }
 
+    pub(in crate::ui) fn the_menu_offers_key_login_where_it_can_be_set_up() {
+        use crate::store::model::{AuthMethod, SessionType};
+        use crate::transport::keys;
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = runtime.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let account = keys::Account {
+            user: "u".into(),
+            host: "h".into(),
+            port: 22,
+        };
+        let key = keys::generate(keys::KeyKind::Ed25519, None, "test").unwrap();
+        let key = keys::write(&dir.path().join("ssh"), &account, &key).unwrap();
+        let missing = dir.path().join("missing");
+        let with_key = |path: &std::path::Path| crate::store::model::SessionConfig {
+            auth_method: Some(AuthMethod::Key),
+            key_path: Some(path.display().to_string()),
+            ..Default::default()
+        };
+        for (session, offered) in [
+            (Default::default(), true),
+            (with_key(&missing), true),
+            (with_key(&key), false),
+            (
+                crate::store::model::SessionConfig {
+                    session_type: SessionType::VNC,
+                    ..Default::default()
+                },
+                false,
+            ),
+        ] {
+            let store = Rc::new(SessionStore::in_memory().unwrap());
+            let id = store.insert_session(&session).unwrap();
+            let tree = SessionTree::new(store, |_| {});
+            let menu = gio::Menu::new();
+            tree.offer_key_setup(id, &menu);
+            // The file is read elsewhere.
+            for _ in 0..100 {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(menu.n_items(), i32::from(offered), "{session:?}");
+        }
+    }
+
     /// Folders nest their contents, expand on demand, and selection maps
     /// back to the stored row; a refresh rebuilds the model.
     pub(in crate::ui) fn rows_nest_expand_and_select() {

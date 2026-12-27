@@ -347,7 +347,7 @@ async fn a_server_without_a_shell_is_finished_by_hand() {
     let Outcome::Unproven { reason, hint } = setup.prove().await else {
         panic!("the key is not there yet");
     };
-    assert!(reason.contains("rejected"), "{reason}");
+    assert!(reason.contains("refused"), "{reason}");
     assert_eq!(hint, Some(REFUSED_HINT));
 
     let (line, path) = setup.key().unwrap();
