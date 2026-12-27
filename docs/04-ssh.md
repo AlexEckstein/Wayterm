@@ -622,7 +622,9 @@ since a setup of the same session in another window may have saved its own. A
 failure shows the reason, with **Verify again**, and changes nothing; the
 key files, the saved passphrase and a line already added on the server stay
 for the next try. When the server refused the key, a hint names the usual
-causes: a home directory that others may write to, or another key file.
+causes: a home directory that others may write to, or another key file. A
+server that may only take RSA keys with SHA-1 signatures is named as such
+instead, and so is a jump host whose own sign-in fails.
 
 A server that wants a key **and** another factor fails the proof, so the
 session stays as it is.

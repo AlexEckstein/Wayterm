@@ -22,7 +22,7 @@ use crate::store::SessionStore;
 use crate::store::model::{AuthMethod, SessionConfig, SessionType, collapse_tilde, expand_tilde};
 use crate::transport::connection::SshConnection;
 use crate::transport::credentials::KeyringSource;
-use crate::transport::key_install::{self, InstallError, ProofJump};
+use crate::transport::key_install::{self, InstallError, ProofError, ProofJump};
 use crate::transport::keys::{self, Account, ExistingKey, KeyError, KeyFile, KeyKind};
 use crate::transport::supervisor::{ConnectionSupervisor, HopAuth};
 use crate::transport::types::TransportError;
@@ -30,7 +30,7 @@ use crate::ui::dialogs::session::collect_peer_sessions;
 use crate::ui::settings::credentials::{CredentialSettings, on_runtime_pool};
 use crate::ui::tabs::dial::{Dial, Hop, save_accepted_keys, spawn_dial};
 
-/// Under a proof the server refused, since it does not say why.
+/// Under a proof the server refused without a reason to be seen.
 pub(super) const REFUSED_HINT: &str = "It does not say why. A common cause is a home directory there \
      that others may write to: “chmod go-w ~” on the server ends that. The server may also read \
      its keys from another file.";
@@ -399,30 +399,25 @@ impl Setup {
                     passphrase.map(|p| Zeroizing::new(String::from_utf8_lossy(&p).into_owned()));
                 let verifier = auth.target.verifier.clone();
                 let target = &dial.target.session;
-                key_install::verify(target, &file, passphrase, verifier, jump).await
+                Ok(key_install::verify(target, &file, passphrase, verifier, jump).await)
             })
             .await;
-        match proven {
-            Ok(()) => self.switch().await,
-            Err(Failed::Dial(TransportError::Cancelled)) => Outcome::Unproven {
-                reason: "The sign-in to the jump host was cancelled.".into(),
-                hint: None,
-            },
-            Err(err) => {
-                let refused = matches!(
-                    &err,
-                    Failed::Dial(TransportError::AuthFailed(why))
-                        if why.contains("server rejected key")
-                );
-                Outcome::Unproven {
-                    reason: match refused {
-                        true => "The server refused the key.".into(),
-                        false => format!("{err}."),
-                    },
-                    hint: refused.then_some(REFUSED_HINT),
-                }
+        let (reason, hint) = match proven {
+            Ok(Ok(())) => return self.switch().await,
+            Ok(Err(ProofError::JumpHost(TransportError::Cancelled))) => {
+                ("The sign-in to the jump host was cancelled.".into(), None)
             }
-        }
+            Ok(Err(ProofError::JumpHost(err))) => {
+                (format!("The jump host could not be used: {err}."), None)
+            }
+            Ok(Err(ProofError::Refused(note))) => (
+                format!("The server refused the key{note}."),
+                note.is_empty().then_some(REFUSED_HINT),
+            ),
+            Ok(Err(ProofError::Other(err))) => (format!("{err}."), None),
+            Err(err) => (format!("{err}."), None),
+        };
+        Outcome::Unproven { reason, hint }
     }
 
     /// Run `call` as a tab runs its dial, and save the host keys the user

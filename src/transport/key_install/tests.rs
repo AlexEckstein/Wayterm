@@ -419,6 +419,18 @@ fn only_a_whole_marked_line_is_a_result() {
     assert_eq!(parsed(&script), None);
 }
 
+#[test]
+fn a_refused_key_keeps_the_note_that_explains_it() {
+    let refused = |reason: &str| match target_error(TransportError::AuthFailed(reason.into())) {
+        ProofError::Refused(note) => Some(note),
+        _ => None,
+    };
+    assert_eq!(refused(KEY_REJECTED).as_deref(), Some(""));
+    let noted = format!("{KEY_REJECTED}; no SHA-2");
+    assert_eq!(refused(&noted).as_deref(), Some("; no SHA-2"));
+    assert_eq!(refused("publickey: load key /k: gone"), None);
+}
+
 /// PKCS#8, one of the encrypted forms that are not OpenSSH's.
 #[test]
 fn an_encrypted_pem_key_is_reported_as_locked_not_as_unusable() {

@@ -18,9 +18,9 @@ use wayterm::transport::auth::{AuthConfig, AuthMethodKind, AuthOutcome, authenti
 use wayterm::transport::connection::{AuthMethod, SshConnection};
 use wayterm::transport::credentials::CredentialManager;
 use wayterm::transport::host_stats::{self, Sample, Wanted};
-use wayterm::transport::key_install::{Installed, install, verify};
+use wayterm::transport::key_install::{Installed, ProofError, install, verify};
 use wayterm::transport::ssh::SSHTransport;
-use wayterm::transport::types::{Transport, TransportError, TransportEvent, TransportState};
+use wayterm::transport::types::{Transport, TransportEvent, TransportState};
 
 fn ssh_transport(connection: Arc<SshConnection>) -> (SSHTransport, mpsc::Receiver<TransportEvent>) {
     let (tx, rx) = mpsc::channel(64);
@@ -772,10 +772,7 @@ async fn an_installed_key_signs_in_and_an_uninstalled_one_does_not() {
     let restore = format!("mv {backup} .ssh/authorized_keys && cat .ssh/authorized_keys");
     assert_eq!(run_remote(&connection, &restore).await, original);
 
-    assert!(
-        matches!(before, Err(TransportError::AuthFailed(_))),
-        "{before:?}"
-    );
+    assert!(matches!(before, Err(ProofError::Refused(_))), "{before:?}");
     assert_eq!(first, Ok(Installed::Added));
     assert_eq!(second, Ok(Installed::AlreadyThere));
     let line = key.public_key().to_openssh().unwrap();

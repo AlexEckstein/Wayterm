@@ -668,6 +668,25 @@ async fn a_jumped_session_is_set_up_through_its_jump_host() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_jump_host_that_cannot_be_used_is_named_as_the_cause() {
+    let world = World::fresh().await;
+    let own = world.session("own", |s| s.username = Some("jump".into()));
+    let unknown = world.file(&world.key_file(&own, None));
+    let bastion = world.session("bastion", |s| {
+        s.auth_method = Some(AuthMethod::Key);
+        s.key_path = Some(unknown.display().to_string());
+    });
+    let session = world.session("web", |s| s.jump_session_id = Some(bastion.id));
+    let setup = world.setup(&session);
+    setup.start(by_hand(new_key(Protection::None))).await;
+    let Outcome::Unproven { reason, hint } = setup.prove().await else {
+        panic!("the jump host does not know its key");
+    };
+    assert!(reason.contains("jump host"), "{reason}");
+    assert_eq!(hint, None, "the server never saw the key");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_saved_password_goes_only_when_told_to() {
     let world = World::fresh().await;
     let session = world.session("web", |_| {});

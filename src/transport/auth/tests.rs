@@ -1169,6 +1169,10 @@ async fn an_rsa_key_is_never_offered_with_sha1() {
         for (result, log) in sign_in_with_rsa(&key, rsa_server(&key, None, sig_algs)).await {
             let reason = failure(result);
             assert!(reason.contains(why), "{reason}");
+            if reason.starts_with("publickey") {
+                // Only a key that was offered can have been turned down.
+                assert_eq!(reason.starts_with(KEY_REJECTED), !offered.is_empty());
+            }
             assert_eq!(log, offered);
         }
     }

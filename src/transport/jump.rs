@@ -6,9 +6,9 @@
 //! style). Each hop authenticates on its own; host-key verification runs on
 //! the inner hop through the same [`AppClientHandler`] path, never skipped.
 //!
-//! [`dial_with_jump`] is the connect flow's entry: it resolves both hops
-//! from their rows, checks depth, dials the jump hop through the
-//! supervisor, and hands it to [`dial_via_jump`], which runs the target
+//! [`dial_with_jump`] is the connect flow's entry: [`dial_jump_host`]
+//! checks depth and dials the jump hop through the supervisor, and
+//! [`dial_target`] hands it to [`dial_via_jump`], which runs the target
 //! over the live jump connection (testable against one sshd). The inner
 //! connection is never pooled: the caller owns it outright.
 
@@ -107,16 +107,38 @@ pub async fn dial_with_jump(
     target_config: &SessionConfig,
     target_auth: &HopAuth,
 ) -> Result<Arc<SshConnection>, TransportError> {
+    let jump_conn = dial_jump_host(supervisor, jump_config, jump_auth, target_config).await?;
+    let inner = dial_target(&jump_conn, jump_config, target_config, target_auth).await?;
+    Ok(Arc::new(inner))
+}
+
+/// The first half of [`dial_with_jump`]: check the chain and dial the jump
+/// hop.
+pub(crate) async fn dial_jump_host(
+    supervisor: &ConnectionSupervisor,
+    jump_config: &SessionConfig,
+    jump_auth: &HopAuth,
+    target_config: &SessionConfig,
+) -> Result<Arc<SshConnection>, TransportError> {
     check_jump_chain(jump_config, target_config)?;
-    let jump = hop_params(jump_config)?;
-    let jump_conn = supervisor.get_or_connect(&jump, jump_auth).await?;
-    let target = hop_params(target_config)?;
+    supervisor
+        .get_or_connect(&hop_params(jump_config)?, jump_auth)
+        .await
+}
+
+/// The second half: dial the target over the jump hop's `jump_conn`.
+pub(crate) async fn dial_target(
+    jump_conn: &Arc<SshConnection>,
+    jump_config: &SessionConfig,
+    target_config: &SessionConfig,
+    target_auth: &HopAuth,
+) -> Result<SshConnection, TransportError> {
+    let (jump, target) = (hop_params(jump_config)?, hop_params(target_config)?);
     let ssh_w_fallback = target_config
         .ssh_options
         .as_ref()
         .is_some_and(|o| o.ssh_w_fallback);
-    let inner = dial_via_jump(&jump_conn, &jump, &target, target_auth, ssh_w_fallback).await?;
-    Ok(Arc::new(inner))
+    dial_via_jump(jump_conn, &jump, &target, target_auth, ssh_w_fallback).await
 }
 
 /// Dial `target` over an already-connected jump hop: open direct-tcpip to
