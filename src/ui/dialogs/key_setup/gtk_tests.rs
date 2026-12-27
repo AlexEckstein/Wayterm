@@ -152,7 +152,7 @@ pub(in crate::ui) fn a_key_to_add_by_hand_is_shown_until_it_signs_in() {
     shown.until_reported();
     let report = &shown.dialog.report;
     assert!(report.key_rows.is_visible() && report.trust.is_visible());
-    assert!(!report.reason.is_visible());
+    assert!(!report.reason.is_visible() && !report.retry.is_visible());
     let line = report.key.text();
     assert!(line.starts_with("ssh-ed25519 "), "{line}");
     assert_eq!(world.dials(), 0);
@@ -171,6 +171,32 @@ pub(in crate::ui) fn a_key_to_add_by_hand_is_shown_until_it_signs_in() {
     shown.until_reported();
     assert_eq!(shown.switches.get(), 1);
     assert!(!report.forget.is_visible(), "no password is saved");
+    shown.dialog.window.close();
+    shown.assert_freed();
+}
+
+pub(in crate::ui) fn a_failed_try_can_be_repeated() {
+    let runtime = runtime();
+    let _guard = runtime.enter();
+    let world = runtime.block_on(World::new(FakeKeyring::default()));
+    world.server.no_shell.store(true, Ordering::SeqCst);
+    let session = world.session("web", |_| {});
+    let shown = Shown::new(&world, &session);
+    shown.dialog.choices.go_on.emit_clicked();
+    shown.until_reported();
+    let report = &shown.dialog.report;
+    assert_eq!(shown.title(), "The key could not be added");
+    assert!(report.key_rows.is_visible() && report.reason.is_visible());
+    assert!(report.retry.is_visible() && !report.trust.is_visible());
+    report.verify.emit_clicked();
+    shown.until_reported();
+    assert!(report.retry.is_visible(), "a verify does not end that");
+
+    world.server.no_shell.store(false, Ordering::SeqCst);
+    report.retry.emit_clicked();
+    shown.until_reported();
+    assert_eq!(shown.switches.get(), 1);
+    assert!(!report.retry.is_visible() && !report.key_rows.is_visible());
     shown.dialog.window.close();
     shown.assert_freed();
 }

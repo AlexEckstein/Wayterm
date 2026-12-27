@@ -595,7 +595,8 @@ on accepting passwords, which the last page says.
 **By hand.** When the script cannot run (Windows, network gear, SFTP-only
 accounts) or reports a failure, the dialog shows the public key to copy and
 where it goes, and **Verify** goes on from there. A server that cannot be
-reached ends here too. A cancelled password prompt goes back to the choices
+reached, or a wrong password, ends here too. **Try Again** repeats the
+install with the same key. A cancelled password prompt goes back to the choices
 instead, where the key just made is offered. **I'll add it myself**
 picks this path from the start, for a server that has no password to sign in
 with, such as a cloud machine whose provider takes a public key.

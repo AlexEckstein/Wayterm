@@ -195,6 +195,7 @@ impl Dialog {
         on(&self.choices.go_on, Self::go_on);
         on(&self.progress.cancel, close);
         on(&self.report.close, Self::close_report);
+        on(&self.report.retry, Self::retry);
         on(&self.report.verify, Self::verify);
         on(&self.report.trust, Self::ask_trust);
         on(&self.report.copy, Self::copy);
@@ -256,6 +257,7 @@ impl Dialog {
             return;
         }
         self.by_hand.set(form.by_hand);
+        self.report.asked_by_hand.set(false);
         let plan = form.plan(&found);
         let mut steps = Vec::new();
         let save = match (form.use_existing, form.protect) {
@@ -272,15 +274,33 @@ impl Dialog {
         }
         steps.push((Step::SaveKey, save.into()));
         if !form.by_hand {
-            let account = account_text(self.setup.account());
-            steps.push((Step::Connect, format!("Connect to {account}")));
-            steps.push((Step::Install, "Add the key to the server".into()));
-            steps.extend(proof_steps());
+            steps.extend(self.install_steps());
         }
         self.show_progress(steps);
         let dialog = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let outcome = dialog.setup.start(plan).await;
+            dialog.show(outcome).await;
+        });
+    }
+
+    fn install_steps(&self) -> Vec<(Step, String)> {
+        let account = account_text(self.setup.account());
+        let mut steps = vec![
+            (Step::Connect, format!("Connect to {account}")),
+            (Step::Install, "Add the key to the server".into()),
+        ];
+        steps.extend(proof_steps());
+        steps
+    }
+
+    /// Try to add the key once more, instead of the user.
+    fn retry(self: &Rc<Self>) {
+        self.report.asked_by_hand.set(false);
+        self.show_progress(self.install_steps());
+        let dialog = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let outcome = dialog.setup.install_again().await;
             dialog.show(outcome).await;
         });
     }
@@ -366,6 +386,7 @@ impl Dialog {
             "The session is unchanged. The key stays in {path}, and the next setup offers it."
         );
         let trust = self.by_hand.get();
+        let failed_to_add = matches!(outcome, Outcome::AddByHand(Some(_)));
         let page = match outcome {
             // The window is gone.
             Outcome::Cancelled => return,
@@ -382,9 +403,12 @@ impl Dialog {
             Outcome::AddByHand(why) => {
                 self.report.asked_by_hand.set(true);
                 Page {
-                    title: "Add the key to the server".into(),
+                    title: match why {
+                        Some(_) => "The key could not be added".into(),
+                        None => "Add the key to the server".into(),
+                    },
+                    text: self.where_it_goes(why.is_some()),
                     reason: why,
-                    text: self.where_it_goes(),
                     verify: Some("Verify"),
                     trust,
                     ..Page::default()
@@ -423,9 +447,13 @@ impl Dialog {
         self.choices.clear_secrets();
         self.report.show(page, &line);
         self.stack.set_visible_child(&self.report.root);
-        let next = match self.report.verify.is_visible() {
-            true => &self.report.verify,
-            false => &self.report.close,
+        let report = &self.report;
+        let next = if failed_to_add {
+            &report.retry
+        } else if report.verify.is_visible() {
+            &report.verify
+        } else {
+            &report.close
         };
         self.window.set_default_widget(Some(next));
         next.grab_focus();
@@ -433,12 +461,16 @@ impl Dialog {
         self.report.key.select_region(0, 0);
     }
 
-    fn where_it_goes(&self) -> String {
+    fn where_it_goes(&self, failed: bool) -> String {
         let account = self.setup.account();
+        let add = match failed {
+            true => "Try again, or add this yourself, as one line",
+            false => "Add this as one line",
+        };
         format!(
-            "Add this as one line to ~/.ssh/authorized_keys in the home directory of {} on {}, or \
-             paste it where your provider asks for a public key. The session changes only \
-             once the key is verified.",
+            "{add} to ~/.ssh/authorized_keys in the home directory of {} on {}, or paste it where \
+             your provider asks for a public key. The session changes only once the key is \
+             verified.",
             account.user, account.host
         )
     }
@@ -627,6 +659,8 @@ struct Report {
     copy: gtk4::Button,
     forget: gtk4::CheckButton,
     close: gtk4::Button,
+    /// Only after a try, and never beside `trust`.
+    retry: gtk4::Button,
     trust: gtk4::Button,
     verify: gtk4::Button,
 }
@@ -649,6 +683,8 @@ impl Report {
         key_rows.append(&copy);
         let forget = gtk4::CheckButton::with_label("Forget the saved password");
         let close = gtk4::Button::with_label("Close");
+        let retry = gtk4::Button::with_label("Try Again");
+        retry.set_tooltip_text(Some("Connect and add the key once more"));
         let trust = gtk4::Button::with_label("Switch Without Verifying…");
         let verify = gtk4::Button::new();
         for row in [
@@ -661,7 +697,7 @@ impl Report {
         ] {
             content.append(row);
         }
-        let root = page(&content, &[&close, &trust, &verify]);
+        let root = page(&content, &[&close, &retry, &trust, &verify]);
         Self {
             root,
             title,
@@ -674,6 +710,7 @@ impl Report {
             copy,
             forget,
             close,
+            retry,
             trust,
             verify,
         }
@@ -685,8 +722,9 @@ impl Report {
         show_text(&self.hint, page.hint);
         show_text(&self.text, Some(&page.text));
         let verify = page.verify;
-        self.key_rows
-            .set_visible(self.asked_by_hand.get() && verify.is_some());
+        let by_hand = self.asked_by_hand.get() && verify.is_some();
+        self.key_rows.set_visible(by_hand);
+        self.retry.set_visible(by_hand && !page.trust);
         self.key.set_text(public_line);
         self.copy.set_label("Copy");
         self.forget.set_visible(page.forget);

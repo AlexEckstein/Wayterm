@@ -263,6 +263,12 @@ impl Setup {
         self.finished(outcome)
     }
 
+    /// Install the key there is, after a try that failed, and go on.
+    pub(super) async fn install_again(&self) -> Outcome {
+        let outcome = self.install_and_switch().await;
+        self.finished(outcome)
+    }
+
     /// Prove that the key signs in, and switch the session to it.
     pub(super) async fn prove(&self) -> Outcome {
         let outcome = self.prove_and_switch().await;
@@ -311,14 +317,21 @@ impl Setup {
                 }
             }
         };
-        self.ready.replace(Some(ready.clone()));
+        self.ready.replace(Some(ready));
         if by_hand {
             return Outcome::AddByHand(None);
         }
+        self.install_and_switch().await
+    }
+
+    async fn install_and_switch(&self) -> Outcome {
+        let Some(key) = self.ready.borrow().as_ref().map(|r| r.public.clone()) else {
+            return Outcome::Choose(None);
+        };
         if self.cancelled() {
             return Outcome::Cancelled;
         }
-        match self.install(ready.public).await {
+        match self.install(key).await {
             Ok(()) => self.prove_and_switch().await,
             Err(outcome) => outcome,
         }

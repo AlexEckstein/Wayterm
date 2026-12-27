@@ -331,6 +331,37 @@ async fn an_unreachable_server_leaves_the_key_for_the_user_to_add() {
     assert!(unlock(&world.file(&path), Some(&saved)).is_ok());
 }
 
+/// The key and its passphrase are those of the first try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_try_to_add_the_key_can_be_repeated() {
+    let world = World::fresh().await;
+    let session = world.session("web", |_| {});
+    let right = world.password.lock().unwrap().clone();
+    let wrong = String::from_utf8(generate_passphrase().to_vec()).unwrap();
+    *world.password.lock().unwrap() = Some(wrong);
+    let setup = world.setup(&session);
+    let failed = |outcome: Outcome, reason: &str| match outcome {
+        Outcome::AddByHand(Some(why)) => assert!(why.contains(reason), "{why}"),
+        other => panic!("{other:?}"),
+    };
+    let outcome = setup.start(new_key(Protection::Generated)).await;
+    failed(outcome, "Could not connect");
+    let (key, saved) = (setup.key(), world.saved(&session));
+    failed(setup.install_again().await, "Could not connect");
+
+    *world.password.lock().unwrap() = right;
+    world.server.no_shell.store(true, Ordering::SeqCst);
+    failed(setup.install_again().await, "did not run");
+    assert_eq!(json(&world.row(session.id)), json(&session));
+
+    world.server.no_shell.store(false, Ordering::SeqCst);
+    assert_eq!(setup.install_again().await, Outcome::Switched);
+    assert_eq!((setup.key(), world.saved(&session)), (key, saved));
+    assert_eq!(world.key_files().len(), 2, "no second key");
+    let path = world.default_path(&session);
+    assert_eq!(json(&world.row(session.id)), switched(&session, &path));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_without_a_shell_is_finished_by_hand() {
     let world = World::fresh().await;
