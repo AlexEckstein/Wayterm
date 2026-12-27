@@ -18,18 +18,22 @@ use crate::transport::supervisor::ConnectionSupervisor;
 use crate::ui::main_window::SUPERVISOR_KEY;
 use crate::ui::tabs::key_offer::KEY_SETUP_ACTION;
 use crate::ui::widgets::{
-    Modal, button_row, close_on_escape, confirm, data, error_label, set_margins, wrapped_label,
+    Modal, button_row, close_on_escape, confirm, data, set_margins, wrapped_label,
 };
 
 mod choices;
 mod flow;
 mod form;
 mod passphrase;
+mod progress;
+mod report;
 
 use choices::Choices;
 pub(crate) use flow::key_in_use;
 use flow::{Env, Found, Outcome, Setup, Step, refusal};
 use form::{Protect, account_text};
+use progress::Progress;
+use report::{Adder, Page, Report, show_text};
 
 /// Characters a line of text may have before it wraps.
 const TEXT_WIDTH: i32 = 60;
@@ -137,8 +141,7 @@ struct Dialog {
     progress: Progress,
     report: Report,
     found: RefCell<Found>,
-    /// The user chose to add the key, rather than having to.
-    by_hand: Cell<bool>,
+    adder: Cell<Adder>,
     /// The page to come once the running work has lasted a moment.
     waiting: RefCell<Option<glib::SourceId>>,
     switched: Rc<dyn Fn()>,
@@ -168,7 +171,7 @@ impl Dialog {
             progress,
             report,
             found: RefCell::default(),
-            by_hand: Cell::new(false),
+            adder: Cell::default(),
             waiting: RefCell::default(),
             switched,
         });
@@ -256,8 +259,10 @@ impl Dialog {
         if !form.check(&found).0 {
             return;
         }
-        self.by_hand.set(form.by_hand);
-        self.report.asked_by_hand.set(false);
+        self.adder.set(match form.by_hand {
+            true => Adder::User,
+            false => Adder::Wayterm,
+        });
         let plan = form.plan(&found);
         let mut steps = Vec::new();
         let save = match (form.use_existing, form.protect) {
@@ -276,10 +281,19 @@ impl Dialog {
         if !form.by_hand {
             steps.extend(self.install_steps());
         }
+        self.run(steps, async move |setup| setup.start(plan).await);
+    }
+
+    /// Show `steps` while `work` takes them, then what came of it.
+    fn run(
+        self: &Rc<Self>,
+        steps: Vec<(Step, String)>,
+        work: impl AsyncFnOnce(&Setup) -> Outcome + 'static,
+    ) {
         self.show_progress(steps);
         let dialog = self.clone();
         glib::MainContext::default().spawn_local(async move {
-            let outcome = dialog.setup.start(plan).await;
+            let outcome = work(&dialog.setup).await;
             dialog.show(outcome).await;
         });
     }
@@ -296,22 +310,14 @@ impl Dialog {
 
     /// Try to add the key once more, instead of the user.
     fn retry(self: &Rc<Self>) {
-        self.report.asked_by_hand.set(false);
-        self.show_progress(self.install_steps());
-        let dialog = self.clone();
-        glib::MainContext::default().spawn_local(async move {
-            let outcome = dialog.setup.install_again().await;
-            dialog.show(outcome).await;
+        self.adder.set(Adder::Wayterm);
+        self.run(self.install_steps(), async |setup| {
+            setup.install_again().await
         });
     }
 
     fn verify(self: &Rc<Self>) {
-        self.show_progress(proof_steps().into());
-        let dialog = self.clone();
-        glib::MainContext::default().spawn_local(async move {
-            let outcome = dialog.setup.prove().await;
-            dialog.show(outcome).await;
-        });
+        self.run(proof_steps().into(), async |setup| setup.prove().await);
     }
 
     fn ask_trust(self: &Rc<Self>) {
@@ -325,12 +331,7 @@ impl Dialog {
             move || {
                 with(&dialog, |dialog| {
                     let [_, switch] = proof_steps();
-                    dialog.show_progress(vec![switch]);
-                    let dialog = dialog.clone();
-                    glib::MainContext::default().spawn_local(async move {
-                        let outcome = dialog.setup.switch_unproven().await;
-                        dialog.show(outcome).await;
-                    });
+                    dialog.run(vec![switch], async |setup| setup.switch_unproven().await);
                 });
             },
         );
@@ -385,108 +386,39 @@ impl Dialog {
         }
         let name = &self.setup.session().name;
         let (line, path) = self.setup.key().unwrap_or_default();
-        let stays = format!("The session is unchanged. The key stays in {path}.");
-        let trust = self.by_hand.get();
-        let failed_to_add = matches!(outcome, Outcome::AddByHand(Some(_)));
         let page = match outcome {
             // The window is gone.
             Outcome::Cancelled => return,
-            Outcome::Choose(why) => {
-                self.end_progress();
-                self.stack.set_visible_child(&self.choices.root);
-                self.window.set_default_widget(Some(&self.choices.go_on));
-                match why {
-                    Some(why) => self.choices.fail(&why),
-                    None => self.look(),
-                }
-                return;
-            }
+            Outcome::Choose(why) => return self.choose_again(why),
             Outcome::AddByHand(why) => {
-                self.report.asked_by_hand.set(true);
-                Page {
-                    title: match why {
-                        Some(_) => "The key setup is not finished".into(),
-                        None => "Add the key to the server".into(),
-                    },
-                    text: self.where_it_goes(why.is_some()),
-                    reason: why,
-                    verify: Some("Verify"),
-                    trust,
-                    ..Page::default()
+                if why.is_some() {
+                    self.adder.set(Adder::UserInstead);
                 }
+                Page::add_by_hand(self.setup.account(), why)
             }
-            Outcome::Unproven { reason, hint } => Page {
-                title: "The key does not sign in yet".into(),
-                reason: Some(reason),
-                hint,
-                text: stays,
-                verify: Some("Verify Again"),
-                trust,
-                ..Page::default()
-            },
-            Outcome::NotSwitched(why) => Page {
-                title: "The session was not switched".into(),
-                reason: Some(why),
-                text: format!("The key stays in {path}."),
-                ..Page::default()
-            },
-            Outcome::Switched => {
-                self.report.asked_by_hand.set(false);
-                Page {
-                    title: format!("“{name}” now signs in with a key"),
-                    text: format!(
-                        "It uses {path}. Wayterm did not change the server's settings: where \
-                         passwords signed in before, they still do. Open tabs keep their \
-                         connection."
-                    ),
-                    forget: self.setup.password_saved().await,
-                    ..Page::default()
-                }
-            }
-            // The saved password stays: it may be needed yet.
-            Outcome::SwitchedUnproven => {
-                self.report.asked_by_hand.set(false);
-                Page {
-                    title: format!("“{name}” is set to sign in with a key"),
-                    text: format!(
-                        "It uses {path}, which was not verified. The next connect will show \
-                         whether it works. If it does not, set the session's authentication \
-                         back to what it was."
-                    ),
-                    ..Page::default()
-                }
-            }
+            Outcome::Unproven { reason, hint } => Page::unproven(&path, reason, hint),
+            Outcome::NotSwitched(why) => Page::not_switched(&path, why),
+            Outcome::Switched => Page::switched(name, &path, self.setup.password_saved().await),
+            Outcome::SwitchedUnproven => Page::switched_unproven(name, &path),
         };
         self.end_progress();
         self.choices.clear_secrets();
-        self.report.show(page, &line);
+        let next = self.report.show(page, self.adder.get(), &line);
         self.stack.set_visible_child(&self.report.root);
-        let report = &self.report;
-        let next = if failed_to_add {
-            &report.retry
-        } else if report.verify.is_visible() {
-            &report.verify
-        } else {
-            &report.close
-        };
         self.window.set_default_widget(Some(next));
         next.grab_focus();
         // The label selects its text when the focus passes over it.
         self.report.key.select_region(0, 0);
     }
 
-    fn where_it_goes(&self, failed: bool) -> String {
-        let account = self.setup.account();
-        let add = match failed {
-            true => "Try again, or add this yourself, as one line",
-            false => "Add this as one line",
-        };
-        format!(
-            "{add} to ~/.ssh/authorized_keys in the home directory of {} on {}, or paste it where \
-             your provider asks for a public key. The session changes only once the key is \
-             verified.",
-            account.user, account.host
-        )
+    fn choose_again(self: &Rc<Self>, why: Option<String>) {
+        self.end_progress();
+        self.stack.set_visible_child(&self.choices.root);
+        self.window.set_default_widget(Some(&self.choices.go_on));
+        match why {
+            Some(why) => self.choices.fail(&why),
+            None => self.look(),
+        }
     }
 
     /// Close, first removing the saved password if that was asked for.
@@ -558,204 +490,6 @@ fn proof_steps() -> [(Step, String); 2] {
         (Step::Verify, "Check that the key signs in".into()),
         (Step::Switch, "Switch the session to the key".into()),
     ]
-}
-
-/// The second page: the steps, and where the setup is.
-struct Progress {
-    root: gtk4::Box,
-    list: gtk4::Box,
-    rows: RefCell<Vec<StepRow>>,
-    cancel: gtk4::Button,
-}
-
-struct StepRow {
-    step: Step,
-    text: String,
-    spinner: gtk4::Spinner,
-    mark: gtk4::Label,
-    label: gtk4::Label,
-}
-
-impl Progress {
-    fn new() -> Self {
-        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
-        content.append(&titled("Setting up key login"));
-        let list = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        content.append(&list);
-        let cancel = gtk4::Button::with_label("Cancel");
-        let root = page(&content, &[&cancel]);
-        Self {
-            root,
-            list,
-            rows: RefCell::default(),
-            cancel,
-        }
-    }
-
-    fn set_steps(&self, steps: Vec<(Step, String)>) {
-        while let Some(child) = self.list.first_child() {
-            self.list.remove(&child);
-        }
-        let rows = steps.into_iter().map(|(step, text)| {
-            let row = StepRow {
-                step,
-                spinner: gtk4::Spinner::new(),
-                mark: gtk4::Label::new(Some("✓")),
-                label: page_label(&text),
-                text,
-            };
-            let state = gtk4::Stack::new();
-            state.add_child(&row.spinner);
-            state.add_child(&row.mark);
-            let line = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            line.append(&state);
-            line.append(&row.label);
-            self.list.append(&line);
-            row
-        });
-        let rows = rows.collect();
-        self.rows.replace(rows);
-        self.show(Step::Idle);
-    }
-
-    /// `step` runs, and those before it are done.
-    fn show(&self, step: Step) {
-        for row in &*self.rows.borrow() {
-            let (done, runs) = (row.step < step, row.step == step);
-            if let Some(state) = row.mark.parent().and_downcast::<gtk4::Stack>() {
-                state.set_visible_child(match done {
-                    true => row.mark.upcast_ref::<gtk4::Widget>(),
-                    false => row.spinner.upcast_ref(),
-                });
-            }
-            row.spinner.set_spinning(runs);
-            match done || runs {
-                true => row.label.remove_css_class("dim-label"),
-                false => row.label.add_css_class("dim-label"),
-            }
-            let state = match (done, runs) {
-                (true, _) => "done",
-                (_, true) => "running",
-                _ => "waiting",
-            };
-            let name = format!("{}: {state}", row.text);
-            row.label
-                .update_property(&[gtk4::accessible::Property::Label(&name)]);
-        }
-    }
-}
-
-/// What the [`Report`] page shows.
-#[derive(Default)]
-struct Page {
-    title: String,
-    reason: Option<String>,
-    hint: Option<&'static str>,
-    text: String,
-    /// The Verify button's label.
-    verify: Option<&'static str>,
-    trust: bool,
-    forget: bool,
-}
-
-/// The last page: the key to add by hand, what went wrong, or that it is
-/// done.
-struct Report {
-    root: gtk4::Box,
-    title: gtk4::Label,
-    reason: gtk4::Label,
-    hint: gtk4::Label,
-    text: gtk4::Label,
-    /// The user adds the key, so a failed proof shows it again.
-    asked_by_hand: Cell<bool>,
-    key_rows: gtk4::Box,
-    key: gtk4::Label,
-    copy: gtk4::Button,
-    forget: gtk4::CheckButton,
-    close: gtk4::Button,
-    /// Only after a try, and never beside `trust`.
-    retry: gtk4::Button,
-    trust: gtk4::Button,
-    verify: gtk4::Button,
-}
-
-impl Report {
-    fn new() -> Self {
-        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-        let (title, hint, text) = (titled(""), page_label(""), page_label(""));
-        let reason = error_label();
-        reason.set_max_width_chars(TEXT_WIDTH);
-        let key = page_label("");
-        key.set_selectable(true);
-        key.add_css_class("monospace");
-        // Hyphens at the line ends would read as part of the key.
-        let plain = gtk4::pango::AttrList::new();
-        plain.insert(gtk4::pango::AttrInt::new_insert_hyphens(false));
-        key.set_attributes(Some(&plain));
-        key.update_property(&[gtk4::accessible::Property::Label("Public key")]);
-        let copy = gtk4::Button::with_label("Copy");
-        copy.set_halign(gtk4::Align::Start);
-        copy.set_tooltip_text(Some("Copy the public key"));
-        let key_rows = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        key_rows.append(&key);
-        key_rows.append(&copy);
-        let forget = gtk4::CheckButton::with_label("Forget the saved password");
-        let close = gtk4::Button::with_label("Close");
-        let retry = gtk4::Button::with_label("Try Again");
-        retry.set_tooltip_text(Some("Connect and add the key once more"));
-        let trust = gtk4::Button::with_label("Switch Without Verifying…");
-        let verify = gtk4::Button::new();
-        for row in [
-            title.upcast_ref::<gtk4::Widget>(),
-            reason.upcast_ref(),
-            hint.upcast_ref(),
-            text.upcast_ref(),
-            key_rows.upcast_ref(),
-            forget.upcast_ref(),
-        ] {
-            content.append(row);
-        }
-        let root = page(&content, &[&close, &retry, &trust, &verify]);
-        Self {
-            root,
-            title,
-            reason,
-            hint,
-            text,
-            asked_by_hand: Cell::new(false),
-            key_rows,
-            key,
-            copy,
-            forget,
-            close,
-            retry,
-            trust,
-            verify,
-        }
-    }
-
-    fn show(&self, page: Page, public_line: &str) {
-        self.title.set_text(&page.title);
-        show_text(&self.reason, page.reason.as_deref());
-        show_text(&self.hint, page.hint);
-        show_text(&self.text, Some(&page.text));
-        let verify = page.verify;
-        let by_hand = self.asked_by_hand.get() && verify.is_some();
-        self.key_rows.set_visible(by_hand);
-        self.retry.set_visible(by_hand && !page.trust);
-        self.key.set_text(public_line);
-        self.copy.set_label("Copy");
-        self.forget.set_visible(page.forget);
-        self.trust.set_visible(page.trust && verify.is_some());
-        self.verify.set_visible(verify.is_some());
-        self.verify.set_label(verify.unwrap_or_default());
-    }
-}
-
-/// `text` in `label`, which is hidden without one.
-fn show_text(label: &gtk4::Label, text: Option<&str>) {
-    label.set_text(text.unwrap_or_default());
-    label.set_visible(text.is_some_and(|text| !text.is_empty()));
 }
 
 #[cfg(test)]
