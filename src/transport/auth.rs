@@ -271,7 +271,7 @@ async fn try_key_auth(
             AuthResult::Failure {
                 partial_success: true,
                 ..
-            } => return Ok(false),
+            } => return Err("the server takes the key but wants another factor too".into()),
             AuthResult::Failure {
                 remaining_methods, ..
             } if !remaining_methods.contains(&MethodKind::PublicKey) => break,

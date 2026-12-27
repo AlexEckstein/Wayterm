@@ -14,6 +14,7 @@ pub mod handshake;
 pub mod host_stats;
 pub mod hostkey;
 pub mod jump;
+pub mod key_install;
 pub mod keys;
 pub mod load;
 pub mod local;
