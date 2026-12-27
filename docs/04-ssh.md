@@ -613,8 +613,16 @@ their connection and method; the next one opened uses the key.
 When a connect the user started succeeds on a saved session whose method is
 `password`, a bar above the terminal offers the setup: **Set Up…**, **Not
 Now**, which never asks for that session again, and **Don't Offer Again**,
-which stops it for all of them (doc 13 §Settings rows). It takes no focus,
-and reconnects and restored tabs do not show it.
+which stops it for all of them (doc 13 §Settings rows). It goes with the
+answer, or when the connection ends.
+
+Only the first successful connect of a tab the user opened shows it, Retry
+after a failed one included: reconnects, a later Reconnect by hand and
+restored tabs do not. The row is read afresh, so a session that got a key
+or was deleted since the tab opened is not offered one. The bar is there
+before the terminal is measured, so the shell starts at its final size. It
+takes no focus, and its buttons cannot be reached with the keyboard; **Set
+Up Key Login…** in the session tree opens the same setup.
 
 ## Tmux session persistence
 

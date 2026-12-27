@@ -5,7 +5,8 @@
 //! Saves happen on tab open, close, and rename, debounced so a rename is
 //! one write rather than one per keystroke, and once more on exit. Restored
 //! session tabs connect as they open, like new ones but without the
-//! duplicate-tmux notice; a tab whose session is gone reopens detached.
+//! duplicate-tmux notice and the key login offer; a tab whose session is
+//! gone reopens detached.
 
 use std::cell::RefCell;
 use std::rc::Rc;
