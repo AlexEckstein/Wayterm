@@ -41,6 +41,8 @@ pub struct DialogFields {
     pub port: u32,
     pub username: String,
     pub auth_index: u32,
+    /// Only stored for the key method.
+    pub key_path: String,
     /// Icon name; empty = the type's default.
     pub icon: String,
     pub tmux_enabled: bool,
@@ -85,6 +87,7 @@ impl Default for DialogFields {
             port: 22,
             username: String::new(),
             auth_index: 0,
+            key_path: String::new(),
             icon: String::new(),
             tmux_enabled: false,
             tmux_session_name: String::new(),
@@ -440,11 +443,11 @@ fn with_compression(options: Option<SshOptions>, compression: bool) -> Option<Ss
 ///
 /// The terminal backend and color scheme overrides are common columns too,
 /// stored as picked whatever the type (only types with a terminal read
-/// them). Columns without a widget — font and opacity, and per type the key
-/// path, host-key policy, the SSH options other than compression, and the
-/// RDP or VNC options — keep the edited row's values, the per-type ones
-/// only while its type is unchanged: a save must never wipe what the
-/// dialog cannot show.
+/// them). Columns without a widget — font and opacity, and per type the
+/// host-key policy, the SSH options other than compression, and the RDP or
+/// VNC options — keep the edited row's values, the per-type ones only while
+/// its type is unchanged: a save must never wipe what the dialog cannot
+/// show. So does the key path, which shows for the key method only.
 pub fn config_from_fields(
     fields: &DialogFields,
     folders: &[Folder],
@@ -553,6 +556,9 @@ pub fn config_from_fields(
                 config.key_path = kept.key_path.clone();
                 config.host_key_policy = kept.host_key_policy.clone();
                 config.ssh_options = kept.ssh_options.clone();
+            }
+            if config.auth_method == Some(AuthMethod::Key) {
+                config.key_path = trimmed_opt(&fields.key_path);
             }
             config.ssh_options = with_compression(config.ssh_options, fields.ssh_compression);
             config.jump_session_id = resolve_jump(peers, base.id, fields.jump_session_id);
