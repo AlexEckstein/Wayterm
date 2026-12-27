@@ -7,8 +7,8 @@ same database are doc 13 §Settings rows.
 
 Code: `src/store/` (`db.rs` the store, `model.rs` the row types),
 `src/ui/panels/session_tree.rs`, `src/ui/dialogs/session.rs` with
-`session/model.rs` and `session/secret.rs`, `src/ui/dialogs/folder.rs`,
-`src/ui/icons.rs`.
+`session/model.rs`, `session/key_file.rs` and `session/secret.rs`,
+`src/ui/dialogs/folder.rs`, `src/ui/icons.rs`.
 
 ## Database
 
@@ -214,7 +214,11 @@ and is display-free; the GTK part only gathers `DialogFields`.
     method the key file (`key_path`), typed or picked with **Browse…**, with
     a line below that says what the file is, or why it cannot be used: none
     chosen, missing, unreadable, a public key, not a key. That line never
-    blocks OK, since a file can arrive later; jump host (only
+    blocks OK, since a file can arrive later. **Browse…** starts beside the
+    current key, else in `~/.ssh`, and writes a path under the home directory
+    as `~/…`. While the file is a key without a passphrase, an empty
+    passphrase field takes none. Any other method hides the key file and
+    keeps the stored path; jump host (only
     SSH sessions that do not themselves jump; depth > 1 and self-jump are
     refused); forward rules (the Tunnels dialog's editor, doc 04
     §Tunnels dialog); tmux toggle and name (doc 04 §Tmux session

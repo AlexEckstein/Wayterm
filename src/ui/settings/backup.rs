@@ -8,8 +8,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use gtk4::gio;
 use gtk4::prelude::*;
-use gtk4::{gio, glib};
 
 use super::{boxed_list, described, heading, row, scrolling_page};
 use crate::store::SessionStore;
@@ -17,7 +17,7 @@ use crate::transfer::{
     ImportError, ImportReport, ImportSource, Parsed, WarningKind, apply_import, export_json,
     parse_source, read_source,
 };
-use crate::ui::widgets::{confirm, confirm_with};
+use crate::ui::widgets::{confirm, confirm_with, picked_path};
 
 /// Settings row: set once the first-run import offer has been shown.
 pub const IMPORT_OFFERED_KEY: &str = "import_offered";
@@ -348,18 +348,6 @@ impl Ctx {
                 }
             },
         );
-    }
-}
-
-/// The local path of a file-dialog answer; `None` when cancelled.
-fn picked_path(file: Result<gio::File, glib::Error>) -> Option<PathBuf> {
-    match file {
-        Ok(file) => file.path(),
-        Err(err) if err.matches(gtk4::DialogError::Dismissed) => None,
-        Err(err) => {
-            tracing::warn!(error = %err, "file dialog failed");
-            None
-        }
     }
 }
 
