@@ -298,44 +298,50 @@ impl ConnectionSupervisor<SshConnection> {
         auth: &HopAuth,
     ) -> Result<Arc<SshConnection>, TransportError> {
         let key = PoolKey::for_hop(params, auth);
-        let dial = || async {
-            let session = auth.creds.session_id();
-            let traffic = Traffic::new(auth.compression);
-            let handler =
-                AppClientHandler::new(params.host.clone(), params.port, auth.verifier.clone())
-                    .with_traffic(Arc::clone(&traffic));
-            tracing::info!(host = %params.host, port = params.port, session = %session, "connecting");
-            let handshake = Handshake::start(params);
-            let handle = async {
-                let address = (params.host.as_str(), params.port);
-                let socket = handshake
-                    .within(tokio::net::TcpStream::connect(address))
-                    .await?
-                    .map_err(|err| HandlerError::Ssh(russh::Error::IO(err)))?;
-                let stream = CountingStream::new(socket, Arc::clone(&traffic));
-                handshake
-                    .connect(client_config(params, auth), stream, handler)
-                    .await
-            }
-            .await
-            .map_err(|err| {
-                let err = connect_error(&params.host, err);
-                tracing::warn!(
-                    host = %params.host,
-                    port = params.port,
-                    session = %session,
-                    error = %err,
-                    "connect failed"
-                );
-                err
-            })?;
-            let conn = authenticated(handle, params, auth, traffic).await?;
-            tracing::info!(host = %params.host, port = params.port, session = %session, "connected");
-            Ok(Arc::new(conn))
-        };
+        let dial = || async { Ok(Arc::new(dial_direct(params, auth).await?)) };
         self.get_or_connect_settled(key, dial, |_| PoolKey::for_hop(params, auth))
             .await
     }
+}
+
+/// Dial `params` over TCP and authenticate with `auth`. The connection is
+/// the caller's own: nothing pools it.
+pub(crate) async fn dial_direct(
+    params: &ConnectParams,
+    auth: &HopAuth,
+) -> Result<SshConnection, TransportError> {
+    let session = auth.creds.session_id();
+    let traffic = Traffic::new(auth.compression);
+    let handler = AppClientHandler::new(params.host.clone(), params.port, auth.verifier.clone())
+        .with_traffic(Arc::clone(&traffic));
+    tracing::info!(host = %params.host, port = params.port, session = %session, "connecting");
+    let handshake = Handshake::start(params);
+    let handle = async {
+        let address = (params.host.as_str(), params.port);
+        let socket = handshake
+            .within(tokio::net::TcpStream::connect(address))
+            .await?
+            .map_err(|err| HandlerError::Ssh(russh::Error::IO(err)))?;
+        let stream = CountingStream::new(socket, Arc::clone(&traffic));
+        handshake
+            .connect(client_config(params, auth), stream, handler)
+            .await
+    }
+    .await
+    .map_err(|err| {
+        let err = connect_error(&params.host, err);
+        tracing::warn!(
+            host = %params.host,
+            port = params.port,
+            session = %session,
+            error = %err,
+            "connect failed"
+        );
+        err
+    })?;
+    let conn = authenticated(handle, params, auth, traffic).await?;
+    tracing::info!(host = %params.host, port = params.port, session = %session, "connected");
+    Ok(conn)
 }
 
 /// Wrap a fresh russh handle in an [`SshConnection`] and run the auth chain

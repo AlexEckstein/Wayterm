@@ -132,6 +132,15 @@ Highlights:
 - **Jumped sessions:** an in-process russh server playing both hops: a
   target dialed by `dial_with_jump` survives the supervisor's release
   poll, and dropping it releases the bastion (`tests/jump_bastion.rs`).
+- **Key setup, server side:** the install script under each of `sh`,
+  `dash`, `busybox sh` and `bash --posix` that is there, in a throwaway home
+  directory: what it creates, when the key counts as already there, what it
+  repairs, how a failure is named, hostile key comments and a script cut off
+  on the way (`src/transport/key_install/tests.rs`). An in-process russh
+  server covers noise before the result, no shell, silence past the limit,
+  and the proof: a connection of its own that offers this key alone, also
+  through a jump host, and fails when a second factor is asked for
+  (`tests/key_install.rs`).
 - **Hotkeys:** registry, conflict rules, the default table's invariants,
   trigger parsing, persistence and JSON layouts; end to end through a real
   SQLite file (`tests/hotkeys.rs`) and the settings page's view model
@@ -215,7 +224,7 @@ them all with `--test-threads=1`:
 
 | Suite | Proves |
 |---|---|
-| `transport_sshd` | the SSH transport, auth chain and SFTP task: listing (above the home too), round-trip transfers with progress, a refused folder upload, mkdir/rename/delete, errors after disconnect, the server figures' one-channel stream (uptime, load, bandwidth, disks) against the same script run locally (the ones CI runs) |
+| `transport_sshd` | the SSH transport, auth chain and SFTP task: listing (above the home too), round-trip transfers with progress, a refused folder upload, mkdir/rename/delete, errors after disconnect, a key installed and proven, the server figures' one-channel stream (uptime, load, bandwidth, disks) against the same script run locally (the ones CI runs) |
 | `connect_flow` | one shared connection per identity, kept alive by any consumer, released after the last |
 | `tmux_persistence` | the tmux command, the same tmux session id and environment surviving a dropped transport *and* connection, the off path, and a program in the pane surviving the auto-reconnect |
 | `reconnect_sshd` | the reconnect driver's curve and cancellation against a real redial |
