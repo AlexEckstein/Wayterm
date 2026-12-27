@@ -83,7 +83,7 @@ fn signs_in_with_password(session: &SessionConfig) -> bool {
         && matches!(session.auth_method, None | Some(AuthMethod::Password))
 }
 
-/// What fills `page` for a session that just connected: `terminal`, under
+/// What fills `page` for a session that just signed in: `terminal`, under
 /// the bar when the setup is offered.
 pub(super) fn terminal_area(
     notebook: &gtk4::Notebook,
@@ -91,13 +91,13 @@ pub(super) fn terminal_area(
     session: &SessionConfig,
     terminal: &gtk4::Widget,
 ) -> gtk4::Widget {
-    let newly_opened = state(page).newly_opened.replace(false);
     let Some(store) = page_store(page) else {
         return terminal.clone();
     };
     let row = store.get_session(session.id).ok();
     let facts = Facts {
-        newly_opened,
+        // Until the transport is up: a try that fails before does not count.
+        newly_opened: state(page).newly_opened.get(),
         tab: session,
         row: row.as_ref(),
         offer_on: store.flag(KEY_SETUP_OFFER_SETTING),

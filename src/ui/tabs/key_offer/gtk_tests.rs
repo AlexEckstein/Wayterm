@@ -10,7 +10,7 @@ use super::*;
 use crate::hotkeys::engine::focus_within;
 use crate::macros::InputTap;
 use crate::terminal::create_terminal;
-use crate::transport::types::TransportEvent;
+use crate::transport::types::{TransportEvent, TransportState};
 use crate::ui::tabs::terminal::{finish_connect, focus_after_connect, page_events};
 use crate::ui::tabs::{SessionTab, page_content, set_terminal_area, start_connect};
 
@@ -234,6 +234,12 @@ pub(in crate::ui) fn only_a_newly_opened_tab_offers_and_only_once() {
     let opened = SessionTab::open(&fixture.notebook, &session, &fixture.store);
     start_connect(&fixture.notebook, &opened, &Rc::new(session.clone()));
     assert!(connects(&opened), "a retry before the first connect");
+    assert!(connects(&opened), "that one failed after the sign-in");
+    let session = Rc::new(session.clone());
+    let events = page_events(&fixture.notebook, &opened, &session, "web".into(), 22);
+    let connected = TransportEvent::StateChanged(TransportState::Connected);
+    events.send(connected).expect("the page listens");
+    settle();
     assert!(!connects(&opened), "a redial");
     let restored = SessionTab::restore(&fixture.notebook, &session, &fixture.store);
     assert!(!connects(&restored), "a restored tab");
