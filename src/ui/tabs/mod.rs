@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use gtk4::prelude::*;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use crate::macros::InputTap;
 use crate::store::SessionStore;
@@ -140,6 +141,8 @@ struct PageState {
     store: OnceCell<Rc<SessionStore>>,
     /// Bumped by every attempt, so a superseded one drops its result.
     generation: Cell<u64>,
+    /// The current attempt's token, fired when the generation moves on.
+    attempt: RefCell<CancellationToken>,
     /// A driver-driven redial awaiting the verdict of the attempt tagged.
     redial: RefCell<Option<(u64, RedialReply)>>,
     /// The next connect was asked for by the user, so it takes focus.
@@ -478,13 +481,14 @@ fn publish_page_state(page: &gtk4::Widget, state: TransportState) {
     publish_status(page, state, &host, port);
 }
 
-/// Invalidate any attempt in flight; returns the new generation. A redial
-/// waiting on an older attempt was superseded (Cancel, Retry, close) and
-/// ends the driver's run.
+/// Invalidate and cancel any attempt in flight; returns the new generation.
+/// A redial waiting on an older attempt was superseded (Cancel, Retry,
+/// close) and ends the driver's run.
 fn bump_gen(page: &gtk4::Widget) -> u64 {
     let state = state(page);
     let generation = state.generation.get().wrapping_add(1);
     state.generation.set(generation);
+    state.attempt.take().cancel();
     let stale = state.redial.borrow_mut().take_if(|(g, _)| *g != generation);
     if let Some((_, reply)) = stale {
         let _ = reply.send(Err(TransportError::Cancelled));

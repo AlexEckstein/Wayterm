@@ -118,7 +118,7 @@ reconnect:
 
 1. It bumps the page's **generation**. Each attempt is tagged with it, so
    a cancelled or superseded attempt (Cancel, Retry, close) drops its
-   result.
+   result, and an SSH one also ends its dial (doc 04 §Connect timeout).
 2. It stops the old forward engine and closes the old terminal.
 3. It hands the page to its type's flow (§Tab kinds).
 
