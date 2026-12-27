@@ -142,8 +142,8 @@ packaging/rpm/build.sh
 ### Flatpak
 
 `packaging/flatpak/com.alex-eckstein.wayterm.json`: GNOME runtime 51 with
-the Rust SDK extension; VTE 0.84 built for GTK 4 and libghostty-vt as
-modules, then Wayterm.
+the Rust SDK extension, VTE 0.84 built for GTK 4 as a module, then
+Wayterm.
 
 ```sh
 flatpak-builder --user --install build-dir packaging/flatpak/com.alex-eckstein.wayterm.json
@@ -154,26 +154,10 @@ only in an id's last segment. The app inside keeps its own id (§App
 icon). The manifest renames the desktop entry, metainfo and icon to match
 the Flatpak's id, and lets the sandbox own the app's bus name.
 
-The build has no network. Everything it uses is a source with a sha256,
-which `flatpak-builder` downloads and checks first:
-
-- The `libghostty-vt` module builds the pinned release with the pinned
-  Zig, as `build.rs` does elsewhere, and Wayterm's build links it through
-  `WAYTERM_GHOSTTY_VT_DIR`; the module's files are not in the finished
-  app. The manifest repeats the version, URLs and checksums that
-  `build.rs` pins, so a bump changes both (doc 02 §libghostty-vt pin).
-- `cargo-sources.json` lists every crate in `Cargo.lock`. It is generated,
-  and any change to `Cargo.lock` other than Wayterm's own version makes it
-  stale: Cargo then stops the Flatpak build, naming a crate it cannot
-  find. Commit a new one with the change:
-
-  ```sh
-  commit=9d86d336a39b9af38b86f114b6ce5820fe260f91
-  curl -fL -o /tmp/flatpak-cargo-generator.py \
-    https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/$commit/cargo/flatpak-cargo-generator.py
-  echo "0a2db6be87d75910facef28ab46d4d6460802e8419ab850d0caa6a364d26b380  /tmp/flatpak-cargo-generator.py" | sha256sum -c &&
-    pipx run /tmp/flatpak-cargo-generator.py Cargo.lock -o packaging/flatpak/cargo-sources.json
-  ```
+Wayterm's own build has network access. Cargo downloads the crates and
+checks them against `Cargo.lock` (`--locked`), and `build.rs` fetches and
+checks the pinned libghostty-vt and Zig (doc 02 §libghostty-vt pin), so a
+dependency change needs nothing here.
 
 A GNOME runtime is supported for about a year, and Flathub then marks it
 end-of-life: it gets no more security fixes. §Release has the check. A
@@ -272,13 +256,12 @@ A release goes out like this:
 
 ## Limitations
 
-- The release workflow and CI do not build the Flatpak, so nothing
-  reports a `cargo-sources.json` older than `Cargo.lock`, or a
-  libghostty-vt pin that differs from `build.rs`'s. Its sandbox access to
+- The release workflow and CI do not build the Flatpak, and its build
+  downloads crates, which Flathub does not allow. Its sandbox access to
   SSH keys, the keyring and files is not verified, nor is handing a file
   opened from the SFTP sidebar to another application (doc 07 §Opening
   files). A local shell tab runs the sandbox's shell, not the host's. The
-  sandbox does not let the app reach the tray. It is not on Flathub.
+  sandbox does not let the app reach the tray.
 - The AppImage, `.deb`, Arch package, RPM and Flatpak target x86_64 only.
 - The packages carry no signature of their own, so `apt`, `pacman` and
   `dnf` cannot check them; only the attestation shows where they came

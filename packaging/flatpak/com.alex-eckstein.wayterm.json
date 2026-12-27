@@ -43,52 +43,19 @@
       ]
     },
     {
-      "name": "libghostty-vt",
-      "buildsystem": "simple",
-      "build-options": {
-        "env": {
-          "ZIG_GLOBAL_CACHE_DIR": "/run/build/libghostty-vt/zig-cache"
-        }
-      },
-      "build-commands": [
-        "cd src && ../zig/zig build -j$FLATPAK_BUILDER_N_JOBS --system ../deps -Doptimize=ReleaseFast -Dcpu=baseline --prefix /app/libghostty-vt"
-      ],
-      "cleanup": [
-        "*"
-      ],
-      "sources": [
-        {
-          "type": "archive",
-          "url": "https://release.files.ghostty.org/libghostty-vt/1.1.0/libghostty-vt-1.1.0.tar.gz",
-          "sha256": "e6bc7f1299b57c74c61fbf8d8a05cc102974d0a848731dae568bb7a362eee570",
-          "dest": "src"
-        },
-        {
-          "type": "archive",
-          "url": "https://release.files.ghostty.org/libghostty-vt/1.1.0/libghostty-vt-1.1.0-deps.tar.gz",
-          "sha256": "a4165a3ad16193a0740eb77d1b1379d43cfd90f42d42a89bf74ce21794eb5ac8",
-          "dest": "deps"
-        },
-        {
-          "type": "archive",
-          "url": "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz",
-          "sha256": "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026",
-          "dest": "zig"
-        }
-      ]
-    },
-    {
       "name": "wayterm",
       "buildsystem": "simple",
       "build-options": {
         "append-path": "/usr/lib/sdk/rust-stable/bin",
+        "build-args": [
+          "--share=network"
+        ],
         "env": {
-          "CARGO_HOME": "/run/build/wayterm/cargo",
-          "WAYTERM_GHOSTTY_VT_DIR": "/app/libghostty-vt"
+          "CARGO_HOME": "/run/build/wayterm/cargo"
         }
       },
       "build-commands": [
-        "cargo build --release --locked --offline --jobs $FLATPAK_BUILDER_N_JOBS",
+        "cargo build --release --locked --jobs $FLATPAK_BUILDER_N_JOBS",
         "install -Dm755 target/release/wayterm /app/bin/wayterm",
         "install -Dm644 packaging/desktop/com.alex-eckstein.wayterm.desktop /app/share/applications/com.alex-eckstein.wayterm.desktop",
         "install -Dm644 packaging/metainfo/com.alex-eckstein.wayterm.appdata.xml /app/share/metainfo/com.alex-eckstein.wayterm.appdata.xml",
@@ -104,8 +71,7 @@
             ".flatpak-builder",
             "build-dir"
           ]
-        },
-        "cargo-sources.json"
+        }
       ]
     }
   ]
