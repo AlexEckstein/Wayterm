@@ -66,3 +66,35 @@ pub(in crate::ui) fn only_a_servers_dialog_carries_the_note() {
     let own = Challenge::own("Passphrase: ", Some("hint"));
     assert_eq!(texts("own", &own), ["own", "hint", "Passphrase:"]);
 }
+
+/// Without a dialog a prompt belongs to the first window, else to the newest
+/// dialog, and it ends unanswered when that dialog goes.
+pub(in crate::ui) fn a_prompt_belongs_to_the_open_dialog_and_goes_with_it() {
+    let first = top_level_parent();
+    let main = gtk4::Window::new();
+    main.present();
+    let first = first.or(Some(main.clone()));
+    let dialog = Modal::<()>::new("dialog", Some(&main)).window;
+    assert_eq!(top_level_parent(), first, "it is not shown yet");
+    dialog.present();
+    let nested = Modal::<()>::new("nested", Some(dialog.upcast_ref())).window;
+    nested.present();
+    assert_eq!(top_level_parent().as_ref(), Some(nested.upcast_ref()));
+    nested.destroy();
+    drop(nested);
+    assert_eq!(top_level_parent().as_ref(), Some(dialog.upcast_ref()));
+
+    let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+    let prompted = seen.clone();
+    // The last reference goes too, or the window is only hidden.
+    glib::idle_add_local_once(move || {
+        let prompt = top_level_parent().expect("the prompt");
+        prompted.set(prompt.transient_for().as_ref() == Some(dialog.upcast_ref()));
+        dialog.destroy();
+    });
+    let challenge = Challenge::own("Password:", None);
+    assert_eq!(run_challenges("web", "heading", &challenge), None);
+    assert!(seen.get(), "the prompt is over the dialog");
+    assert_eq!(top_level_parent(), first);
+    main.destroy();
+}

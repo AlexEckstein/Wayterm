@@ -67,9 +67,13 @@ mod gtk_tests {
         super::dialogs::session::key_file_gtk_tests::the_line_follows_the_path();
         super::dialogs::session::key_file_gtk_tests::a_stale_answer_is_dropped();
         super::dialogs::session::key_file_gtk_tests::the_dialog_shows_and_keeps_the_key_file();
+        super::dialogs::auth::gtk_tests::a_prompt_belongs_to_the_open_dialog_and_goes_with_it();
         super::dialogs::key_setup::gtk_tests::a_session_is_switched_and_its_password_forgotten();
         super::dialogs::key_setup::gtk_tests::without_a_keyring_the_choices_say_so();
         super::dialogs::key_setup::gtk_tests::a_key_to_add_by_hand_is_shown_until_it_signs_in();
+        super::dialogs::key_setup::gtk_tests::a_failed_try_can_be_repeated();
+        super::dialogs::key_setup::gtk_tests::a_key_may_be_taken_on_trust_and_keys_work_the_pages();
+        super::dialogs::key_setup::gtk_tests::the_buttons_stay_in_reach();
         super::dialogs::key_setup::gtk_tests::cancelling_goes_back_and_closing_ends_the_setup();
         super::dialogs::key_setup::gtk_tests::the_action_explains_a_refusal();
         super::dialogs::tunnels::gtk_tests::rows_status_and_toggle();

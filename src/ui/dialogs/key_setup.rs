@@ -8,6 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
@@ -35,6 +36,8 @@ use form::{Protect, account_text};
 /// Characters a line of text may have before it wraps.
 const TEXT_WIDTH: i32 = 60;
 const WIDTH: i32 = 560;
+/// How long work may take before the steps are shown.
+const PROGRESS_AFTER: Duration = Duration::from_millis(150);
 
 /// Add [`KEY_SETUP_ACTION`] to `window`; `switched` runs after a session
 /// changed.
@@ -114,6 +117,21 @@ fn page_label(text: &str) -> gtk4::Label {
     label
 }
 
+/// `content` over `buttons`, which stay in sight when the window is lower
+/// than the content.
+fn page(content: &gtk4::Box, buttons: &[&gtk4::Button]) -> gtk4::Box {
+    let scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .propagate_natural_height(true)
+        .vexpand(true)
+        .child(content)
+        .build();
+    let page = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
+    page.append(&scroller);
+    page.append(&button_row(buttons));
+    page
+}
+
 fn titled(text: &str) -> gtk4::Label {
     let label = page_label(text);
     label.add_css_class("heading");
@@ -130,6 +148,8 @@ struct Dialog {
     found: RefCell<Found>,
     /// The user chose to add the key, rather than having to.
     by_hand: Cell<bool>,
+    /// The page to come once the running work has lasted a moment.
+    waiting: RefCell<Option<glib::SourceId>>,
     switched: Rc<dyn Fn()>,
 }
 
@@ -158,6 +178,7 @@ impl Dialog {
             report,
             found: RefCell::default(),
             by_hand: Cell::new(false),
+            waiting: RefCell::default(),
             switched,
         });
         dialog.connect();
@@ -174,13 +195,15 @@ impl Dialog {
         on(&self.choices.go_on, Self::go_on);
         on(&self.progress.cancel, close);
         on(&self.report.close, Self::close_report);
+        on(&self.report.retry, Self::retry);
         on(&self.report.verify, Self::verify);
         on(&self.report.trust, Self::ask_trust);
         on(&self.report.copy, Self::copy);
         let dialog = Rc::downgrade(self);
         self.choices.connect_changed(move || {
             with(&dialog, |dialog| {
-                dialog.choices.sync(&dialog.found.borrow())
+                dialog.keep_height();
+                dialog.choices.sync(&dialog.found.borrow());
             });
         });
 
@@ -196,14 +219,28 @@ impl Dialog {
         });
         self.window.add_controller(escape);
 
-        let owner = Rc::new(RefCell::new(Some(self.clone())));
-        let for_destroy = owner.clone();
-        self.window.connect_close_request(move |_| {
-            closed(&owner);
-            glib::Propagation::Proceed
+        // A check button would take Enter for itself.
+        let enter = gtk4::EventControllerKey::new();
+        enter.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let dialog = Rc::downgrade(self);
+        enter.connect_key_pressed(move |_, key, _, _| {
+            use gtk4::gdk::Key;
+            let mut taken = glib::Propagation::Proceed;
+            with(&dialog, |dialog| {
+                let focus = gtk4::prelude::GtkWindowExt::focus(&dialog.window);
+                let on_choice = focus.is_some_and(|focus| focus.is::<gtk4::CheckButton>());
+                if on_choice && matches!(key, Key::Return | Key::KP_Enter | Key::ISO_Enter) {
+                    dialog.go_on();
+                    taken = glib::Propagation::Stop;
+                }
+            });
+            taken
         });
-        // The main window takes this one with it, without asking it to close.
-        self.window.connect_destroy(move |_| closed(&for_destroy));
+        self.choices.root.add_controller(enter);
+
+        // The main window takes this one with it, without a request to close.
+        let owner = RefCell::new(Some(self.clone()));
+        self.window.connect_unmap(move |_| closed(&owner));
 
         let mut step = self.setup.step();
         let dialog = Rc::downgrade(self);
@@ -228,6 +265,7 @@ impl Dialog {
             let found = dialog.setup.look().await;
             drawn(&dialog.window).await;
             dialog.found.replace(found);
+            dialog.keep_height();
             dialog.choices.fill(&dialog.found.borrow());
         });
     }
@@ -238,6 +276,7 @@ impl Dialog {
             return;
         }
         self.by_hand.set(form.by_hand);
+        self.report.asked_by_hand.set(false);
         let plan = form.plan(&found);
         let mut steps = Vec::new();
         let save = match (form.use_existing, form.protect) {
@@ -254,15 +293,33 @@ impl Dialog {
         }
         steps.push((Step::SaveKey, save.into()));
         if !form.by_hand {
-            let account = account_text(self.setup.account());
-            steps.push((Step::Connect, format!("Connect to {account}")));
-            steps.push((Step::Install, "Add the key to the server".into()));
-            steps.extend(proof_steps());
+            steps.extend(self.install_steps());
         }
         self.show_progress(steps);
         let dialog = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let outcome = dialog.setup.start(plan).await;
+            dialog.show(outcome).await;
+        });
+    }
+
+    fn install_steps(&self) -> Vec<(Step, String)> {
+        let account = account_text(self.setup.account());
+        let mut steps = vec![
+            (Step::Connect, format!("Connect to {account}")),
+            (Step::Install, "Add the key to the server".into()),
+        ];
+        steps.extend(proof_steps());
+        steps
+    }
+
+    /// Try to add the key once more, instead of the user.
+    fn retry(self: &Rc<Self>) {
+        self.report.asked_by_hand.set(false);
+        self.show_progress(self.install_steps());
+        let dialog = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let outcome = dialog.setup.install_again().await;
             dialog.show(outcome).await;
         });
     }
@@ -300,10 +357,42 @@ impl Dialog {
         self.report.copy.set_label("Copied");
     }
 
-    fn show_progress(&self, steps: Vec<(Step, String)>) {
+    /// Keep the window at least as high as it is. One that shrinks and grows
+    /// again at once can stay small on X11, with the buttons out of reach.
+    fn keep_height(&self) {
+        let height = self.stack.height().max(self.stack.height_request());
+        self.stack.set_height_request(height);
+    }
+
+    /// Show `steps` in place of the page there is, unless they are done in a
+    /// moment.
+    fn show_progress(self: &Rc<Self>, steps: Vec<(Step, String)>) {
+        self.keep_height();
         self.progress.set_steps(steps);
-        self.stack.set_visible_child(&self.progress.root);
-        self.progress.cancel.grab_focus();
+        self.set_busy(true);
+        let dialog = Rc::downgrade(self);
+        let show = glib::timeout_add_local_once(PROGRESS_AFTER, move || {
+            with(&dialog, |dialog| {
+                dialog.waiting.take();
+                dialog.stack.set_visible_child(&dialog.progress.root);
+                dialog.progress.cancel.grab_focus();
+            });
+        });
+        self.waiting.replace(Some(show));
+    }
+
+    /// Whether the pages with choices take none, since one is carried out.
+    fn set_busy(&self, busy: bool) {
+        self.choices.root.set_sensitive(!busy);
+        self.report.root.set_sensitive(!busy);
+    }
+
+    fn end_progress(&self) {
+        if let Some(waiting) = self.waiting.take() {
+            waiting.remove();
+        }
+        self.set_busy(false);
+        self.keep_height();
     }
 
     async fn show(self: &Rc<Self>, outcome: Outcome) {
@@ -316,10 +405,12 @@ impl Dialog {
             "The session is unchanged. The key stays in {path}, and the next setup offers it."
         );
         let trust = self.by_hand.get();
+        let failed_to_add = matches!(outcome, Outcome::AddByHand(Some(_)));
         let page = match outcome {
             // The window is gone.
             Outcome::Cancelled => return,
             Outcome::Choose(why) => {
+                self.end_progress();
                 self.stack.set_visible_child(&self.choices.root);
                 self.window.set_default_widget(Some(&self.choices.go_on));
                 match why {
@@ -331,9 +422,12 @@ impl Dialog {
             Outcome::AddByHand(why) => {
                 self.report.asked_by_hand.set(true);
                 Page {
-                    title: "Add the key to the server".into(),
+                    title: match why {
+                        Some(_) => "The key could not be added".into(),
+                        None => "Add the key to the server".into(),
+                    },
+                    text: self.where_it_goes(why.is_some()),
                     reason: why,
-                    text: self.where_it_goes(),
                     verify: Some("Verify"),
                     trust,
                     ..Page::default()
@@ -368,12 +462,17 @@ impl Dialog {
                 }
             }
         };
+        self.end_progress();
         self.choices.clear_secrets();
         self.report.show(page, &line);
         self.stack.set_visible_child(&self.report.root);
-        let next = match self.report.verify.is_visible() {
-            true => &self.report.verify,
-            false => &self.report.close,
+        let report = &self.report;
+        let next = if failed_to_add {
+            &report.retry
+        } else if report.verify.is_visible() {
+            &report.verify
+        } else {
+            &report.close
         };
         self.window.set_default_widget(Some(next));
         next.grab_focus();
@@ -381,12 +480,16 @@ impl Dialog {
         self.report.key.select_region(0, 0);
     }
 
-    fn where_it_goes(&self) -> String {
+    fn where_it_goes(&self, failed: bool) -> String {
         let account = self.setup.account();
+        let add = match failed {
+            true => "Try again, or add this yourself, as one line",
+            false => "Add this as one line",
+        };
         format!(
-            "Add this as one line to ~/.ssh/authorized_keys in the home directory of {} on {}, or \
-             paste it where your provider asks for a public key. The session changes only \
-             once the key is verified.",
+            "{add} to ~/.ssh/authorized_keys in the home directory of {} on {}, or paste it where \
+             your provider asks for a public key. The session changes only once the key is \
+             verified.",
             account.user, account.host
         )
     }
@@ -397,12 +500,12 @@ impl Dialog {
         if !(report.forget.is_visible() && report.forget.is_active()) {
             return self.window.close();
         }
-        report.root.set_sensitive(false);
+        self.set_busy(true);
         let dialog = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let removed = dialog.setup.forget_password().await;
             let report = &dialog.report;
-            report.root.set_sensitive(true);
+            dialog.set_busy(false);
             match removed {
                 Ok(()) => dialog.window.close(),
                 Err(why) => {
@@ -446,6 +549,9 @@ fn closed(owner: &RefCell<Option<Rc<Dialog>>>) {
         return;
     };
     dialog.setup.cancel();
+    if let Some(waiting) = dialog.waiting.take() {
+        waiting.remove();
+    }
     dialog.choices.clear_secrets();
     dialog.window.set_default_widget(gtk4::Widget::NONE);
     gtk4::prelude::GtkWindowExt::set_focus(&dialog.window, gtk4::Widget::NONE);
@@ -477,12 +583,12 @@ struct StepRow {
 
 impl Progress {
     fn new() -> Self {
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
-        root.append(&titled("Setting up key login"));
+        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
+        content.append(&titled("Setting up key login"));
         let list = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        root.append(&list);
+        content.append(&list);
         let cancel = gtk4::Button::with_label("Cancel");
-        root.append(&button_row(&[&cancel]));
+        let root = page(&content, &[&cancel]);
         Self {
             root,
             list,
@@ -572,13 +678,15 @@ struct Report {
     copy: gtk4::Button,
     forget: gtk4::CheckButton,
     close: gtk4::Button,
+    /// Only after a try, and never beside `trust`.
+    retry: gtk4::Button,
     trust: gtk4::Button,
     verify: gtk4::Button,
 }
 
 impl Report {
     fn new() -> Self {
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
         let (title, hint, text) = (titled(""), page_label(""), page_label(""));
         let reason = error_label();
         reason.set_max_width_chars(TEXT_WIDTH);
@@ -594,6 +702,8 @@ impl Report {
         key_rows.append(&copy);
         let forget = gtk4::CheckButton::with_label("Forget the saved password");
         let close = gtk4::Button::with_label("Close");
+        let retry = gtk4::Button::with_label("Try Again");
+        retry.set_tooltip_text(Some("Connect and add the key once more"));
         let trust = gtk4::Button::with_label("Switch Without Verifying…");
         let verify = gtk4::Button::new();
         for row in [
@@ -603,10 +713,10 @@ impl Report {
             text.upcast_ref(),
             key_rows.upcast_ref(),
             forget.upcast_ref(),
-            button_row(&[&close, &trust, &verify]).upcast_ref(),
         ] {
-            root.append(row);
+            content.append(row);
         }
+        let root = page(&content, &[&close, &retry, &trust, &verify]);
         Self {
             root,
             title,
@@ -619,6 +729,7 @@ impl Report {
             copy,
             forget,
             close,
+            retry,
             trust,
             verify,
         }
@@ -630,8 +741,9 @@ impl Report {
         show_text(&self.hint, page.hint);
         show_text(&self.text, Some(&page.text));
         let verify = page.verify;
-        self.key_rows
-            .set_visible(self.asked_by_hand.get() && verify.is_some());
+        let by_hand = self.asked_by_hand.get() && verify.is_some();
+        self.key_rows.set_visible(by_hand);
+        self.retry.set_visible(by_hand && !page.trust);
         self.key.set_text(public_line);
         self.copy.set_label("Copy");
         self.forget.set_visible(page.forget);
