@@ -783,6 +783,12 @@ Re-verify these when bumping a dependency; these APIs have moved before.
 - Key setup handles one session at a time. It cannot replace or revoke a
   key: `authorized_keys` lines and key files are never removed, not with
   their session either.
+- Key setup tells accounts apart by user, host and port, not by jump host:
+  hosts that share an address behind different jump hosts are offered the
+  same key.
+- Key setup forgets the saved password only when its last page is closed
+  with **Close**, not with Escape or the window's own button.
+- The offer bar's buttons cannot be reached with the keyboard.
 - Key setup writes to `~/.ssh/authorized_keys` only. A server that reads
   another file (`AuthorizedKeysFile`, or dropbear's for root) fails the
   proof, and the key goes in by hand.
