@@ -32,7 +32,8 @@ with a **Limitations** section listing that feature's known gaps.
 3. **No secrets in code, commits, or logs.** Not even test fixtures.
    Secrets come only from the credential chain of doc 05 (OS keyring,
    enabled Bitwarden, prompt) — never in code, SQLite, logs, or plain
-   files.
+   files. The one exception is an SSH key the user chose to create without
+   a passphrase (doc 05 §Key passphrases).
 4. **No scope creep.** Implement the task as written. Ideas go in the
    report, not the diff.
 5. **Verification is part of the task.** Done means `cargo fmt
@@ -116,7 +117,7 @@ SECURITY.md      ← supported versions, private vulnerability reporting
 docs/            ← design docs 01–16, one per feature (doc 01 is the map)
 src/terminal/    ← TerminalBackend, VteBackend, GhosttyBackend, FakeBackend (doc 02)
 src/transport/   ← Transport, SSHTransport, SshConnection, supervisor, auth,
-                   host keys, jump, forward, credentials, local, serial,
+                   host keys, jump, forward, credentials, key setup, local, serial,
                    reconnect, transport factory (docs 03, 04, 05, 06)
 src/sftp/        ← SFTP task + commands, local file task (doc 07)
 src/vnc/          ← VNC client + framebuffer, engine task (doc 08)
@@ -128,7 +129,7 @@ src/logging/     ← diagnostics logging: log file, WAYTERM_LOG filter, panic ho
 src/macros/      ← macro model, recorder, input tap, key notation, playback (doc 12)
 src/ui/          ← GTK window, settings, status bar, tray, appearance (docs 01, 02, 11, 13)
 src/ui/tabs/     ← tab pages and connect flows, TerminalTab wiring, lifecycle, restore, tab and terminal actions (docs 02, 03, 04, 06, 08, 11)
-src/ui/dialogs/  ← auth, host key, session, folder, tunnels, host picker (docs 03, 04, 09)
+src/ui/dialogs/  ← auth, host key, key setup, session, folder, tunnels, host picker (docs 03, 04, 09)
 src/ui/panels/   ← side dock, session tree, SFTP sidebar, macros panel and editor (docs 01, 07, 09, 12)
 tests/           ← integration tests; tests/common is the shared sshd fixture (doc 15)
 benches/         ← cargo benchmarks (terminal output parsing)

@@ -4,8 +4,8 @@ SSH tabs pair a terminal with an SFTP sidebar over one shared,
 authenticated connection. This doc covers the connection and its pool,
 the terminal channel, keepalives, compression, server uptime,
 bandwidth, load and disks, host-key verification,
-the authentication chain, tmux persistence, jump hosts and port
-forwarding. Where secrets come from
+the authentication chain, key setup, tmux persistence, jump hosts and
+port forwarding. Where secrets come from
 is doc 05; the sidebar is doc 07.
 
 A connection manager that auto-accepts host keys is a MITM hole: that is
@@ -522,6 +522,99 @@ The second offer of the last row comes after every key has had its first
 one, since sshd counts each against `MaxAuthTries`, and the failure reason
 then says that the server may want SHA-1.
 
+## Key setup
+
+**Set Up Key Login…** on an SSH session (doc 09 §Session tree) moves it
+from a password to a key of its own: Wayterm makes the key, installs it on
+the server, proves that it signs in, and only then switches the session.
+Until that proof the session keeps its method, so a failure at any step
+leaves a session that still connects.
+
+Code: `src/transport/keys.rs` (key files), `src/transport/key_install.rs`
+(the server side and the proof), `src/ui/dialogs/key_setup.rs` with
+`key_setup/` (the dialog and its flow), `src/ui/tabs/key_offer.rs` (the
+offer after a password sign-in).
+
+### Key files
+
+- **One key per account.** A key belongs to one user, host and port, so it
+  can be revoked or lost without touching another server's, and servers
+  cannot link the user by a shared public key.
+- **Name.** `~/.ssh/wayterm_<user>@<host>_ed25519` (`_rsa` for RSA), with
+  `-<port>` after the host when it is not 22. The host is lowercased.
+  Characters outside `A-Z a-z 0-9 . _ -` become `_`, and a name changed
+  that way, or cut for length, gets a short hash of the account, so two
+  accounts never share a name.
+- **Type.** Ed25519, or RSA with 4096 bits for a server too old for it.
+- **Never overwritten.** Both files are created exclusively, the private one
+  with mode 0600 and `<name>.pub` with 0644; `~/.ssh` is created with 0700
+  when missing. When either name is taken, `_2`, `_3`, … follows.
+- **Comment.** `wayterm@<this computer's name>`, so a line in the server's
+  `authorized_keys` tells which machine it came from.
+- **The row** stores the path as `~/.ssh/…` (doc 09 §Schema). Passphrases
+  are doc 05 §Key passphrases.
+
+**Reuse.** When the account already has a key, the dialog offers that one
+first: the key of another session with the same user, host and port, else
+the file under the default name. This is also how a setup that stopped
+half way is picked up again.
+
+### Installing
+
+The install runs over an authenticated connection of the session: the
+pooled one if a tab holds it, else a fresh dial with the session's own
+method, prompts and host-key check, through its jump host if it has one.
+
+A `sh` script on an exec channel (`remote_script.rs`) appends the public
+key to `~/.ssh/authorized_keys`:
+
+- it creates the directory (0700) and file (0600) when missing, and takes
+  group and world write access from existing ones, which sshd's
+  `StrictModes` would refuse;
+- it ends an unterminated last line first, so the new key never joins it;
+- a key already there, whatever its options or comment, is not added again;
+- it runs `restorecon` where there is one;
+- it reports its result on a line of its own. No such line within 30 s, or
+  no shell at all, means that the key was not installed.
+
+It changes nothing else: `sshd_config` is never touched, and the server goes
+on accepting passwords, which the last page says.
+
+**By hand.** When the script cannot run (Windows, network gear, SFTP-only
+accounts) or reports a failure, the dialog shows the public key to copy and
+where it goes, and **Verify** goes on from there. **I'll add it myself**
+picks this path from the start, for a server that has no password to sign in
+with, such as a cloud machine whose provider takes a public key.
+
+### Verifying and switching
+
+The proof is a new connection, never a pooled one, that offers only this
+key: no agent, no password and no prompt. It checks the host key as the
+session does and goes through the same jump host. When it signs in, the row
+is read afresh and gets `auth_method` `key` and the `key_path`; nothing else
+in it changes. A failure shows the reason, with **Verify again**, and
+changes nothing; the key files, the saved passphrase and a line already
+added on the server stay for the next try.
+
+A server that wants a key **and** another factor fails the proof, so the
+session stays as it is.
+
+On the by-hand path, **Switch without verifying** is offered too, since that
+session may have no other way to sign in and the server may not exist yet;
+its first connect is then the proof.
+
+The saved password stays in the keyring as the way back, unless **Forget
+the saved password** is ticked on the last page. Tabs that are open keep
+their connection and method; the next one opened uses the key.
+
+### The offer after a password sign-in
+
+When a connect the user started succeeds on a saved session whose method is
+`password`, a bar above the terminal offers the setup: **Set Up…**, **Not
+Now**, which never asks for that session again, and **Don't Offer Again**,
+which stops it for all of them (doc 13 §Settings rows). It takes no focus,
+and reconnects and restored tabs do not show it.
+
 ## Tmux session persistence
 
 A per-session toggle (`sessions.tmux_enabled`). When on, `SSHTransport`
@@ -654,6 +747,16 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   belongs to the session, not to a host: editing the session's host or
   port keeps it, and a key the new host does not present makes it read as
   changed rather than unknown.
+- Key setup handles one session at a time. It cannot replace or revoke a
+  key: `authorized_keys` lines and key files are never removed, not with
+  their session either.
+- Key setup writes to `~/.ssh/authorized_keys` only. A server that reads
+  another file (`AuthorizedKeysFile`, or dropbear's for root) fails the
+  proof, and the key goes in by hand.
+- Only Wayterm knows a key's account: plain `ssh` needs an `IdentityFile`
+  entry to use it.
+- A password session that signed in with an agent's or default key is still
+  offered a key of its own.
 - A denied changed key shows on the tab as a plain host-key rejection.
 - Agent certificates are not offered, only plain keys. Of several agents,
   only the first that holds a key is asked, and only the default key
