@@ -11,6 +11,7 @@ Code: `src/transport/credentials.rs` (sources, the chain),
 `src/ui/tabs/credentials.rs` (the chain per tab), `src/ui/settings/credentials.rs`
 (the Settings page) and `credentials/saved.rs` under it (the table),
 `src/ui/dialogs/session/secret.rs` (save and forget on OK),
+`src/ui/dialogs/key_setup/passphrase.rs` (the key setup's passphrases),
 `src/ui/panels/session_tree.rs` (delete with the session).
 
 ## Credential chain
@@ -197,6 +198,34 @@ keyring without going through Wayterm. A Flatpak has no sudo to ask.
 - **Clone.** A cloned session gets a new id, so the original's keyring
   entries stay with the original.
 
+## Key passphrases
+
+A key made by the key setup (doc 04 §Key setup) is encrypted with one of:
+
+- **A generated passphrase**, the default: 160 random bits, saved in the
+  keyring as the session's `key_passphrase` and shown nowhere. It protects
+  a copied file or backup, and costs no typing. The desktop's keyring
+  manager can show it.
+- **A typed passphrase**, entered twice, saved to the keyring unless the
+  box is cleared. It is the default when the keyring cannot be reached,
+  which rules out a generated one.
+- **None**, after a warning that anyone who copies the file can sign in with
+  it. This is the one secret Wayterm writes to a plain file, only when the
+  user picks it.
+
+The passphrase is saved before the key file is written, and then looked up
+the way a connect will, the prompt aside. The setup goes on only when that
+finds the same passphrase, or nothing if it was not to be saved: no key
+reaches a server that the session could not unlock, whether for a failed
+save or because another source answers first. When the setup ends before the
+key file is written, the session's own entry is put back as it was
+(`KeyringSource::undo_store`); another tool's item is never touched.
+
+A key that another session already uses comes with a passphrase saved under
+that session's id. The setup copies it to this session's entry without
+showing it, and asks when there is none; a passphrase that does not open the
+key is refused.
+
 ## Session identity
 
 Each chain is built for a saved session's row id, and lookups key on it.
@@ -230,6 +259,12 @@ one entry. The Bitwarden source keys on the session name instead.
 - Bitwarden is read-only and matches one exact item name, so sessions
   that share a name resolve the same item, whatever host each points at.
   Two items with that name are a miss, not a choice.
+- A keyring lost or reset takes generated passphrases with it. The key is
+  then useless; the session signs in again once its method is set back to
+  password and a new key is set up.
+- Bitwarden answers a key passphrase with the item's login password (§Bitwarden),
+  so with it enabled the key setup refuses a typed passphrase that is not
+  saved to the keyring when such an item exists.
 - A secret typed at the prompt is not offered for saving; it only replaces
   a saved SSH password the server rejected.
 - Deleting a session whose corrected password was stored beside another

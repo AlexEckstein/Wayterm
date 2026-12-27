@@ -16,14 +16,23 @@ use crate::ui::settings::credentials::CredentialSettings;
 /// with the user's agent and default keys (doc 04 §Keys and agents). The
 /// settings come from `store`; without one (a page opened with no store)
 /// Bitwarden stays off.
-// used by ui::tabs::ssh, ui::tabs::vnc and ui::tabs::rdp
+// used by ui::tabs::vnc and ui::tabs::rdp
 pub(crate) fn credential_manager(
     session_id: i64,
     session_name: &str,
     store: Option<&SessionStore>,
 ) -> CredentialManager {
-    let session_id = session_id.to_string();
     let settings = store.map(CredentialSettings::load).unwrap_or_default();
+    credential_manager_with(session_id, session_name, &settings)
+}
+
+/// [`credential_manager`] with the settings given.
+pub(super) fn credential_manager_with(
+    session_id: i64,
+    session_name: &str,
+    settings: &CredentialSettings,
+) -> CredentialManager {
+    let session_id = session_id.to_string();
     let keyring = KeyringSource::new(&session_id, session_name);
     let keyring_unreachable = !keyring.available();
     let prompt = dialog_prompt(session_name, prompt_instructions(keyring_unreachable));

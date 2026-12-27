@@ -12,13 +12,15 @@ use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, pango};
 
 use crate::store::SessionStore;
-use crate::store::model::SessionConfig;
+use crate::store::model::{AuthMethod, SessionConfig, SessionType};
 use crate::transport::credentials::{CredentialError, CredentialSource, KeyringSource};
 use crate::ui::dialogs::folder::FolderDialog;
+use crate::ui::dialogs::key_setup;
 use crate::ui::dialogs::session::{
     SecretActions, SessionDialog, collect_folders, collect_peer_sessions,
 };
 use crate::ui::icons::{FOLDER_ICON, resolve_icon, session_type_icon};
+use crate::ui::tabs::key_offer::KEY_SETUP_ACTION;
 use crate::ui::widgets::{confirm, data, prompt_text, set_data, window_of};
 
 /// One row of the tree, in display order.
@@ -426,6 +428,7 @@ impl SessionTree {
                 "edit-session",
                 Box::new(move |tree| tree.edit_session(Some(id))),
             );
+            self.offer_key_setup(id, &menu);
             item(
                 "Clone Session",
                 "clone-session",
@@ -454,6 +457,30 @@ impl SessionTree {
             0,
         )));
         self.popover.popup();
+    }
+
+    /// Add Set Up Key Login… to the end of `menu` if session `id` can use it.
+    /// One with the key method gets it once its file proves unusable, as that
+    /// is read off the UI thread.
+    fn offer_key_setup(&self, id: i64, menu: &gio::Menu) {
+        let session = match self.store.get_session(id) {
+            Ok(session) if session.session_type == SessionType::SSH => session,
+            _ => return,
+        };
+        let item = gio::MenuItem::new(Some("Set Up Key Login…"), None);
+        let action = format!("win.{KEY_SETUP_ACTION}");
+        item.set_action_and_target_value(Some(&action), Some(&id.to_variant()));
+        if session.auth_method != Some(AuthMethod::Key) {
+            return menu.append_item(&item);
+        }
+        let (menu, position) = (menu.clone(), menu.n_items());
+        glib::MainContext::default().spawn_local(async move {
+            let home = std::env::home_dir();
+            let in_use = key_setup::key_in_use(&session, home.as_deref()).await;
+            if in_use.is_none() {
+                menu.insert_item(position, &item);
+            }
+        });
     }
 
     /// Register the tree's window actions (doc 11 §Handlers):
@@ -966,6 +993,52 @@ pub(in crate::ui) mod gtk_tests {
             child = widget.next_sibling();
         }
         window.destroy();
+    }
+
+    pub(in crate::ui) fn the_menu_offers_key_login_where_it_can_be_set_up() {
+        use crate::store::model::{AuthMethod, SessionType};
+        use crate::transport::keys;
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = runtime.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let account = keys::Account {
+            user: "u".into(),
+            host: "h".into(),
+            port: 22,
+        };
+        let key = keys::generate(keys::KeyKind::Ed25519, None, "test").unwrap();
+        let key = keys::write(&dir.path().join("ssh"), &account, &key).unwrap();
+        let missing = dir.path().join("missing");
+        let with_key = |path: &std::path::Path| crate::store::model::SessionConfig {
+            auth_method: Some(AuthMethod::Key),
+            key_path: Some(path.display().to_string()),
+            ..Default::default()
+        };
+        for (session, offered) in [
+            (Default::default(), true),
+            (with_key(&missing), true),
+            (with_key(&key), false),
+            (
+                crate::store::model::SessionConfig {
+                    session_type: SessionType::VNC,
+                    ..Default::default()
+                },
+                false,
+            ),
+        ] {
+            let store = Rc::new(SessionStore::in_memory().unwrap());
+            let id = store.insert_session(&session).unwrap();
+            let tree = SessionTree::new(store, |_| {});
+            let menu = gio::Menu::new();
+            tree.offer_key_setup(id, &menu);
+            // The file is read elsewhere.
+            for _ in 0..100 {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(menu.n_items(), i32::from(offered), "{session:?}");
+        }
     }
 
     /// Folders nest their contents, expand on demand, and selection maps

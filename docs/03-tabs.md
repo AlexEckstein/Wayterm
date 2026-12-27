@@ -9,8 +9,9 @@ serial in doc 06, RDP and VNC in doc 08.
 
 Code: `src/transport/types.rs`, `factory.rs`, `reconnect.rs` (display-free);
 `src/ui/tabs/` — `mod.rs` (the page core), the per-type connect flows,
-`terminal_tab.rs`, `resilience.rs`, `ended.rs`, `label.rs`, `actions.rs`,
-`state.rs`, `restore.rs`; `src/ui/dialogs/host_picker.rs`,
+`terminal_tab.rs`, `resilience.rs`, `ended.rs`, `key_offer.rs` (doc 04 §The
+offer after a password sign-in), `label.rs`, `actions.rs`, `state.rs`,
+`restore.rs`; `src/ui/dialogs/host_picker.rs`,
 `src/ui/status_bar.rs`, `status_bar/segments.rs` and
 `status_bar/settings.rs`, `src/ui/tray.rs`.
 
@@ -250,9 +251,10 @@ ignored, so lists from older and newer builds both restore.
 rename, debounced by 2 s so a rename is one write, and once more on exit.
 At launch it reopens the saved tabs in order (by position, then age, then
 session id) and focuses the last one. Restored session tabs connect as
-they open, like new ones but without the duplicate-tmux notice; a tab
-whose session no longer exists reopens detached (label and close button
-only). A corrupt list costs one launch's layout, never the launch.
+they open, like new ones but without the duplicate-tmux notice and the key
+login offer (doc 04 §The offer after a password sign-in); a tab whose
+session no longer exists reopens detached (label and close button only). A
+corrupt list costs one launch's layout, never the launch.
 
 ## Status bar
 

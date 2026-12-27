@@ -7,8 +7,8 @@ same database are doc 13 §Settings rows.
 
 Code: `src/store/` (`db.rs` the store, `model.rs` the row types),
 `src/ui/panels/session_tree.rs`, `src/ui/dialogs/session.rs` with
-`session/model.rs` and `session/secret.rs`, `src/ui/dialogs/folder.rs`,
-`src/ui/icons.rs`.
+`session/model.rs`, `session/key_file.rs` and `session/secret.rs`,
+`src/ui/dialogs/folder.rs`, `src/ui/icons.rs`.
 
 ## Database
 
@@ -179,7 +179,9 @@ sessions — each with its icon.
   whole in their tooltip.
 - **Context menu** (right-click): New Folder, Edit Folder, Delete Folder
   on folders; New Session, Edit Session, Clone Session, Delete Session on
-  sessions. Deletes ask first.
+  sessions, and on SSH sessions without a usable key **Set Up Key Login…**
+  (doc 04 §Key setup).
+  Deletes ask first.
 - **Activate** (double-click, Return): a session opens in a new tab; a
   folder expands or collapses.
 - **Drag and drop:** dragging a session or folder onto a folder moves it
@@ -209,7 +211,15 @@ and is display-free; the GTK part only gathers `DialogFields`.
   values are stored:
   - **SSH:** auth method; for the password and key methods, the password
     or key passphrase with its **Save … to keyring** box and, when one is
-    saved, a **Forget** button (doc 05 §Saving and deleting); jump host (only
+    saved, a **Forget** button (doc 05 §Saving and deleting); for the key
+    method the key file (`key_path`), typed or picked with **Browse…**, with
+    a line below that says what the file is, or why it cannot be used: none
+    chosen, missing, unreadable, a public key, not a key. That line never
+    blocks OK, since a file can arrive later. **Browse…** starts beside the
+    current key, else in `~/.ssh`, and writes a path under the home directory
+    as `~/…`. While the file is a key without a passphrase, an empty
+    passphrase field takes none. Any other method hides the key file and
+    keeps the stored path; jump host (only
     SSH sessions that do not themselves jump; depth > 1 and self-jump are
     refused); forward rules (the Tunnels dialog's editor, doc 04
     §Tunnels dialog); tmux toggle and name (doc 04 §Tmux session
@@ -290,9 +300,8 @@ and a reset to the default.
   is, so a later change to a table's columns needs its own step for
   databases created before it.
 - `sort_order` is never edited: siblings sort by name.
-- The dialog edits none of `key_path`, `font_family`, `font_size`,
+- The dialog edits none of `font_family`, `font_size`,
   `opacity`, `ssh_options` beyond its `compression`, `host_key_policy`,
   `host_keys`, `vnc_options` or `vnc_color_depth`; imports and JSON
   restores can set them (`host_keys` also grows at the changed-key prompt,
-  doc 04). The key method picked there, its passphrase field included, is
-  of use only when an import or a JSON restore has set the key path.
+  doc 04).

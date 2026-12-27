@@ -47,8 +47,10 @@ use crate::ui::widgets::{centered_label, data, data_or_default, set_data, window
 pub mod actions;
 pub mod bar;
 mod credentials;
+pub(crate) mod dial;
 mod duplicate;
 pub mod ended;
+pub(crate) mod key_offer;
 pub mod label;
 mod local;
 mod monitor;
@@ -147,6 +149,9 @@ struct PageState {
     redial: RefCell<Option<(u64, RedialReply)>>,
     /// The next connect was asked for by the user, so it takes focus.
     focus_on_connect: Cell<bool>,
+    /// The user opened the tab and it has not connected yet; never set on a
+    /// restored one. Its first connect may offer key login ([`key_offer`]).
+    newly_opened: Cell<bool>,
     status: RefCell<PageStatus>,
     /// The SSH connection's counters, from its last connect.
     traffic: RefCell<Option<Arc<Traffic>>>,
@@ -183,14 +188,15 @@ impl SessionTab {
         store: &Rc<SessionStore>,
     ) -> gtk4::Widget {
         let (page, dropped_tmux) = Self::open_page(notebook, session, store);
+        state(&page).newly_opened.set(true);
         if dropped_tmux && duplicate::notice_enabled(store) {
             duplicate::show_tmux_notice(window_of(notebook).as_ref(), store);
         }
         page
     }
 
-    /// [`open`](Self::open) without the notice, for tabs restored at
-    /// startup.
+    /// [`open`](Self::open) without the notice and the key login offer, for
+    /// tabs restored at startup.
     pub fn restore(
         notebook: &gtk4::Notebook,
         session: &SessionConfig,

@@ -24,7 +24,7 @@ live; there is no Apply button.
 | Open SFTP on connect | `sftp_on_connect` | to SSH tabs connected afterwards (doc 07 §Connection model); local tabs never open it (doc 07 §Local tabs) |
 | Minimize to tray on close | `minimize_to_tray` | at each window close (doc 03 §Tray) |
 | Ghostty terminal | `default_backend` (`ghostty`/`vte`) | to tabs opened afterwards, for sessions without their own; disabled with a "rebuild with the backend-ghostty feature to enable" tooltip in a build without the feature (doc 02 §Backend selection) |
-| Clear all reminders | writes `1` to `duplicate_tmux_notice` and `confirm_close_notice` | every "Do not show me again" notice shows again; greyed out while none is silenced |
+| Clear all reminders | writes `1` to `duplicate_tmux_notice`, `confirm_close_notice` and `key_setup_offer`, and empties `key_setup_declined` | every "Do not show me again" notice shows again, and key login is offered again; greyed out while nothing is silenced |
 
 Each switch writes `1`/`0`. The stored values are pushed to the modules
 that act on them at startup and after every change.
@@ -152,6 +152,8 @@ once, inside a transaction, when the table is empty.
 | `status_bar_items` | — | the status bar segments that are shown, e.g. `state,endpoint,cpu`; missing = all of `state,endpoint,cpu,memory,disk,bandwidth,uptime,elapsed,savings`, names it does not know are skipped (§Customize) |
 | `duplicate_tmux_notice` | — | missing = on; off after "Do not show me again" on the duplicate-tab tmux notice |
 | `confirm_close_notice` | — | missing = on; off after closing with "Do not show me again" ticked |
+| `key_setup_offer` | — | missing = on; off after "Don't Offer Again" on the key setup bar (doc 04 §The offer after a password sign-in) |
+| `key_setup_declined` | — | JSON list of the session ids that answered that bar with "Not Now" |
 | `bitwarden.enabled` | — | missing = **off** (doc 05 §Settings) |
 | `bitwarden.bin` | — | missing or blank = `bw` |
 | `import_offered` | — | set once the first-run import page was shown |

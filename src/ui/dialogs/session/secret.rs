@@ -217,6 +217,13 @@ impl SecretRows {
         apply_saved(self.secret, saved, &self.entry, &self.forget);
     }
 
+    /// Take no secret where none is needed; one already typed stays
+    /// editable, and Forget works either way.
+    pub(super) fn set_needed(&self, needed: bool) {
+        let typed = !self.entry.text().is_empty();
+        self.entry.set_sensitive(needed || typed);
+    }
+
     pub(super) fn change(&self, type_index: u32, auth_index: u32) -> Option<SecretChange> {
         let typed = Zeroizing::new(self.entry.text().to_string());
         self.secret.change(

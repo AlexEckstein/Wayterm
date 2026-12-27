@@ -1,13 +1,19 @@
 //! The dialog's display-free mapping: [`config_from_fields`] and the
 //! per-type helpers.
 
+use std::path::Path;
+
 use crate::store::SessionStore;
 use crate::store::model::{
     AuthMethod, Folder, RDP_COLOR_DEPTHS, SERIAL_DATA_BITS, SERIAL_FLOW_CONTROLS, SERIAL_PARITIES,
     SERIAL_STOP_BITS, SessionConfig, SessionType,
 };
+use crate::transport::keys::{
+    Account, KeyFile, KeyKind, generate, generate_passphrase, inspect, write,
+};
 use crate::ui::dialogs::tunnels::model::ForwardRuleDraft;
 
+use super::key_file::{describe, start_folder};
 use super::{
     DEFAULT_SERIAL_BAUD, DialogFields, JUMP_NONE_LABEL, OVERRIDE_DEFAULT_LABEL, TYPE_INDEX_LOCAL,
     TYPE_INDEX_RDP, TYPE_INDEX_SERIAL, TYPE_INDEX_SSH, TYPE_INDEX_VNC, auth_index_for,
@@ -16,6 +22,99 @@ use super::{
     jump_missing_label, jump_picker_model, parse_resolution, resolve_jump, scheme_picker,
     session_type_from_index, type_index_for,
 };
+
+/// The key path is the shown one for the key method; any other method hides
+/// the field and keeps the stored path.
+#[test]
+fn the_key_path_stores_for_the_key_method_only() {
+    let saved = |method: AuthMethod, stored: Option<&str>, shown: &str| {
+        let fields = DialogFields {
+            auth_index: auth_index_for(Some(&method)),
+            key_path: shown.to_string(),
+            base: SessionConfig {
+                key_path: stored.map(str::to_string),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config_from_fields(&fields, &[], &[]).key_path
+    };
+    let key = Some("~/.ssh/id_web".to_string());
+    assert_eq!(saved(AuthMethod::Key, None, " ~/.ssh/id_web\n"), key);
+    assert_eq!(saved(AuthMethod::Key, Some("/old"), "~/.ssh/id_web"), key);
+    assert_eq!(saved(AuthMethod::Key, Some("/old"), "  "), None);
+    for method in [
+        AuthMethod::Password,
+        AuthMethod::Agent,
+        AuthMethod::KeyboardInteractive,
+        AuthMethod::None,
+    ] {
+        assert_eq!(saved(method.clone(), Some("~/.ssh/id_web"), "/typed"), key);
+        assert_eq!(saved(method, None, "/typed"), None);
+    }
+
+    let rdp = DialogFields {
+        type_index: TYPE_INDEX_RDP,
+        auth_index: auth_index_for(Some(&AuthMethod::Key)),
+        key_path: "/typed".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(config_from_fields(&rdp, &[], &[]).key_path, None);
+}
+
+#[test]
+fn the_key_file_line_names_the_key_or_the_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let account = Account {
+        user: "deploy".into(),
+        host: "web".into(),
+        port: 22,
+    };
+    let line = |path: &Path| describe(Some(&inspect(path)));
+    let passphrase = generate_passphrase();
+    for (passphrase, expected) in [
+        (None, "Ed25519 key without a passphrase."),
+        (Some(&passphrase), "Ed25519 key with a passphrase."),
+    ] {
+        let key = generate(KeyKind::Ed25519, passphrase.map(|p| p.as_str()), "").unwrap();
+        let path = write(dir.path(), &account, &key).unwrap();
+        assert_eq!(line(&path), (expected.to_string(), false));
+        let (text, problem) = line(&path.with_extension("pub"));
+        assert!(text.starts_with("This is a public key.") && problem);
+    }
+    std::fs::write(at("notes"), "not a key").unwrap();
+    for (path, expected) in [
+        (at("missing"), "There is no such file."),
+        (at("notes"), "This is not a private key."),
+        (at(""), "Could not read a key: not a regular file"),
+    ] {
+        assert_eq!(line(&path), (expected.to_string(), true));
+    }
+    assert_eq!(describe(None), ("No key file chosen.".to_string(), false));
+    let unknown = KeyFile::Key {
+        encrypted: true,
+        public: None,
+    };
+    assert_eq!(describe(Some(&unknown)).0, "Private key with a passphrase.");
+}
+
+#[test]
+fn browsing_starts_beside_the_current_key_else_in_the_ssh_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let start = |path: &str| start_folder(path, Some(home.path()));
+    assert_eq!(start(""), None);
+    let ssh_dir = home.path().join(".ssh");
+    let keys = home.path().join("keys");
+    for dir in [&ssh_dir, &keys] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    assert_eq!(start("~/keys/id_web"), Some(keys));
+    for elsewhere in ["", "id_web", "/nonexistent-wayterm/id_web"] {
+        assert_eq!(start(elsewhere), Some(ssh_dir.clone()), "{elsewhere:?}");
+    }
+    assert_eq!(start_folder("", None), None);
+}
 
 fn sample_folders() -> Vec<Folder> {
     vec![

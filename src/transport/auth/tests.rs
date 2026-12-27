@@ -1056,6 +1056,40 @@ async fn an_agent_session_without_an_agent_says_so() {
     );
 }
 
+/// OpenSSL's container for an encrypted key, which russh does not report as
+/// encrypted.
+#[tokio::test]
+async fn an_encrypted_pkcs8_key_asks_for_its_passphrase_and_signs_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("key");
+    let passphrase = "a passphrase";
+    let made = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ecdsa", "-m", "PKCS8", "-N", passphrase, "-f"])
+        .arg(&path)
+        .status();
+    if !made.is_ok_and(|status| status.success()) {
+        println!("Skipping: no ssh-keygen");
+        return;
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----"));
+    let public = std::fs::read_to_string(path.with_extension("pub")).unwrap();
+    let (result, log) = Attempt {
+        script: Script {
+            offers: vec![KEY],
+            accepts_key: Some(PublicKey::from_openssh(&public).unwrap()),
+            ..Script::default()
+        },
+        prompt: Some(Some(passphrase)),
+        key_path: Some(path),
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    result.unwrap();
+    assert_eq!(log, ["prompt", "key"]);
+}
+
 // ---------------------------------------------------------------------------
 // RSA signatures (doc 04 §RSA signatures)
 // ---------------------------------------------------------------------------
@@ -1135,6 +1169,10 @@ async fn an_rsa_key_is_never_offered_with_sha1() {
         for (result, log) in sign_in_with_rsa(&key, rsa_server(&key, None, sig_algs)).await {
             let reason = failure(result);
             assert!(reason.contains(why), "{reason}");
+            if reason.starts_with("publickey") {
+                // Only a key that was offered can have been turned down.
+                assert_eq!(reason.starts_with(KEY_REJECTED), !offered.is_empty());
+            }
             assert_eq!(log, offered);
         }
     }

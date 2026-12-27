@@ -16,7 +16,7 @@ use crate::store::SessionStore;
 use crate::transport::connection::SshConnection;
 use crate::transport::supervisor::ConnectionSupervisor;
 use crate::transport::types::TransportState;
-use crate::ui::dialogs::tunnels;
+use crate::ui::dialogs::{key_setup, tunnels};
 use crate::ui::panels::macros_panel::MacrosPanel;
 use crate::ui::panels::session_tree::SessionTree;
 use crate::ui::panels::sftp_sidebar::{self, SftpButton};
@@ -271,6 +271,8 @@ impl MainWindow {
 
         install_toggle_sftp(&window, &notebook, &dock);
         install_tunnels_action(&window, &notebook, &store);
+        let for_switched = session_tree.clone();
+        key_setup::install_action(&window, &store, move || for_switched.refresh());
         terminal_actions::install(&window, &notebook);
         tabs::actions::install(&window, &notebook, home.upcast_ref(), &store);
         install_view_actions(&window, &notebook, &dock, &session_tree);

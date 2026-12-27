@@ -12,7 +12,7 @@
 //! For the password and key methods the SSH group also takes the password
 //! or key passphrase (`secret`), kept only long enough to hand to the
 //! keyring when its save box is checked — the session row never holds it
-//! (doc 05).
+//! (doc 05). The key method has the key file too (`key_file`).
 //!
 //! The tmux entry shows the full remote name (`wayterm-<suffix>`), which
 //! is what `tmux list-sessions` prints; the row stores the bare suffix.
@@ -24,18 +24,21 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 
 use crate::store::model::{
-    DEFAULT_SERIAL_BAUD, Folder, RDP_COLOR_DEPTH_DEFAULT, RDP_COLOR_DEPTHS, SERIAL_DATA_BITS,
-    SERIAL_DATA_BITS_DEFAULT, SERIAL_FLOW_CONTROL_DEFAULT, SERIAL_FLOW_CONTROLS, SERIAL_PARITIES,
-    SERIAL_PARITY_DEFAULT, SERIAL_STOP_BITS, SERIAL_STOP_BITS_DEFAULT, SessionConfig, SessionType,
-    vocab_index,
+    AuthMethod, DEFAULT_SERIAL_BAUD, Folder, RDP_COLOR_DEPTH_DEFAULT, RDP_COLOR_DEPTHS,
+    SERIAL_DATA_BITS, SERIAL_DATA_BITS_DEFAULT, SERIAL_FLOW_CONTROL_DEFAULT, SERIAL_FLOW_CONTROLS,
+    SERIAL_PARITIES, SERIAL_PARITY_DEFAULT, SERIAL_STOP_BITS, SERIAL_STOP_BITS_DEFAULT,
+    SessionConfig, SessionType, vocab_index,
 };
+use crate::transport::keys::KeyFile;
 use crate::ui::dialogs::tunnels::editor::RuleEditor;
 use crate::ui::dialogs::tunnels::model::{ForwardRuleDraft, V2_NOTE, drafts_from_rules};
 use crate::ui::icons::{IconPicker, session_type_icon};
 use crate::ui::widgets::{Modal, button_row, dim_label, error_label, release_wheel, set_margins};
 
+mod key_file;
 mod model;
 mod secret;
+pub(in crate::ui) use key_file::KeyFileField;
 pub use model::*;
 pub use secret::{ForgetSecretFn, SecretActions, SecretSavedFn, StoreSecretFn};
 use secret::{KEY_PASSPHRASE, PASSWORD, SecretChange, SecretRows, SshSecret};
@@ -188,6 +191,7 @@ struct Widgets {
     port: gtk4::SpinButton,
     username: gtk4::Entry,
     auth: gtk4::DropDown,
+    key_file: KeyFileField,
     secrets: [SecretRows; 2],
     icon: IconPicker,
     tmux: gtk4::CheckButton,
@@ -225,6 +229,7 @@ impl Widgets {
             port: self.port.value() as u32,
             username: self.username.text().into(),
             auth_index: self.auth.selected(),
+            key_path: self.key_file.path(),
             icon: self.icon.icon().unwrap_or_default(),
             tmux_enabled: self.tmux.is_active(),
             tmux_session_name: self.tmux_name.text().into(),
@@ -253,7 +258,7 @@ impl Widgets {
     }
 
     fn apply_auth(&self) {
-        show_secret_for(&self.secrets, self.auth.selected());
+        show_auth_rows(&self.key_file, &self.secrets, self.auth.selected());
     }
 
     /// What OK does to the keyring; the auth methods exclude each other,
@@ -284,6 +289,7 @@ impl Widgets {
         self.username.set_text(&text(&config.username));
         self.auth
             .set_selected(auth_index_for(config.auth_method.as_ref()));
+        self.key_file.set_path(&text(&config.key_path));
         self.icon
             .set_default(session_type_icon(&config.session_type));
         self.icon.set_icon(config.icon.as_deref());
@@ -330,8 +336,11 @@ impl Widgets {
     }
 }
 
-/// Show the secret the chosen auth method uses.
-fn show_secret_for(secrets: &[SecretRows], auth_index: u32) {
+/// Show the key file and the secret as far as the chosen auth method uses
+/// them.
+fn show_auth_rows(key_file: &KeyFileField, secrets: &[SecretRows], auth_index: u32) {
+    let key = auth_index == auth_index_for(Some(&AuthMethod::Key));
+    key_file.widget().set_visible(key);
     for secret in secrets {
         secret.rows.set_visible(secret.secret.shows_for(auth_index));
     }
@@ -507,10 +516,23 @@ impl SessionDialog {
         form.add("Icon:", icon.widget());
 
         let mut ssh = FormGrid::new(6);
+        let key_file = KeyFileField::new();
+        ssh.span(key_file.widget());
         let secrets = [&PASSWORD, &KEY_PASSPHRASE].map(SecretRows::new);
         for secret in &secrets {
             ssh.span(&secret.rows);
         }
+        let [_, passphrase] = secrets.clone();
+        key_file.connect_checked(move |file| {
+            let unencrypted = matches!(
+                file,
+                Some(KeyFile::Key {
+                    encrypted: false,
+                    ..
+                })
+            );
+            passphrase.set_needed(!unencrypted);
+        });
 
         let tmux = gtk4::CheckButton::with_label(TMUX_LABEL);
         ssh.span(&tmux);
@@ -644,6 +666,7 @@ impl SessionDialog {
             port,
             username,
             auth,
+            key_file,
             secrets,
             icon,
             tmux,
@@ -710,11 +733,11 @@ impl SessionDialog {
         );
 
         // Not the whole of `widgets`, which holds the dropdown itself.
-        let for_auth = widgets.secrets.clone();
+        let (key_file, secrets) = (widgets.key_file.clone(), widgets.secrets.clone());
         widgets
             .auth
             .connect_notify_local(Some("selected"), move |auth, _| {
-                show_secret_for(&for_auth, auth.selected());
+                show_auth_rows(&key_file, &secrets, auth.selected());
             });
         widgets.apply_auth();
 
@@ -765,6 +788,9 @@ impl SessionDialog {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(in crate::ui) use key_file::gtk_tests as key_file_gtk_tests;
 
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
 #[cfg(test)]

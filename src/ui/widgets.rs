@@ -1,6 +1,7 @@
 //! Small GTK helpers shared by the dialogs, tabs and sidebars.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -112,6 +113,20 @@ pub fn button_row(buttons: &[&gtk4::Button]) -> gtk4::Box {
     row
 }
 
+/// Close `window` on Escape, which plain GTK4 windows do not do.
+pub fn close_on_escape(window: &(impl IsA<gtk4::Window> + IsA<gtk4::Widget>)) {
+    let keys = gtk4::EventControllerKey::new();
+    let weak = window.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| match weak.upgrade() {
+        Some(window) if key == gtk4::gdk::Key::Escape => {
+            window.close();
+            glib::Propagation::Stop
+        }
+        _ => glib::Propagation::Proceed,
+    });
+    window.add_controller(keys);
+}
+
 /// A modal window built by the caller: buttons write their answer into
 /// `result` and close the window.
 pub struct Modal<T> {
@@ -147,15 +162,13 @@ impl<T: 'static> Modal<T> {
     }
 
     /// Present the window and run a nested main loop until it closes, so
-    /// the caller stays synchronous. `None` = closed without an answer.
+    /// the caller stays synchronous. `None` = closed without an answer, by
+    /// itself or with its parent.
     pub fn run(self) -> Option<T> {
         let done = Rc::new(std::cell::Cell::new(false));
         let closed = done.clone();
-        self.window.connect_close_request(move |window| {
-            closed.set(true);
-            window.set_visible(false);
-            glib::Propagation::Proceed
-        });
+        // A parent takes its dialogs with it, without a request to close.
+        self.window.connect_unmap(move |_| closed.set(true));
         self.window.present();
         while !done.get() {
             glib::MainContext::default().iteration(true);
@@ -190,18 +203,7 @@ pub fn prompt_text(parent: Option<&gtk4::Window>, title: &str, initial: &str) ->
     entry.set_text(initial);
     entry.set_activates_default(true);
     entry.set_hexpand(true);
-    // Plain GTK4 windows do not close on Escape.
-    let escape = gtk4::EventControllerKey::new();
-    let window = modal.window.clone();
-    escape.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk4::gdk::Key::Escape {
-            window.close();
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-    entry.add_controller(escape);
+    close_on_escape(&modal.window);
 
     let text = entry.clone();
     let buttons = ok_cancel_row(&modal, move || Some(text.text().to_string()));
@@ -211,6 +213,18 @@ pub fn prompt_text(parent: Option<&gtk4::Window>, title: &str, initial: &str) ->
     vbox.append(&buttons);
     modal.window.set_child(Some(&vbox));
     modal.run()
+}
+
+/// The local path of a file-dialog answer; `None` when cancelled.
+pub fn picked_path(file: Result<gio::File, glib::Error>) -> Option<PathBuf> {
+    match file {
+        Ok(file) => file.path(),
+        Err(err) if err.matches(gtk4::DialogError::Dismissed) => None,
+        Err(err) => {
+            tracing::warn!(error = %err, "file dialog failed");
+            None
+        }
+    }
 }
 
 /// `[Cancel] [accept]` alert; `on_accept` runs only if the user accepts.
@@ -295,17 +309,6 @@ pub fn confirm_with(
             on_accept();
         }
     });
-    // Plain GTK4 windows do not close on Escape.
-    let escape = gtk4::EventControllerKey::new();
-    let for_escape = window.clone();
-    escape.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk4::gdk::Key::Escape {
-            for_escape.close();
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-    window.add_controller(escape);
+    close_on_escape(&window);
     window
 }
