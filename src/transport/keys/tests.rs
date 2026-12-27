@@ -543,6 +543,46 @@ fn a_key_another_session_uses_comes_before_the_default_file() {
     );
 }
 
+/// A setup that stopped half way may have left its key under a later name,
+/// or one of the other type.
+#[test]
+fn the_newest_of_the_accounts_own_files_is_found() {
+    let (home, ssh_dir) = home_with_default_key();
+    let default = ssh_dir.join(default_name(&web(), KeyKind::Ed25519));
+    let second = write(&ssh_dir, &web(), &ed25519(None)).unwrap();
+    assert!(second.to_str().unwrap().ends_with("_ed25519_2"));
+    let rsa = ssh_dir.join(default_name(&web(), KeyKind::Rsa4096));
+    std::fs::copy(&default, &rsa).unwrap();
+    for name in ["_old", "_2.bak"] {
+        let other = format!("{}{name}", default.display());
+        std::fs::copy(&default, other).unwrap();
+    }
+    let at = |path: &Path, seconds| {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(time))
+            .unwrap();
+    };
+    for order in [[&default, &rsa, &second], [&second, &default, &rsa]] {
+        for (seconds, path) in (1..).zip(order) {
+            at(path, seconds);
+        }
+        let newest_first: Vec<_> = order.into_iter().rev().cloned().collect();
+        assert_eq!(own_files(&web(), &ssh_dir), newest_first);
+        let found = find_existing(&web(), &[], &ssh_dir, Some(home.path())).unwrap();
+        assert_eq!(found.path, collapse_tilde(order[2], Some(home.path())));
+    }
+    std::fs::write(&rsa, "").unwrap();
+    let found = find_existing(&web(), &[], &ssh_dir, None).unwrap();
+    assert_eq!(
+        Path::new(&found.path),
+        default,
+        "one that is no key is passed over"
+    );
+}
+
 #[test]
 fn an_account_without_a_usable_key_has_none() {
     let (home, ssh_dir) = home_with_default_key();

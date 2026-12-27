@@ -492,8 +492,36 @@ pub struct ExistingKey {
     pub session: Option<(i64, String)>,
 }
 
+/// The private key files under the account's own names ([`write`]), the
+/// newest first.
+pub fn own_files(account: &Account, ssh_dir: &Path) -> Vec<PathBuf> {
+    let names = KeyKind::ALL.map(|kind| default_name(account, kind));
+    let is_own = |file: &str| {
+        names
+            .iter()
+            .any(|name| match file.strip_prefix(name.as_str()) {
+                Some("") => true,
+                Some(rest) => rest
+                    .strip_prefix('_')
+                    .is_some_and(|number| number.parse::<u32>().is_ok()),
+                None => false,
+            })
+    };
+    let entries = std::fs::read_dir(ssh_dir).into_iter().flatten().flatten();
+    let mut files: Vec<_> = entries
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_own))
+        .filter_map(|entry| {
+            let path = entry.path();
+            let modified = std::fs::metadata(&path).and_then(|file| file.modified());
+            Some((modified.ok()?, path))
+        })
+        .collect();
+    files.sort();
+    files.into_iter().rev().map(|(_, path)| path).collect()
+}
+
 /// The key the account already has: one that a session signs in with, else
-/// a file under the default name.
+/// the newest of its [`own_files`], which a setup that stopped half way left.
 pub fn find_existing(
     account: &Account,
     sessions: &[SessionConfig],
@@ -513,8 +541,7 @@ pub fn find_existing(
             })
         });
     used.or_else(|| {
-        KeyKind::ALL
-            .map(|kind| ssh_dir.join(default_name(account, kind)))
+        own_files(account, ssh_dir)
             .into_iter()
             .find(|path| is_key(path))
             .map(|path| ExistingKey {
