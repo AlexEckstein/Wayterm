@@ -27,6 +27,11 @@ pub(crate) async fn run_script(
                 }
             }
             ChannelMsg::Eof | ChannelMsg::Close => break,
+            // The server refused to run `sh`.
+            ChannelMsg::Failure => {
+                let _ = channel.close().await;
+                return None;
+            }
             _ => {}
         }
     }
