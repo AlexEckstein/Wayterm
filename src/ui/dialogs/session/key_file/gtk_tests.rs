@@ -28,6 +28,7 @@ fn home_with_key() -> (tempfile::TempDir, PathBuf) {
         user: "deploy".into(),
         host: "web".into(),
         port: 22,
+        jump: None,
     };
     let key = generate(KeyKind::Ed25519, None, "").unwrap();
     let path = write(&home.path().join(".ssh"), &account, &key).unwrap();

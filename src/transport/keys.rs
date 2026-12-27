@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::store::model::{AuthMethod, SessionConfig, SessionType, collapse_tilde, expand_tilde};
+use crate::transport::jump::hop_params;
 
 /// Far above any key file: the largest RSA key takes about 13 KB.
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
@@ -41,31 +42,49 @@ pub struct Account {
     pub user: String,
     pub host: String,
     pub port: u16,
+    /// Host and port of the jump host: behind another one, the same address
+    /// can be another machine.
+    pub jump: Option<(String, u16)>,
 }
 
 impl Account {
-    /// `None` for a session that is not SSH, or has no host or username.
-    pub fn from_session(session: &SessionConfig) -> Option<Self> {
-        let filled = |field: &Option<String>| {
-            let text = field.as_deref()?.trim();
-            (!text.is_empty()).then(|| text.to_string())
-        };
+    /// `sessions` has the jump host's. `None` for a session that is not SSH,
+    /// or when it or its jump host has no host or username.
+    pub fn from_session(session: &SessionConfig, sessions: &[SessionConfig]) -> Option<Self> {
         if session.session_type != SessionType::SSH {
             return None;
         }
+        let jump = match session.jump_session_id {
+            Some(id) => {
+                let jump = sessions.iter().find(|other| other.id == id)?;
+                let hop = hop_params(jump).ok()?;
+                Some((hop.host, hop.port))
+            }
+            None => None,
+        };
+        let hop = hop_params(session).ok()?;
         Some(Self {
-            user: filled(&session.username)?,
-            host: filled(&session.host)?,
-            port: session.port.unwrap_or(22),
+            user: hop.username,
+            host: hop.host,
+            port: hop.port,
+            jump,
         })
+    }
+
+    /// The same text for the same account, and only for it.
+    fn id(&self) -> String {
+        let host = self.host.to_ascii_lowercase();
+        let mut id = format!("{}\0{host}\0{}", self.user, self.port);
+        if let Some((host, port)) = &self.jump {
+            id.push_str(&format!("\0{}\0{port}", host.to_ascii_lowercase()));
+        }
+        id
     }
 }
 
 impl PartialEq for Account {
     fn eq(&self, other: &Self) -> bool {
-        self.user == other.user
-            && self.host.eq_ignore_ascii_case(&other.host)
-            && self.port == other.port
+        self.id() == other.id()
     }
 }
 
@@ -234,9 +253,8 @@ pub fn default_name(account: &Account, kind: KeyKind) -> String {
     if account.port != 22 {
         name.push_str(&format!("+{}", account.port));
     }
-    if safe_user != account.user || safe_host != host {
-        let id = format!("{}\0{host}\0{}", account.user, account.port);
-        let hash = Sha256::digest(id.as_bytes());
+    if safe_user != account.user || safe_host != host || account.jump.is_some() {
+        let hash = Sha256::digest(account.id().as_bytes());
         name.push_str(&format!("+{}", HEXLOWER.encode(&hash[..4])));
     }
     format!("{name}_{}", kind.suffix())
@@ -532,7 +550,7 @@ pub fn find_existing(
     let used = sessions
         .iter()
         .filter(|session| session.auth_method == Some(AuthMethod::Key))
-        .filter(|session| Account::from_session(session).as_ref() == Some(account))
+        .filter(|session| Account::from_session(session, sessions).as_ref() == Some(account))
         .find_map(|session| {
             let path = session.key_path.clone()?;
             is_key(Path::new(&expand_tilde(&path, home))).then(|| ExistingKey {

@@ -125,7 +125,9 @@ impl Form {
 
 /// `user@host`, with the port when it is not 22.
 pub(super) fn account_text(account: &Account) -> String {
-    let Account { user, host, port } = account;
+    let Account {
+        user, host, port, ..
+    } = account;
     match port {
         22 => format!("{user}@{host}"),
         port => format!("{user}@{host}, port {port}"),

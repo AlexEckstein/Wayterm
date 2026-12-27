@@ -31,6 +31,7 @@ use crate::transport::hostkey::{HostKeyDecision, HostKeyQuestion, HostKeyVerifie
 use crate::transport::jump::hop_auth_method;
 use crate::transport::keys::{Account, generate_passphrase, public_line};
 use crate::transport::supervisor::{ConnectionSupervisor, HopAuth, Keepalive};
+use crate::ui::dialogs::session::collect_peer_sessions;
 use crate::ui::tabs::dial::Hop;
 
 /// What the server does, changed while it runs, and what it saw.
@@ -319,7 +320,7 @@ impl World {
     }
 
     pub(crate) fn account(&self, session: &SessionConfig) -> Account {
-        Account::from_session(session).unwrap()
+        Account::from_session(session, &collect_peer_sessions(&self.store)).unwrap()
     }
 
     /// The passphrase the keyring holds for `session`.

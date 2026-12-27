@@ -70,6 +70,7 @@ fn the_key_file_line_names_the_key_or_the_problem() {
         user: "deploy".into(),
         host: "web".into(),
         port: 22,
+        jump: None,
     };
     let line = |path: &Path| describe(Some(&inspect(path)));
     let passphrase = generate_passphrase();

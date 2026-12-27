@@ -1006,6 +1006,7 @@ pub(in crate::ui) mod gtk_tests {
             user: "u".into(),
             host: "h".into(),
             port: 22,
+            jump: None,
         };
         let key = keys::generate(keys::KeyKind::Ed25519, None, "test").unwrap();
         let key = keys::write(&dir.path().join("ssh"), &account, &key).unwrap();

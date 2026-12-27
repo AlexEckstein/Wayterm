@@ -21,6 +21,7 @@ use crate::store::SessionStore;
 use crate::store::model::{AuthMethod, SessionConfig, SessionType, collapse_tilde, expand_tilde};
 use crate::transport::connection::SshConnection;
 use crate::transport::credentials::KeyringSource;
+use crate::transport::jump::hop_params;
 use crate::transport::key_install::{self, InstallError, ProofError, ProofJump};
 use crate::transport::keys::{self, Account, ExistingKey, KeyError, KeyFile, KeyKind};
 use crate::transport::supervisor::{ConnectionSupervisor, HopAuth};
@@ -59,13 +60,20 @@ impl Env {
 }
 
 /// Why `session` cannot be set up, as far as its row tells.
-pub(super) fn refusal(session: &SessionConfig) -> Option<&'static str> {
+pub(super) fn refusal(session: &SessionConfig, sessions: &[SessionConfig]) -> Option<&'static str> {
     if session.session_type != SessionType::SSH {
         return Some("Only SSH sessions sign in with a key.");
     }
-    Account::from_session(session)
+    if hop_params(session).is_err() {
+        return Some(
+            "The session needs a host and a username first. Edit the session to add them.",
+        );
+    }
+    Account::from_session(session, sessions)
         .is_none()
-        .then_some("The session needs a host and a username first. Edit the session to add them.")
+        .then_some(
+            "Its jump host needs a host and a username first. Edit that session to add them.",
+        )
 }
 
 /// The path of the key `session` signs in with already. Setting up another
@@ -184,7 +192,7 @@ pub(super) struct Setup {
 impl Setup {
     /// `None` when [`refusal`] has a reason.
     pub(super) fn new(env: Env, store: Rc<SessionStore>, session: SessionConfig) -> Option<Self> {
-        let account = Account::from_session(&session)?;
+        let account = Account::from_session(&session, &collect_peer_sessions(&store))?;
         let settings = CredentialSettings::load(&store);
         let (report, step) = watch::channel(Step::Idle);
         let work = Work {
@@ -474,7 +482,8 @@ impl Setup {
                 return Outcome::NotSwitched(format!("The session could not be read: {err}."));
             }
         };
-        if Account::from_session(&row).as_ref() != Some(&self.account)
+        if Account::from_session(&row, &collect_peer_sessions(&self.store)).as_ref()
+            != Some(&self.account)
             || row.jump_session_id != self.session.jump_session_id
         {
             return Outcome::NotSwitched(
