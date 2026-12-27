@@ -8,7 +8,8 @@
 //! the app does even for a row that was never written.
 //!
 //! "Clear all reminders" turns back on every notice the user silenced with
-//! "Do not show me again" ([`REMINDERS`]).
+//! "Do not show me again" ([`REMINDERS`]), and the key login offer for every
+//! session that answered it with "Not Now".
 //!
 //! The "Ghostty terminal" check box writes `default_backend`
 //! (`ghostty`/`vte`) for tabs opened afterwards. In a build without
@@ -26,7 +27,7 @@ use crate::terminal::{
     GHOSTTY_COLOR_SCHEME_SETTING, GHOSTTY_COMPILED, VTE_COLOR_SCHEME_SETTING,
 };
 use crate::ui::panels::sftp_sidebar;
-use crate::ui::tabs::{self, resilience};
+use crate::ui::tabs::{self, key_offer, resilience};
 use crate::ui::{appearance, status_bar, tray};
 
 // ---------------------------------------------------------------------------
@@ -81,25 +82,29 @@ pub fn save(store: &SessionStore, key: &str, on: bool) -> rusqlite::Result<()> {
     store.set_setting(key, if on { "1" } else { "0" })
 }
 
-/// The settings rows behind every "Do not show me again" check box; a new
-/// notice adds its row here so "Clear all reminders" covers it.
-pub const REMINDERS: [&str; 2] = [
+/// The settings rows behind every "Do not show me again" check box, and the
+/// key login offer's "Don't Offer Again"; a new notice adds its row here so
+/// "Clear all reminders" covers it.
+pub const REMINDERS: [&str; 3] = [
     tabs::TMUX_NOTICE_SETTING,
     resilience::CONFIRM_CLOSE_NOTICE_SETTING,
+    key_offer::KEY_SETUP_OFFER_SETTING,
 ];
 
 pub const CLEAR_REMINDERS_TITLE: &str = "Clear all reminders";
-pub const CLEAR_REMINDERS_SUBTITLE: &str =
-    "Show again every notice you turned off with \"Do not show me again\".";
+pub const CLEAR_REMINDERS_SUBTITLE: &str = "Show again every notice and offer you turned off.";
 
 /// Whether any reminder is silenced (the Clear button has work to do).
 pub fn any_reminder_silenced(store: &SessionStore) -> bool {
-    REMINDERS.iter().any(|key| !store.flag(key))
+    REMINDERS.iter().any(|key| !store.flag(key)) || !key_offer::declined(store).is_empty()
 }
 
 /// Turn every reminder back on.
 pub fn clear_reminders(store: &SessionStore) -> rusqlite::Result<()> {
-    REMINDERS.iter().try_for_each(|key| save(store, key, true))
+    REMINDERS
+        .iter()
+        .try_for_each(|key| save(store, key, true))?;
+    key_offer::clear_declined(store)
 }
 
 /// The check box's text.
@@ -257,6 +262,14 @@ mod tests {
         clear_reminders(&store).unwrap();
         assert!(!any_reminder_silenced(&store));
         assert!(REMINDERS.iter().all(|key| store.flag(key)));
+
+        store
+            .set_setting(key_offer::KEY_SETUP_DECLINED_SETTING, "[7]")
+            .unwrap();
+        assert!(any_reminder_silenced(&store), "one session said Not Now");
+        clear_reminders(&store).unwrap();
+        assert!(!any_reminder_silenced(&store));
+        assert!(key_offer::declined(&store).is_empty());
     }
 
     /// The seeded row reads as VTE; a saved choice round-trips and `apply`
