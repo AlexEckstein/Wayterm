@@ -179,7 +179,8 @@ sessions — each with its icon.
   whole in their tooltip.
 - **Context menu** (right-click): New Folder, Edit Folder, Delete Folder
   on folders; New Session, Edit Session, Clone Session, Delete Session on
-  sessions, and on SSH sessions **Set Up Key Login…** (doc 04 §Key setup).
+  sessions, and on SSH sessions without a usable key **Set Up Key Login…**
+  (doc 04 §Key setup).
   Deletes ask first.
 - **Activate** (double-click, Return): a session opens in a new tab; a
   folder expands or collapses.

@@ -18,7 +18,9 @@ timeout), `ssh.rs` (`SSHTransport`),
 `auth/identities.rs`), `jump.rs`, `forward.rs`, `traffic.rs`,
 `host_stats.rs`, `bandwidth.rs`, `load.rs`, `disks.rs`, `remote_script.rs`;
 `src/ui/tabs/ssh.rs` (the
-SSH connect flow), `src/ui/dialogs/` — `hostkey.rs`, `auth.rs`,
+SSH connect flow), `src/ui/tabs/dial.rs` (a session's hops, their
+credentials and host keys, and the dial, for tabs and key setup),
+`src/ui/dialogs/` — `hostkey.rs`, `auth.rs`,
 `tunnels/`.
 
 ## Connection supervisor
@@ -322,7 +324,7 @@ an unknown host; `AcceptAndSaveSession` adds the key to the session's set,
 and only answers a changed key. Any other answer rejects, so a changed key
 can never reach known_hosts.
 
-**The session's set.** The SSH connect flow (`src/ui/tabs/ssh.rs`) seeds
+**The session's set.** The SSH connect flow (`src/ui/tabs/dial.rs`) seeds
 each hop's set on the main thread from that hop's row, read fresh from the
 store — the tab's copy of the row only when there is no store — so a
 redial after an acceptance is not asked again. The set is a shared handle
@@ -530,6 +532,11 @@ the server, proves that it signs in, and only then switches the session.
 Until that proof the session keeps its method, so a failure at any step
 leaves a session that still connects.
 
+It is offered on a saved SSH session with a host and a username, unless that
+session already signs in with a key file that can be read. Closing the
+window cancels at any step: a dial under way is dropped, and nothing more is
+changed.
+
 Code: `src/transport/keys.rs` (key files), `src/transport/key_install.rs`
 (the server side and the proof), `src/ui/dialogs/key_setup.rs` with
 `key_setup/` (the dialog and its flow), `src/ui/tabs/key_offer.rs` (the
@@ -560,6 +567,10 @@ first: the key of another session with the same user, host and port, else
 the file under the default name. This is also how a setup that stopped
 half way is picked up again.
 
+When the passphrase of a new key would replace a saved one that opens
+another key file of this account, or may open one that is not there, the
+first page says so.
+
 ### Installing
 
 The install runs over an authenticated connection of the session: the
@@ -583,7 +594,9 @@ on accepting passwords, which the last page says.
 
 **By hand.** When the script cannot run (Windows, network gear, SFTP-only
 accounts) or reports a failure, the dialog shows the public key to copy and
-where it goes, and **Verify** goes on from there. **I'll add it myself**
+where it goes, and **Verify** goes on from there. A server that cannot be
+reached ends here too. A cancelled password prompt goes back to the choices
+instead, where the key just made is offered. **I'll add it myself**
 picks this path from the start, for a server that has no password to sign in
 with, such as a cloud machine whose provider takes a public key.
 
@@ -593,9 +606,12 @@ The proof is a new connection, never a pooled one, that offers only this
 key: no agent, no password and no prompt. It checks the host key as the
 session does and goes through the same jump host. When it signs in, the row
 is read afresh and gets `auth_method` `key` and the `key_path`; nothing else
-in it changes. A failure shows the reason, with **Verify again**, and
-changes nothing; the key files, the saved passphrase and a line already
-added on the server stay for the next try.
+in it changes. A row that was deleted meanwhile, or whose host, port,
+username or jump host changed, is not switched, and the dialog says so. A
+failure shows the reason, with **Verify again**, and changes nothing; the
+key files, the saved passphrase and a line already added on the server stay
+for the next try. When the server refused the key, a hint names the usual
+causes: a home directory that others may write to, or another key file.
 
 A server that wants a key **and** another factor fails the proof, so the
 session stays as it is.

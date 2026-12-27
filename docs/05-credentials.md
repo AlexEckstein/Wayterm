@@ -11,6 +11,7 @@ Code: `src/transport/credentials.rs` (sources, the chain),
 `src/ui/tabs/credentials.rs` (the chain per tab), `src/ui/settings/credentials.rs`
 (the Settings page) and `credentials/saved.rs` under it (the table),
 `src/ui/dialogs/session/secret.rs` (save and forget on OK),
+`src/ui/dialogs/key_setup/passphrase.rs` (the key setup's passphrases),
 `src/ui/panels/session_tree.rs` (delete with the session).
 
 ## Credential chain
@@ -216,7 +217,9 @@ The passphrase is saved before the key file is written, and then looked up
 the way a connect will, the prompt aside. The setup goes on only when that
 finds the same passphrase, or nothing if it was not to be saved: no key
 reaches a server that the session could not unlock, whether for a failed
-save or because another source answers first.
+save or because another source answers first. When the setup ends before the
+key file is written, the session's own entry is put back as it was
+(`KeyringSource::undo_store`); another tool's item is never touched.
 
 A key that another session already uses comes with a passphrase saved under
 that session's id. The setup copies it to this session's entry without
