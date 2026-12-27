@@ -219,6 +219,25 @@ impl Dialog {
         });
         self.window.add_controller(escape);
 
+        // A check button would take Enter for itself.
+        let enter = gtk4::EventControllerKey::new();
+        enter.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let dialog = Rc::downgrade(self);
+        enter.connect_key_pressed(move |_, key, _, _| {
+            use gtk4::gdk::Key;
+            let mut taken = glib::Propagation::Proceed;
+            with(&dialog, |dialog| {
+                let focus = gtk4::prelude::GtkWindowExt::focus(&dialog.window);
+                let on_choice = focus.is_some_and(|focus| focus.is::<gtk4::CheckButton>());
+                if on_choice && matches!(key, Key::Return | Key::KP_Enter | Key::ISO_Enter) {
+                    dialog.go_on();
+                    taken = glib::Propagation::Stop;
+                }
+            });
+            taken
+        });
+        self.choices.root.add_controller(enter);
+
         // The main window takes this one with it, without a request to close.
         let owner = RefCell::new(Some(self.clone()));
         self.window.connect_unmap(move |_| closed(&owner));

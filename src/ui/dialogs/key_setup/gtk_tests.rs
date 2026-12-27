@@ -79,6 +79,43 @@ impl Shown {
     }
 }
 
+/// Give `key` to the handlers on `widget`; whether one took it.
+fn press(widget: &impl IsA<gtk4::Widget>, key: gtk4::gdk::Key) -> bool {
+    use glib::translate::IntoGlib;
+    let controllers = widget.observe_controllers();
+    let handlers = controllers.iter::<glib::Object>().flatten();
+    let mut handlers = handlers.filter_map(|c| c.downcast::<gtk4::EventControllerKey>().ok());
+    handlers.any(|handler| {
+        let none = gtk4::gdk::ModifierType::empty();
+        handler.emit_by_name("key-pressed", &[&key.into_glib(), &0_u32, &none])
+    })
+}
+
+/// The message over `window`.
+fn message_over(window: &gtk4::ApplicationWindow) -> Option<gtk4::Window> {
+    gtk4::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|toplevel| toplevel.downcast::<gtk4::Window>().ok())
+        .find(|toplevel| {
+            toplevel.is_visible() && toplevel.transient_for().as_ref() == Some(window.upcast_ref())
+        })
+}
+
+fn button(widget: &gtk4::Widget, label: &str) -> Option<gtk4::Button> {
+    let own = widget.downcast_ref::<gtk4::Button>();
+    if let Some(button) = own.filter(|button| button.label().as_deref() == Some(label)) {
+        return Some(button.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(node) = child {
+        if let Some(found) = button(&node, label) {
+            return Some(found);
+        }
+        child = node.next_sibling();
+    }
+    None
+}
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().expect("runtime")
 }
@@ -201,6 +238,50 @@ pub(in crate::ui) fn a_failed_try_can_be_repeated() {
     shown.assert_freed();
 }
 
+/// Enter on a choice goes on, the user's word switches the session only once
+/// confirmed, and Escape closes.
+pub(in crate::ui) fn a_key_may_be_taken_on_trust_and_keys_work_the_pages() {
+    use gtk4::gdk::Key;
+    let runtime = runtime();
+    let _guard = runtime.enter();
+    let world = runtime.block_on(World::new(FakeKeyring::default()));
+    let session = world.session("web", |_| {});
+    let shown = Shown::new(&world, &session);
+    let (window, choices) = (&shown.dialog.window, &shown.dialog.choices);
+    choices.by_hand.set_active(true);
+    choices.typed.set_active(true);
+    choices.typed.grab_focus();
+    assert!(press(&choices.root, Key::Return));
+    assert!(
+        choices.go_on.parent().unwrap().is_sensitive(),
+        "no passphrase yet"
+    );
+    choices.first.grab_focus();
+    assert!(!press(&choices.root, Key::Return), "an entry has its own");
+    choices.unprotected.set_active(true);
+    choices.unprotected.grab_focus();
+    assert!(!press(&choices.root, Key::space));
+    assert!(press(&choices.root, Key::Return));
+    shown.until_reported();
+
+    for (answer, switches) in [("Cancel", 0), ("Switch", 1)] {
+        shown.dialog.report.trust.emit_clicked();
+        spin_until("the question", || message_over(window).is_some());
+        let message = message_over(window).unwrap();
+        assert!(texts(message.upcast_ref()).contains("Switch without verifying?"));
+        button(message.upcast_ref(), answer).unwrap().emit_clicked();
+        spin_until("the answer", || message_over(window).is_none());
+        spin_until("the switch", || shown.switches.get() == switches);
+        let key = (switches == 1).then_some(AuthMethod::Key);
+        assert_eq!(world.row(session.id).auth_method, key);
+    }
+    spin_until("the last page", || shown.title().contains("now signs in"));
+    assert_eq!(world.dials(), 0);
+    assert!(!press(window, Key::a) && window.is_visible());
+    assert!(press(window, Key::Escape) && !window.is_visible());
+    shown.assert_freed();
+}
+
 /// Work that is done in a moment changes the page once, a window never gets
 /// lower, and the buttons do not depend on its height.
 pub(in crate::ui) fn the_buttons_stay_in_reach() {
@@ -318,11 +399,7 @@ pub(in crate::ui) fn the_action_explains_a_refusal() {
         spin_until("the message", || {
             gtk4::Window::list_toplevels().len() > before
         });
-        let message = gtk4::Window::list_toplevels()
-            .into_iter()
-            .filter_map(|toplevel| toplevel.downcast::<gtk4::Window>().ok())
-            .find(|toplevel| toplevel.transient_for().as_ref() == Some(window.upcast_ref()))
-            .expect("a message over the window");
+        let message = message_over(&window).expect("a message over the window");
         assert!(texts(message.upcast_ref()).contains(told), "{told}");
         message.destroy();
     }
