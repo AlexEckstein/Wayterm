@@ -434,6 +434,11 @@ master password:
   instructions, if any, and its prompts. The heading and note stay in
   place while the rest scrolls.
 
+It and the host-key prompts belong to the newest modal dialog that is open,
+such as the key setup's, else to the main window (`top_level_parent`), so
+that no dialog covers them. One whose parent is destroyed counts as
+cancelled.
+
 A server's texts are cleaned before they reach GTK
 (`Challenge::from_server`, `src/transport/auth/challenge.rs`): control
 characters and the bidirectional embedding, override and isolate characters
@@ -535,7 +540,9 @@ leaves a session that still connects.
 It is offered on a saved SSH session with a host and a username, unless that
 session already signs in with a key file that can be read. Closing the
 window cancels at any step: a dial under way is dropped, and nothing more is
-changed.
+changed. The steps show only once they take longer than a moment, the window
+never gets lower while it is open, and its buttons stay outside the part
+that scrolls, so they can be reached at any height.
 
 Code: `src/transport/keys.rs` (key files), `src/transport/key_install.rs`
 (the server side and the proof), `src/ui/dialogs/key_setup.rs` with

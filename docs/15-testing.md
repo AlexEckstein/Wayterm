@@ -146,7 +146,7 @@ Highlights:
   each kind of passphrase, the old keyring entry put back on a failure or
   cancel before the key file, a passphrase that is not found again or that
   another source answers, an existing key with and without its passphrase,
-  a failed proof, a cancel while the server is silent, a jump host, a
+  a failed install repeated, a failed proof, a cancel while the server is silent, a jump host, a
   changed host key, and a row that was edited or deleted meanwhile
   (`src/ui/dialogs/key_setup/tests.rs`).
 - **Hotkeys:** registry, conflict rules, the default table's invariants,
