@@ -294,6 +294,19 @@ pub fn expand_tilde(path: &str, home: Option<&Path>) -> String {
     }
 }
 
+/// The inverse of [`expand_tilde`]: a path under `home` as `~/…`, any
+/// other as it is.
+pub fn collapse_tilde(path: &Path, home: Option<&Path>) -> String {
+    let below = home
+        .filter(|home| home.is_absolute())
+        .and_then(|home| path.strip_prefix(home).ok())
+        .filter(|rest| !rest.as_os_str().is_empty());
+    match below {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.to_string_lossy().into_owned(),
+    }
+}
+
 /// One `folders` row (doc 09).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Folder {

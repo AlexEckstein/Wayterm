@@ -3150,6 +3150,7 @@ dependencies = [
  "libc",
  "oo7",
  "pollster",
+ "rand 0.10.5",
  "rusqlite",
  "russh",
  "russh-sftp",

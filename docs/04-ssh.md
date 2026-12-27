@@ -541,10 +541,11 @@ offer after a password sign-in).
   can be revoked or lost without touching another server's, and servers
   cannot link the user by a shared public key.
 - **Name.** `~/.ssh/wayterm_<user>@<host>_ed25519` (`_rsa` for RSA), with
-  `-<port>` after the host when it is not 22. The host is lowercased.
+  `+<port>` after the host when it is not 22. The host is lowercased.
   Characters outside `A-Z a-z 0-9 . _ -` become `_`, and a name changed
-  that way, or cut for length, gets a short hash of the account, so two
-  accounts never share a name.
+  that way, or cut for length, gets `+` and a short hash of the account.
+  No user or host brings a `+` of its own, so two accounts never share a
+  name: `web+2222` is port 2222 of `web`, `web-2222` a host.
 - **Type.** Ed25519, or RSA with 4096 bits for a server too old for it.
 - **Never overwritten.** Both files are created exclusively, the private one
   with mode 0600 and `<name>.pub` with 0644; `~/.ssh` is created with 0700

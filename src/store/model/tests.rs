@@ -552,3 +552,19 @@ fn only_a_leading_home_tilde_expands() {
     }
     assert_eq!(expand_tilde("~/.ssh/id", None), "~/.ssh/id");
 }
+
+#[test]
+fn collapse_tilde_undoes_expand_tilde_under_the_home_directory() {
+    let home = Path::new("/home/u");
+    let row = collapse_tilde(Path::new("/home/u/.ssh/id"), Some(home));
+    assert_eq!(row, "~/.ssh/id");
+    assert_eq!(expand_tilde(&row, Some(home)), "/home/u/.ssh/id");
+    for kept in ["/home/u", "/home/user/.ssh/id", "/etc/id", "keys/id"] {
+        assert_eq!(collapse_tilde(Path::new(kept), Some(home)), kept);
+    }
+    assert_eq!(collapse_tilde(Path::new("/a/id"), None), "/a/id");
+    assert_eq!(
+        collapse_tilde(Path::new("/a/id"), Some(Path::new(""))),
+        "/a/id"
+    );
+}
