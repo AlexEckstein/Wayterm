@@ -92,7 +92,7 @@ Highlights:
 - **Host-key dialogs:** the copy of both questions and each question's
   answers mapped to its own decision (`src/ui/dialogs/hostkey/tests.rs`);
   the connect flow seeding each hop from its row and saving what each hop
-  accepted to its own row (`src/ui/tabs/ssh.rs`).
+  accepted to its own row (`src/ui/tabs/dial.rs`).
 - **Challenges:** a server's texts cleaned, shortened and refused past the
   limits (`src/transport/auth/challenge/tests.rs`), also from an in-process
   russh server, where cleaning never changes whether the saved password
@@ -141,6 +141,14 @@ Highlights:
   and the proof: a connection of its own that offers this key alone, also
   through a jump host, and fails when a second factor is asked for
   (`tests/key_install.rs`).
+- **Key setup, the flow:** against a temporary home, a fake keyring and an
+  in-process russh server that runs the script and takes the keys it wrote:
+  each kind of passphrase, the old keyring entry put back on a failure or
+  cancel before the key file, a passphrase that is not found again or that
+  another source answers, an existing key with and without its passphrase,
+  a failed proof, a cancel while the server is silent, a jump host, a
+  changed host key, and a row that was edited or deleted meanwhile
+  (`src/ui/dialogs/key_setup/tests.rs`).
 - **Hotkeys:** registry, conflict rules, the default table's invariants,
   trigger parsing, persistence and JSON layouts; end to end through a real
   SQLite file (`tests/hotkeys.rs`) and the settings page's view model
@@ -190,7 +198,8 @@ terminal, including a non-UTF-8 byte.
 GTK binds to the first thread that initializes it, so every widget check
 in the library runs from one ignored test, `ui::gtk_tests::widgets`, under
 xvfb, with GLib warnings and criticals made fatal for each check. It
-covers the challenge dialog, session dialog, Tunnels dialog, session tree (menu, nesting,
+covers the challenge dialog, session dialog, the key setup dialog (clicked
+through against the flow tests' server), Tunnels dialog, session tree (menu, nesting,
 drag moves, folder cycles), SFTP sidebar (the header's column menu, a
 file opened and its save uploaded through a fake task, a local tab's
 sidebar over the real file task), side dock, host

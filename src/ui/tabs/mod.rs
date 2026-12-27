@@ -47,6 +47,7 @@ use crate::ui::widgets::{centered_label, data, data_or_default, set_data, window
 pub mod actions;
 pub mod bar;
 mod credentials;
+pub(crate) mod dial;
 mod duplicate;
 pub mod ended;
 pub(crate) mod key_offer;

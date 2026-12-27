@@ -108,7 +108,7 @@ pub fn rows(entries: Vec<SavedCredential>, store: &SessionStore) -> Vec<SavedRow
 }
 
 /// Whether the typed secret can be saved, and what to say when it cannot.
-fn check_typed(typed: &str, repeated: &str) -> (bool, &'static str) {
+pub(crate) fn check_typed(typed: &str, repeated: &str) -> (bool, &'static str) {
     if typed == repeated {
         (!typed.is_empty(), "")
     } else if repeated.is_empty() {

@@ -15,19 +15,30 @@ pub fn prompt_instructions(keyring_unreachable: bool) -> Option<&'static str> {
     keyring_unreachable.then_some(KEYRING_UNAVAILABLE_HINT)
 }
 
-/// The chain in priority order: keyring, Bitwarden when enabled (the CLI
-/// to run, `bitwarden_bin`), and the prompt always last.
+/// The chain in priority order: the [`saved_sources`], and the prompt always
+/// last.
 pub fn credential_sources(
     bitwarden_bin: Option<&str>,
     session_name: &str,
     keyring: Box<dyn CredentialSource>,
     prompt: Box<dyn CredentialSource>,
 ) -> Vec<Box<dyn CredentialSource>> {
+    let mut sources = saved_sources(bitwarden_bin, session_name, keyring);
+    sources.push(prompt);
+    sources
+}
+
+/// What answers without asking the user: the keyring, then Bitwarden when
+/// enabled (the CLI to run, `bitwarden_bin`).
+pub fn saved_sources(
+    bitwarden_bin: Option<&str>,
+    session_name: &str,
+    keyring: Box<dyn CredentialSource>,
+) -> Vec<Box<dyn CredentialSource>> {
     let mut sources = vec![keyring];
     if let Some(bin) = bitwarden_bin {
         sources.push(Box::new(BitwardenSource::new(bin, session_name)));
     }
-    sources.push(prompt);
     sources
 }
 

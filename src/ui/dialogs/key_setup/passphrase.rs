@@ -1,0 +1,195 @@
+//! The passphrase of the key being set up (doc 05 §Key passphrases): found
+//! where a connect would look, and saved so that a connect finds it.
+//! Everything here blocks.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use russh::keys::PublicKey;
+use zeroize::Zeroizing;
+
+use crate::store::model::expand_tilde;
+use crate::transport::credentials::{
+    CredentialError, CredentialManager, CredentialSource, KeyringSource, saved_sources,
+};
+use crate::transport::keys::{self, ExistingKey, KeyError, KeyFile};
+
+pub(super) const KEY_PASSPHRASE: &str = "key_passphrase";
+
+pub(super) type Secret = Zeroizing<Vec<u8>>;
+
+/// The keyring as the session with this id and name reaches it.
+pub(super) type OpenKeyring = Arc<dyn Fn(&str, &str) -> KeyringSource + Send + Sync>;
+
+/// The saved passphrases, as the session being set up sees them.
+#[derive(Clone)]
+pub(super) struct Passphrases {
+    pub(super) open_keyring: OpenKeyring,
+    /// The CLI to run, when Bitwarden is on.
+    pub(super) bitwarden_bin: Option<String>,
+    pub(super) session_id: String,
+    pub(super) session_name: String,
+}
+
+/// A key file that needs the passphrase saved for the session.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum AtStake {
+    Opens(String),
+    /// The file is missing now.
+    MayOpen(String),
+}
+
+/// An existing key, opened without asking.
+pub(super) enum Opened {
+    NotEncrypted(PublicKey),
+    /// A connect of this session finds the passphrase already.
+    Saved(PublicKey, Secret),
+    /// Only the session that uses the key has it.
+    SavedForOther(PublicKey, Secret),
+}
+
+impl Passphrases {
+    pub(super) fn keyring(&self) -> KeyringSource {
+        (self.open_keyring)(&self.session_id, &self.session_name)
+    }
+
+    /// What a connect of the session `id`, `name` finds before it would ask.
+    fn lookup_for(&self, id: &str, name: &str) -> Option<Secret> {
+        let keyring = Box::new((self.open_keyring)(id, name));
+        let sources = saved_sources(self.bitwarden_bin.as_deref(), name, keyring);
+        let found = CredentialManager::for_session(id, sources).lookup_saved(KEY_PASSPHRASE)?;
+        Some(found.secret)
+    }
+
+    /// Open `key` with a saved passphrase; [`KeyError::Locked`] when none
+    /// opens it.
+    pub(super) fn open(&self, key: &ExistingKey, file: &Path) -> Result<Opened, KeyError> {
+        match keys::unlock(file, None) {
+            Ok(public) => return Ok(Opened::NotEncrypted(public)),
+            Err(KeyError::Locked) => {}
+            Err(err) => return Err(err),
+        }
+        if let Some(own) = self.lookup_for(&self.session_id, &self.session_name)
+            && let Ok(public) = keys::unlock(file, Some(&own))
+        {
+            return Ok(Opened::Saved(public, own));
+        }
+        let (id, name) = key.session.as_ref().ok_or(KeyError::Locked)?;
+        let other = self
+            .lookup_for(&id.to_string(), name)
+            .ok_or(KeyError::Locked)?;
+        let public = keys::unlock(file, Some(&other))?;
+        Ok(Opened::SavedForOther(public, other))
+    }
+
+    /// What the passphrase saved for this session is good for, which saving
+    /// another would end: the first of `paths` that it opens, else the
+    /// session's `own_path` while that file is missing.
+    pub(super) fn at_stake<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+        own_path: Option<&str>,
+        home: Option<&Path>,
+    ) -> Option<AtStake> {
+        let own = self.keyring().own_secret(KEY_PASSPHRASE).ok()??;
+        let file = |path: &str| PathBuf::from(expand_tilde(path, home));
+        let opens = |path: &&str| {
+            let file = file(path);
+            matches!(keys::unlock(&file, None), Err(KeyError::Locked))
+                && keys::unlock(&file, Some(&own)).is_ok()
+        };
+        if let Some(path) = paths.into_iter().find(opens) {
+            return Some(AtStake::Opens(path.to_string()));
+        }
+        own_path
+            .filter(|path| matches!(keys::inspect(&file(path)), KeyFile::Missing))
+            .map(|path| AtStake::MayOpen(path.to_string()))
+    }
+
+    /// Make sure that a connect gets `passphrase`: save it if `save`, then
+    /// look it up as a connect does. One that is not saved must leave the
+    /// connect to ask. What was saved before comes back when the
+    /// [`SavedPassphrase`] is dropped, and at once on an error.
+    pub(super) fn settle(
+        &self,
+        passphrase: &Secret,
+        save: bool,
+    ) -> Result<SavedPassphrase, String> {
+        let saved = if save {
+            self.save(passphrase)
+                .map_err(|err| format!("Could not save the passphrase: {err}"))?
+        } else {
+            SavedPassphrase::default()
+        };
+        match self.lookup_for(&self.session_id, &self.session_name) {
+            Some(found) if found == *passphrase => Ok(saved),
+            None if !save => Ok(saved),
+            None => Err(
+                "The passphrase was saved, but looking it up again finds nothing. \
+                 A connect could not open the key."
+                    .into(),
+            ),
+            Some(_) if save => Err(
+                "The passphrase was saved, but looking it up again finds another one. \
+                 A connect could not open the key."
+                    .into(),
+            ),
+            Some(_) => Err(
+                "Another passphrase is already saved for this session, in the keyring or \
+                 Bitwarden, and a connect would use that one. Save this one to the keyring, \
+                 or make a key without a passphrase."
+                    .into(),
+            ),
+        }
+    }
+
+    fn save(&self, passphrase: &Secret) -> Result<SavedPassphrase, CredentialError> {
+        let keyring = self.keyring();
+        let previous = keyring.own_secret(KEY_PASSPHRASE)?;
+        // Before the store: a failed one may have written something.
+        let change = Change {
+            keyring,
+            saved: passphrase.clone(),
+            previous,
+        };
+        let saved = SavedPassphrase(Some(change));
+        self.keyring().store(
+            &self.session_id,
+            &self.session_name,
+            KEY_PASSPHRASE,
+            passphrase,
+        )?;
+        Ok(saved)
+    }
+}
+
+/// A change to the session's keyring entry; undone on drop unless kept.
+#[derive(Default)]
+pub(super) struct SavedPassphrase(Option<Change>);
+
+struct Change {
+    keyring: KeyringSource,
+    saved: Secret,
+    previous: Option<Secret>,
+}
+
+impl SavedPassphrase {
+    pub(super) fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SavedPassphrase {
+    fn drop(&mut self) {
+        let Some(change) = self.0.take() else {
+            return;
+        };
+        let undone =
+            change
+                .keyring
+                .undo_store(KEY_PASSPHRASE, &change.saved, change.previous.as_ref());
+        if let Err(err) = undone {
+            tracing::warn!(error = %err, "the passphrase saved before was not put back");
+        }
+    }
+}

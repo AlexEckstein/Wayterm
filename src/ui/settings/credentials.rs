@@ -219,7 +219,7 @@ fn probe_keyring_into(label: &gtk4::Label) {
 /// Run `call` on tokio's blocking pool: the keyring needs a runtime on its
 /// thread, which GLib's pool threads lack. `None` without a runtime, or when
 /// `call` panicked.
-async fn on_runtime_pool<T: Send + 'static>(
+pub(crate) async fn on_runtime_pool<T: Send + 'static>(
     call: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
     let runtime = tokio::runtime::Handle::try_current().ok()?;
