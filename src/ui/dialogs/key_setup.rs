@@ -196,14 +196,9 @@ impl Dialog {
         });
         self.window.add_controller(escape);
 
-        let owner = Rc::new(RefCell::new(Some(self.clone())));
-        let for_destroy = owner.clone();
-        self.window.connect_close_request(move |_| {
-            closed(&owner);
-            glib::Propagation::Proceed
-        });
-        // The main window takes this one with it, without asking it to close.
-        self.window.connect_destroy(move |_| closed(&for_destroy));
+        // The main window takes this one with it, without a request to close.
+        let owner = RefCell::new(Some(self.clone()));
+        self.window.connect_unmap(move |_| closed(&owner));
 
         let mut step = self.setup.step();
         let dialog = Rc::downgrade(self);

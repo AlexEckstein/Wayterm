@@ -87,13 +87,19 @@ where
     rx.recv().ok()
 }
 
-/// The first toplevel window: the dialog parent for prompts raised from
-/// transport closures, which cannot hold a widget.
+/// The dialog parent for prompts raised from transport closures, which
+/// cannot hold a widget: the newest open modal dialog, which would cover a
+/// prompt attached to any other window, else the first toplevel window.
 pub fn top_level_parent() -> Option<gtk4::Window> {
     let toplevels = gtk4::Window::toplevels();
-    (0..toplevels.n_items())
+    let windows: Vec<gtk4::Window> = (0..toplevels.n_items())
         .filter_map(|i| toplevels.item(i))
-        .find_map(|obj| obj.downcast::<gtk4::Window>().ok())
+        .filter_map(|obj| obj.downcast().ok())
+        .collect();
+    let modal = windows
+        .iter()
+        .rfind(|window| window.is_modal() && window.is_visible());
+    modal.or(windows.first()).cloned()
 }
 
 /// Show the dialog and return the answers. `None` when the user cancels —

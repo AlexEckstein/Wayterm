@@ -67,6 +67,7 @@ mod gtk_tests {
         super::dialogs::session::key_file_gtk_tests::the_line_follows_the_path();
         super::dialogs::session::key_file_gtk_tests::a_stale_answer_is_dropped();
         super::dialogs::session::key_file_gtk_tests::the_dialog_shows_and_keeps_the_key_file();
+        super::dialogs::auth::gtk_tests::a_prompt_belongs_to_the_open_dialog_and_goes_with_it();
         super::dialogs::key_setup::gtk_tests::a_session_is_switched_and_its_password_forgotten();
         super::dialogs::key_setup::gtk_tests::without_a_keyring_the_choices_say_so();
         super::dialogs::key_setup::gtk_tests::a_key_to_add_by_hand_is_shown_until_it_signs_in();

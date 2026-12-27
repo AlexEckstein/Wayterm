@@ -148,15 +148,13 @@ impl<T: 'static> Modal<T> {
     }
 
     /// Present the window and run a nested main loop until it closes, so
-    /// the caller stays synchronous. `None` = closed without an answer.
+    /// the caller stays synchronous. `None` = closed without an answer, by
+    /// itself or with its parent.
     pub fn run(self) -> Option<T> {
         let done = Rc::new(std::cell::Cell::new(false));
         let closed = done.clone();
-        self.window.connect_close_request(move |window| {
-            closed.set(true);
-            window.set_visible(false);
-            glib::Propagation::Proceed
-        });
+        // A parent takes its dialogs with it, without a request to close.
+        self.window.connect_unmap(move |_| closed.set(true));
         self.window.present();
         while !done.get() {
             glib::MainContext::default().iteration(true);
