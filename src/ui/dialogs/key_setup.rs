@@ -14,10 +14,8 @@ use gtk4::prelude::*;
 use gtk4::{gio, glib};
 
 use crate::store::SessionStore;
-use crate::store::model::SessionConfig;
 use crate::transport::supervisor::ConnectionSupervisor;
 use crate::ui::main_window::SUPERVISOR_KEY;
-use crate::ui::settings::credentials::on_runtime_pool;
 use crate::ui::tabs::key_offer::KEY_SETUP_ACTION;
 use crate::ui::widgets::{
     Modal, button_row, close_on_escape, confirm, data, error_label, set_margins, wrapped_label,
@@ -29,8 +27,8 @@ mod form;
 mod passphrase;
 
 use choices::Choices;
+pub(crate) use flow::key_in_use;
 use flow::{Env, Found, Outcome, Setup, Step, refusal};
-pub(crate) use flow::{key_in_use, key_to_check};
 use form::{Protect, account_text};
 
 /// Characters a line of text may have before it wraps.
@@ -79,7 +77,7 @@ fn open(
     };
     let (parent, store) = (parent.clone(), store.clone());
     glib::MainContext::default().spawn_local(async move {
-        if let Some(path) = usable_key(&session, &env).await {
+        if let Some(path) = key_in_use(&session, env.home.as_deref()).await {
             return say_no(
                 &parent,
                 &session.name,
@@ -93,13 +91,6 @@ fn open(
             Dialog::new(setup, Some(parent.upcast_ref()), switched).present();
         }
     });
-}
-
-/// [`key_in_use`], off the UI thread.
-async fn usable_key(session: &SessionConfig, env: &Env) -> Option<String> {
-    key_to_check(session)?;
-    let (session, home) = (session.clone(), env.home.clone());
-    on_runtime_pool(move || key_in_use(&session, home.as_deref())).await?
 }
 
 fn say_no(parent: &gtk4::ApplicationWindow, name: &str, detail: &str) {

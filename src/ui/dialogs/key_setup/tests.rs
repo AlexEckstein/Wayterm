@@ -716,19 +716,20 @@ async fn only_ssh_sessions_without_a_usable_key_are_set_up() {
 
     let home = Some(world.home.path());
     let path = world.key_file(&session, None);
-    let with = |method, path: Option<&str>| {
+    let with = async |method, path: Option<&str>| {
         let session = SessionConfig {
             auth_method: Some(method),
             key_path: path.map(str::to_string),
             ..session.clone()
         };
-        key_in_use(&session, home)
+        key_in_use(&session, home).await
     };
-    assert_eq!(with(AuthMethod::Key, Some(&path)), Some(path.clone()));
-    assert_eq!(with(AuthMethod::Password, Some(&path)), None);
-    assert_eq!(with(AuthMethod::Key, None), None);
-    assert_eq!(with(AuthMethod::Key, Some("~/.ssh/gone")), None);
-    assert_eq!(with(AuthMethod::Key, Some(&format!("{path}.pub"))), None);
+    let (key, public) = (AuthMethod::Key, format!("{path}.pub"));
+    assert_eq!(with(key.clone(), Some(&path)).await, Some(path.clone()));
+    assert_eq!(with(AuthMethod::Password, Some(&path)).await, None);
+    assert_eq!(with(key.clone(), None).await, None);
+    assert_eq!(with(key.clone(), Some("~/.ssh/gone")).await, None);
+    assert_eq!(with(key, Some(&public)).await, None);
 }
 
 fn found(keyring: bool, existing: Option<bool>) -> Found {

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use super::passphrase::KEY_PASSPHRASE;
 use super::tests::world::World;
 use super::*;
-use crate::store::model::AuthMethod;
+use crate::store::model::{AuthMethod, SessionConfig};
 use crate::transport::credentials::tests::FakeKeyring;
 use crate::transport::keys::generate_passphrase;
 

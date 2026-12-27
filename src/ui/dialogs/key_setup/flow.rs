@@ -70,18 +70,16 @@ pub(super) fn refusal(session: &SessionConfig) -> Option<&'static str> {
 }
 
 /// The path of the key `session` signs in with already. Setting up another
-/// could replace the passphrase that opens it. Reads the file.
-pub(crate) fn key_in_use(session: &SessionConfig, home: Option<&Path>) -> Option<String> {
-    let path = key_to_check(session)?;
-    let file = expand_tilde(path, home);
-    matches!(keys::inspect(Path::new(&file)), KeyFile::Key { .. }).then(|| path.to_string())
-}
-
-/// The file [`key_in_use`] has to look at, if any.
-pub(crate) fn key_to_check(session: &SessionConfig) -> Option<&str> {
-    (session.auth_method == Some(AuthMethod::Key))
-        .then_some(session.key_path.as_deref())
-        .flatten()
+/// could replace the passphrase that opens it. Reads the file, off the UI
+/// thread.
+pub(crate) async fn key_in_use(session: &SessionConfig, home: Option<&Path>) -> Option<String> {
+    if session.auth_method != Some(AuthMethod::Key) {
+        return None;
+    }
+    let path = session.key_path.clone()?;
+    let file = expand_tilde(&path, home);
+    let look = move || matches!(keys::inspect(Path::new(&file)), KeyFile::Key { .. });
+    on_runtime_pool(look).await?.then_some(path)
 }
 
 /// The steps, in the order they are taken.
