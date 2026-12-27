@@ -429,8 +429,7 @@ fn a_refused_key_keeps_the_note_that_explains_it() {
 fn an_encrypted_pem_key_is_reported_as_locked_not_as_unusable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("key");
-    let passphrase = String::from_utf8(crate::transport::keys::generate_passphrase().to_vec());
-    let passphrase = Zeroizing::new(passphrase.unwrap());
+    let passphrase = crate::transport::keys::generate_passphrase();
     let mut pem = Vec::new();
     let key = random_private_key();
     encode_pkcs8_pem_encrypted(&key, passphrase.as_bytes(), 1000, &mut pem).unwrap();

@@ -137,11 +137,10 @@ pub(in crate::ui) fn a_session_is_switched_and_its_password_forgotten() {
     assert!(!choices.warning.is_visible() && choices.first.is_visible());
     assert!(!choices.go_on.is_sensitive());
     let typed = generate_passphrase();
-    let typed = std::str::from_utf8(&typed).unwrap();
-    choices.first.set_text(typed);
+    choices.first.set_text(&typed);
     choices.second.set_text("x");
     assert!(!choices.go_on.is_sensitive() && choices.error.is_visible());
-    choices.second.set_text(typed);
+    choices.second.set_text(&typed);
     assert!(choices.go_on.is_sensitive() && !choices.error.is_visible());
 
     choices.go_on.emit_clicked();
@@ -151,7 +150,7 @@ pub(in crate::ui) fn a_session_is_switched_and_its_password_forgotten() {
     assert_eq!(shown.title(), "“web” now signs in with a key");
     assert_eq!(shown.switches.get(), 1);
     assert_eq!(world.row(session.id).auth_method, Some(AuthMethod::Key));
-    assert_eq!(world.saved(&session).unwrap().as_slice(), typed.as_bytes());
+    assert_eq!(world.saved(&session), Some(typed));
     assert!(!report.verify.is_visible() && !report.key_rows.is_visible());
     assert!(report.forget.is_visible() && !report.forget.is_active());
     assert_eq!(world.keyring.len(), 2);

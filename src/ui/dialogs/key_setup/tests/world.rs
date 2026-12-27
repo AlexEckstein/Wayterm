@@ -19,9 +19,10 @@ use russh::{Channel, ChannelId, ChannelMsg};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
+use zeroize::Zeroizing;
 
 use super::super::flow::{Env, Setup};
-use super::super::passphrase::{KEY_PASSPHRASE, Secret};
+use super::super::passphrase::{KEY_PASSPHRASE, Secret, stored};
 use crate::store::SessionStore;
 use crate::store::model::{HostKeyPolicy, SessionConfig};
 use crate::transport::credentials::tests::{FakeKeyring, keyring_for};
@@ -184,7 +185,7 @@ pub(crate) struct World {
 impl World {
     pub(crate) async fn new(keyring: FakeKeyring) -> Self {
         let server_home = tempfile::tempdir().unwrap();
-        let password = String::from_utf8(generate_passphrase().to_vec()).unwrap();
+        let password = generate_passphrase().to_string();
         let server = Arc::new(Behavior::default());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -243,7 +244,7 @@ impl World {
                 let prompt = PromptSource::new(Arc::new(move |_, _| {
                     prompts.fetch_add(1, Ordering::SeqCst);
                     let answer = password.lock().unwrap().clone()?;
-                    Some(Secret::new(answer.into_bytes()))
+                    Some(Zeroizing::new(answer.into_bytes()))
                 }));
                 let questions = Arc::clone(&questions);
                 let verifier = HostKeyVerifier::asking(
@@ -324,13 +325,14 @@ impl World {
     /// The passphrase the keyring holds for `session`.
     pub(crate) fn saved(&self, session: &SessionConfig) -> Option<Secret> {
         let id = session.id.to_string();
-        keyring_for(&self.keyring, &id, &session.name).lookup(&id, KEY_PASSPHRASE)
+        let saved = keyring_for(&self.keyring, &id, &session.name).lookup(&id, KEY_PASSPHRASE)?;
+        Some(Secret::new(String::from_utf8(saved.to_vec()).unwrap()))
     }
 
     pub(crate) fn save(&self, session: &SessionConfig, secret_type: &str, secret: &Secret) {
         let id = session.id.to_string();
         keyring_for(&self.keyring, &id, &session.name)
-            .store(&id, &session.name, secret_type, secret)
+            .store(&id, &session.name, secret_type, &stored(secret))
             .unwrap();
     }
 

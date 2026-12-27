@@ -1,7 +1,6 @@
 //! The first page: which key, how it is protected, and who adds it.
 
 use gtk4::prelude::*;
-use zeroize::Zeroizing;
 
 use super::form::{
     Form, KINDS, NO_KEYRING, NO_PASSPHRASE_WARNING, Protect, account_text, existing_text,
@@ -289,9 +288,7 @@ impl Choices {
     }
 
     pub(super) fn form(&self) -> Form {
-        let typed = |entry: &gtk4::PasswordEntry| -> Zeroizing<String> {
-            typed_secret(entry.upcast_ref::<gtk4::Editable>())
-        };
+        let typed = |entry: &gtk4::PasswordEntry| typed_secret(entry.upcast_ref());
         Form {
             use_existing: self.existing.is_active(),
             existing_passphrase: typed(&self.existing_passphrase),

@@ -98,8 +98,8 @@ impl KeyKind {
 
 #[derive(Debug, thiserror::Error)]
 pub enum KeyError {
-    #[error("the passphrase is empty or not valid text")]
-    BadPassphrase,
+    #[error("the passphrase is empty")]
+    EmptyPassphrase,
     #[error("could not make the key: {0}")]
     Generate(#[from] ssh_key::Error),
     #[error("{}: {source}", path.display())]
@@ -146,19 +146,18 @@ impl fmt::Debug for NewKey {
 
 pub fn generate(
     kind: KeyKind,
-    passphrase: Option<&Zeroizing<Vec<u8>>>,
+    passphrase: Option<&str>,
     comment: &str,
 ) -> Result<NewKey, KeyError> {
-    // A connect reads the passphrase as text, so no other could open the key.
-    if passphrase.is_some_and(|p| p.is_empty() || std::str::from_utf8(p).is_err()) {
-        return Err(KeyError::BadPassphrase);
+    if passphrase.is_some_and(str::is_empty) {
+        return Err(KeyError::EmptyPassphrase);
     }
     let mut rng = rand::rng();
     let mut private = PrivateKey::random(&mut rng, kind.algorithm())?;
     private.set_comment(clean_comment(comment));
     let public = private.public_key().clone();
     if let Some(passphrase) = passphrase {
-        private = private.encrypt(&mut rng, passphrase.as_slice())?;
+        private = private.encrypt(&mut rng, passphrase)?;
     }
     Ok(NewKey {
         kind,
@@ -168,11 +167,10 @@ pub fn generate(
 }
 
 /// 160 random bits as 32 lowercase letters and digits.
-pub fn generate_passphrase() -> Zeroizing<Vec<u8>> {
+pub fn generate_passphrase() -> Zeroizing<String> {
     let mut bits = Zeroizing::new([0u8; 20]);
     rand::rng().fill_bytes(bits.as_mut_slice());
-    let mut text = Zeroizing::new(vec![0; BASE32_NOPAD.encode_len(bits.len())]);
-    BASE32_NOPAD.encode_mut(bits.as_slice(), &mut text);
+    let mut text = Zeroizing::new(BASE32_NOPAD.encode(bits.as_slice()));
     text.make_ascii_lowercase();
     text
 }
@@ -394,11 +392,10 @@ pub fn inspect(path: &Path) -> KeyFile {
 /// Open the private key at `path` and return its public half, or
 /// [`KeyError::Locked`] when `passphrase` does not open it. A key that is
 /// not encrypted opens with any.
-pub fn unlock(path: &Path, passphrase: Option<&Zeroizing<Vec<u8>>>) -> Result<PublicKey, KeyError> {
+pub fn unlock(path: &Path, passphrase: Option<&str>) -> Result<PublicKey, KeyError> {
     let text = read_text(path).map_err(KeyError::io(path))?;
     let key = match decode_secret_key(&text, None) {
         Err(err) if is_encrypted(&text, &err) => passphrase
-            .and_then(|passphrase| std::str::from_utf8(passphrase).ok())
             .and_then(|passphrase| decode_secret_key(&text, Some(passphrase)).ok())
             .ok_or(KeyError::Locked)?,
         other => other.map_err(KeyError::Unusable)?,

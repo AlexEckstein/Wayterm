@@ -220,10 +220,9 @@ async fn check_key_opens(
 }
 
 fn key_opens(path: &Path, passphrase: Option<Zeroizing<String>>) -> Result<(), String> {
-    let given = passphrase.map(|p| Zeroizing::new(p.as_bytes().to_vec()));
-    match unlock(path, given.as_ref()) {
+    match unlock(path, passphrase.as_deref().map(String::as_str)) {
         Ok(_) => Ok(()),
-        Err(KeyError::Locked) if given.is_none() => {
+        Err(KeyError::Locked) if passphrase.is_none() => {
             Err("the key file is encrypted and no passphrase was given".into())
         }
         Err(KeyError::Locked) => Err("the passphrase does not open the key file".into()),

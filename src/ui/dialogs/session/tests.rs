@@ -77,7 +77,7 @@ fn the_key_file_line_names_the_key_or_the_problem() {
         (None, "Ed25519 key without a passphrase."),
         (Some(&passphrase), "Ed25519 key with a passphrase."),
     ] {
-        let key = generate(KeyKind::Ed25519, passphrase, "").unwrap();
+        let key = generate(KeyKind::Ed25519, passphrase.map(|p| p.as_str()), "").unwrap();
         let path = write(dir.path(), &account, &key).unwrap();
         assert_eq!(line(&path), (expected.to_string(), false));
         let (text, problem) = line(&path.with_extension("pub"));

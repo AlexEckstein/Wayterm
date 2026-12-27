@@ -16,7 +16,21 @@ use crate::transport::keys::{self, ExistingKey, KeyError, KeyFile};
 
 pub(super) const KEY_PASSPHRASE: &str = "key_passphrase";
 
-pub(super) type Secret = Zeroizing<Vec<u8>>;
+pub(super) type Secret = Zeroizing<String>;
+
+/// A [`Secret`] as the credential sources hold it, which may be no text.
+pub(super) type Stored = Zeroizing<Vec<u8>>;
+
+pub(super) fn stored(secret: &Secret) -> Stored {
+    Zeroizing::new(secret.as_bytes().to_vec())
+}
+
+/// The key at `file`, opened with `saved`, and the passphrase as text.
+fn open_with(file: &Path, saved: &Stored) -> Result<(PublicKey, Secret), KeyError> {
+    let text = std::str::from_utf8(saved).map_err(|_| KeyError::Locked)?;
+    let public = keys::unlock(file, Some(text))?;
+    Ok((public, Zeroizing::new(text.to_string())))
+}
 
 /// The keyring as the session with this id and name reaches it.
 pub(super) type OpenKeyring = Arc<dyn Fn(&str, &str) -> KeyringSource + Send + Sync>;
@@ -54,7 +68,7 @@ impl Passphrases {
     }
 
     /// What a connect of the session `id`, `name` finds before it would ask.
-    fn lookup_for(&self, id: &str, name: &str) -> Option<Secret> {
+    fn lookup_for(&self, id: &str, name: &str) -> Option<Stored> {
         let keyring = Box::new((self.open_keyring)(id, name));
         let sources = saved_sources(self.bitwarden_bin.as_deref(), name, keyring);
         let found = CredentialManager::for_session(id, sources).lookup_saved(KEY_PASSPHRASE)?;
@@ -70,7 +84,7 @@ impl Passphrases {
             Err(err) => return Err(err),
         }
         if let Some(own) = self.lookup_for(&self.session_id, &self.session_name)
-            && let Ok(public) = keys::unlock(file, Some(&own))
+            && let Ok((public, own)) = open_with(file, &own)
         {
             return Ok(Opened::Saved(public, own));
         }
@@ -78,7 +92,7 @@ impl Passphrases {
         let other = self
             .lookup_for(&id.to_string(), name)
             .ok_or(KeyError::Locked)?;
-        let public = keys::unlock(file, Some(&other))?;
+        let (public, other) = open_with(file, &other)?;
         Ok(Opened::SavedForOther(public, other))
     }
 
@@ -96,7 +110,7 @@ impl Passphrases {
         let opens = |path: &&str| {
             let file = file(path);
             matches!(keys::unlock(&file, None), Err(KeyError::Locked))
-                && keys::unlock(&file, Some(&own)).is_ok()
+                && open_with(&file, &own).is_ok()
         };
         if let Some(path) = paths.into_iter().find(opens) {
             return Some(AtStake::Opens(path.to_string()));
@@ -115,14 +129,15 @@ impl Passphrases {
         passphrase: &Secret,
         save: bool,
     ) -> Result<SavedPassphrase, String> {
+        let passphrase = stored(passphrase);
         let saved = if save {
-            self.save(passphrase)
+            self.save(&passphrase)
                 .map_err(|err| format!("Could not save the passphrase: {err}"))?
         } else {
             SavedPassphrase::default()
         };
         match self.lookup_for(&self.session_id, &self.session_name) {
-            Some(found) if found == *passphrase => Ok(saved),
+            Some(found) if found == passphrase => Ok(saved),
             None if !save => Ok(saved),
             None => Err(
                 "The passphrase was saved, but looking it up again finds nothing. \
@@ -143,7 +158,7 @@ impl Passphrases {
         }
     }
 
-    fn save(&self, passphrase: &Secret) -> Result<SavedPassphrase, CredentialError> {
+    fn save(&self, passphrase: &Stored) -> Result<SavedPassphrase, CredentialError> {
         let keyring = self.keyring();
         let previous = keyring.own_secret(KEY_PASSPHRASE)?;
         // Before the store: a failed one may have written something.
@@ -169,8 +184,8 @@ pub(super) struct SavedPassphrase(Option<Change>);
 
 struct Change {
     keyring: KeyringSource,
-    saved: Secret,
-    previous: Option<Secret>,
+    saved: Stored,
+    previous: Option<Stored>,
 }
 
 impl SavedPassphrase {

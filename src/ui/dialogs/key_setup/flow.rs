@@ -15,7 +15,6 @@ use std::sync::Arc;
 use russh::keys::PublicKey;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use zeroize::Zeroizing;
 
 use super::passphrase::{AtStake, OpenKeyring, Opened, Passphrases, SavedPassphrase, Secret};
 use crate::store::SessionStore;
@@ -392,9 +391,6 @@ impl Setup {
                     config: &hop.session,
                     auth,
                 });
-                // It opened the key, so it is text.
-                let passphrase =
-                    passphrase.map(|p| Zeroizing::new(String::from_utf8_lossy(&p).into_owned()));
                 let verifier = auth.target.verifier.clone();
                 let target = &dial.target.session;
                 Ok(key_install::verify(target, &file, passphrase, verifier, jump).await)
@@ -624,8 +620,12 @@ impl Work {
             Protection::Typed { passphrase, save } => (Some(passphrase), save),
             Protection::None => (None, false),
         };
-        let key = keys::generate(kind, passphrase.as_ref(), &keys::key_comment())
-            .map_err(|err| Stopped::because(format!("No key was made: {err}.")))?;
+        let key = keys::generate(
+            kind,
+            passphrase.as_deref().map(String::as_str),
+            &keys::key_comment(),
+        )
+        .map_err(|err| Stopped::because(format!("No key was made: {err}.")))?;
         self.go_on()?;
 
         self.enter(Step::SaveKey);
