@@ -693,6 +693,10 @@ impl Report {
         let key = page_label("");
         key.set_selectable(true);
         key.add_css_class("monospace");
+        // Hyphens at the line ends would read as part of the key.
+        let plain = gtk4::pango::AttrList::new();
+        plain.insert(gtk4::pango::AttrInt::new_insert_hyphens(false));
+        key.set_attributes(Some(&plain));
         key.update_property(&[gtk4::accessible::Property::Label("Public key")]);
         let copy = gtk4::Button::with_label("Copy");
         copy.set_halign(gtk4::Align::Start);
