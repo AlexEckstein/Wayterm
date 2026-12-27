@@ -494,6 +494,10 @@ fn an_account_needs_an_ssh_session_with_host_and_user() {
         Some(account("deploy", "web", 2222))
     );
     assert_ne!(of(|_| ()), Some(account("Deploy", "web", 22)));
+    assert_eq!(
+        of(|s| s.host = Some(" web ".into())),
+        Some(account("deploy", "web", 22))
+    );
     assert_eq!(of(|s| s.host = Some(" ".into())), None);
     assert_eq!(of(|s| s.username = None), None);
     assert_eq!(of(|s| s.session_type = SessionType::RDP), None);

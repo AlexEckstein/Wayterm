@@ -21,6 +21,7 @@ use crate::transport::auth::Identities;
 mod chain;
 pub use chain::{
     KEYRING_UNAVAILABLE_HINT, credential_sources, prompt_instructions, prompt_label, prompt_source,
+    saved_sources,
 };
 mod saved;
 pub use saved::{SavedCredential, SavedCredentials};
@@ -414,6 +415,44 @@ impl KeyringSource {
                 .map_err(CredentialError::StoreError)?;
         }
         Ok(())
+    }
+
+    /// The secret stored under the session's own id. An item that only
+    /// shares its name is none, and a keyring that cannot be read an error.
+    pub fn own_secret(
+        &self,
+        secret_type: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError> {
+        let by_id = search_attributes(KeyedBy::Id(&self.session_id), secret_type);
+        self.backend
+            .find(&by_id, &self.session_id)
+            .map_err(CredentialError::Unavailable)
+    }
+
+    /// Take back a [`store`](CredentialSource::store) of `stored`: the
+    /// session's own entry holds `previous` again, or is gone when there was
+    /// none. One that no longer holds `stored` is left alone.
+    pub fn undo_store(
+        &self,
+        secret_type: &str,
+        stored: &Zeroizing<Vec<u8>>,
+        previous: Option<&Zeroizing<Vec<u8>>>,
+    ) -> Result<(), CredentialError> {
+        let _writes = lock_writes();
+        let by_id = search_attributes(KeyedBy::Id(&self.session_id), secret_type);
+        let undone = match previous {
+            Some(previous) => self.backend.overwrite(&by_id, stored, previous).map(|_| ()),
+            None => self
+                .backend
+                .find(&by_id, &self.session_id)
+                .and_then(|current| match current {
+                    Some(current) if current == *stored => {
+                        self.backend.delete(&by_id, &|_| true).map(|_| ())
+                    }
+                    _ => Ok(()),
+                }),
+        };
+        undone.map_err(CredentialError::StoreError)
     }
 
     fn create(

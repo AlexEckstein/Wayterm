@@ -46,7 +46,10 @@ pub struct Account {
 impl Account {
     /// `None` for a session that is not SSH, or has no host or username.
     pub fn from_session(session: &SessionConfig) -> Option<Self> {
-        let filled = |field: &Option<String>| field.clone().filter(|text| !text.trim().is_empty());
+        let filled = |field: &Option<String>| {
+            let text = field.as_deref()?.trim();
+            (!text.is_empty()).then(|| text.to_string())
+        };
         if session.session_type != SessionType::SSH {
             return None;
         }

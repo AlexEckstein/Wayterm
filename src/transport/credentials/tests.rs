@@ -107,12 +107,14 @@ pub(crate) struct FakeKeyring {
     locked: Option<&'static str>,
     /// Deletes fail with this reason.
     undeletable: Option<&'static str>,
+    /// Creates succeed and store nothing.
+    forgetful: bool,
     /// Runs once, after the next `find` has its answer.
     after_find: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakeKeyring {
-    fn broken(reason: &'static str) -> Arc<Self> {
+    pub(crate) fn broken(reason: &'static str) -> Arc<Self> {
         Arc::new(Self {
             broken: Some(reason),
             ..Self::default()
@@ -124,6 +126,17 @@ impl FakeKeyring {
             read_only: Some(reason),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn forgetful() -> Self {
+        Self {
+            forgetful: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn after_next_find(&self, run: impl FnOnce() + Send + 'static) {
+        *self.after_find.lock().unwrap() = Some(Box::new(run));
     }
 
     /// An item as the real schema (or another libsecret client) writes it.
@@ -217,6 +230,9 @@ impl KeyringBackend for FakeKeyring {
 
     fn create(&self, label: &str, attributes: &Attributes, secret: &[u8]) -> Result<(), String> {
         self.check_write()?;
+        if self.forgetful {
+            return Ok(());
+        }
         let mut items = self.items.lock().unwrap();
         items.retain(|(_, item, _)| item != attributes);
         items.push((label.to_string(), attributes.clone(), secret.to_vec()));
@@ -271,7 +287,12 @@ pub(crate) const NAME_ONLY_PASSWORD: [(&str, &str); 4] = [
 ];
 
 pub(crate) fn keyring(fake: &Arc<FakeKeyring>) -> KeyringSource {
-    KeyringSource::with_backend("42", "prod-db", Arc::clone(fake) as Arc<dyn KeyringBackend>)
+    keyring_for(fake, "42", "prod-db")
+}
+
+/// The fake as session `id`, `name` reaches it.
+pub(crate) fn keyring_for(fake: &Arc<FakeKeyring>, id: &str, name: &str) -> KeyringSource {
+    KeyringSource::with_backend(id, name, Arc::clone(fake) as Arc<dyn KeyringBackend>)
 }
 
 pub(crate) fn saved(fake: &Arc<FakeKeyring>) -> SavedCredentials {
@@ -637,6 +658,39 @@ fn a_saved_secret_is_looked_up_without_asking_and_replaced_where_it_was() {
     assert_eq!(&*saved.secret, b"stale");
     assert!(mgr.replace(&saved, "password", &secret(b"new")).unwrap());
     assert_eq!(&*mgr.lookup_saved("password").unwrap().secret, b"new");
+}
+
+#[test]
+fn an_undone_store_leaves_the_keyring_as_it_was() {
+    let fake = Arc::new(FakeKeyring::default());
+    fake.seed(&NAME_ONLY_PASSWORD, b"another tool's");
+    let source = keyring(&fake);
+    let (old, new) = (secret(b"old"), secret(b"new"));
+    let lookup = || source.lookup("42", "password").unwrap().to_vec();
+    assert_eq!(source.own_secret("password").unwrap(), None);
+
+    source.store("42", "prod-db", "password", &new).unwrap();
+    source.undo_store("password", &new, None).unwrap();
+    assert_eq!(fake.len(), 1, "the item found by name stays");
+    assert_eq!(lookup(), b"another tool's");
+
+    source.store("42", "prod-db", "password", &old).unwrap();
+    let previous = source.own_secret("password").unwrap();
+    assert_eq!(previous, Some(old.clone()));
+    source.store("42", "prod-db", "password", &new).unwrap();
+    source
+        .undo_store("password", &new, previous.as_ref())
+        .unwrap();
+    assert_eq!(lookup(), b"old");
+
+    // Changed by someone else since.
+    for previous in [None, Some(&new)] {
+        source.undo_store("password", &new, previous).unwrap();
+        assert_eq!(lookup(), b"old");
+    }
+    let broken = keyring(&FakeKeyring::broken("down"));
+    assert!(broken.own_secret("password").is_err());
+    assert!(broken.undo_store("password", &new, None).is_err());
 }
 
 #[test]

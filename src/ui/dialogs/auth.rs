@@ -126,7 +126,7 @@ pub fn run_challenges(
 
 /// What is typed in `entry`. `EditableExt::text` returns a copy that is
 /// freed without being wiped.
-fn typed_secret(entry: &gtk4::Editable) -> Zeroizing<String> {
+pub(crate) fn typed_secret(entry: &gtk4::Editable) -> Zeroizing<String> {
     // SAFETY: GTK returns a NUL-terminated string that the entry owns and
     // keeps until its text changes, which cannot happen during the copy.
     let text = unsafe { CStr::from_ptr(gtk4::ffi::gtk_editable_get_text(entry.to_glib_none().0)) };
