@@ -40,7 +40,8 @@ impl Shown {
             let (_, needed, ..) = dialog
                 .stack
                 .measure(gtk4::Orientation::Vertical, dialog.window.width());
-            dialog.window.height() >= needed
+            // Xvfb's own screen has 480, and tells GTK of more.
+            dialog.window.height() >= needed.min(480)
         });
         Self { dialog, switches }
     }
@@ -50,7 +51,10 @@ impl Shown {
     }
 
     fn until_reported(&self) {
-        spin_until("the last page", || self.shows(&self.dialog.report.root));
+        let report = &self.dialog.report.root;
+        spin_until("the last page", || {
+            self.shows(report) && report.is_sensitive()
+        });
     }
 
     fn title(&self) -> String {
@@ -104,7 +108,7 @@ pub(in crate::ui) fn a_session_is_switched_and_its_password_forgotten() {
     assert!(choices.go_on.is_sensitive() && !choices.error.is_visible());
 
     choices.go_on.emit_clicked();
-    assert!(shown.shows(&shown.dialog.progress.root));
+    assert!(!choices.go_on.is_sensitive(), "once is enough");
     shown.until_reported();
     let report = &shown.dialog.report;
     assert_eq!(shown.title(), "“web” now signs in with a key");
@@ -171,6 +175,47 @@ pub(in crate::ui) fn a_key_to_add_by_hand_is_shown_until_it_signs_in() {
     shown.assert_freed();
 }
 
+/// Work that is done in a moment changes the page once, a window never gets
+/// lower, and the buttons do not depend on its height.
+pub(in crate::ui) fn the_buttons_stay_in_reach() {
+    let runtime = runtime();
+    let _guard = runtime.enter();
+    let world = runtime.block_on(World::new(FakeKeyring::default()));
+    let session = world.session("web", |_| {});
+    let shown = Shown::new(&world, &session);
+    let dialog = &shown.dialog;
+    let height = dialog.window.height();
+    dialog.choices.unprotected.set_active(true);
+    dialog.choices.by_hand.set_active(true);
+    let pages = Rc::new(RefCell::new(Vec::new()));
+    let seen = pages.clone();
+    dialog.stack.connect_visible_child_notify(move |stack| {
+        seen.borrow_mut().push(stack.visible_child());
+    });
+    dialog.choices.go_on.emit_clicked();
+    shown.until_reported();
+    assert_eq!(*pages.borrow(), [Some(dialog.report.root.clone().upcast())]);
+    spin_until("the button is in the window", || {
+        let bounds = dialog.report.verify.compute_bounds(&dialog.window);
+        bounds.is_some_and(|button| {
+            button.height() > 0.0 && button.y() + button.height() <= dialog.window.height() as f32
+        })
+    });
+    assert!(dialog.window.height() >= height);
+
+    for root in [
+        &dialog.choices.root,
+        &dialog.progress.root,
+        &dialog.report.root,
+    ] {
+        let (least, ..) = root.measure(gtk4::Orientation::Vertical, WIDTH);
+        let scroller = root.first_child().and_downcast::<gtk4::ScrolledWindow>();
+        assert!(scroller.is_some() && least < 144, "needs {least} px");
+    }
+    dialog.window.close();
+    shown.assert_freed();
+}
+
 /// A cancelled password prompt leads back, with the key just made on offer;
 /// closing the window ends a proof that the server never answers.
 pub(in crate::ui) fn cancelling_goes_back_and_closing_ends_the_setup() {
@@ -182,10 +227,10 @@ pub(in crate::ui) fn cancelling_goes_back_and_closing_ends_the_setup() {
     let shown = Shown::new(&world, &session);
     let choices = &shown.dialog.choices;
     choices.go_on.emit_clicked();
-    assert!(shown.shows(&shown.dialog.progress.root));
     spin_until("the choices again", || {
-        shown.shows(&choices.root) && choices.existing.is_visible()
+        choices.existing.is_visible() && choices.go_on.is_sensitive()
     });
+    assert!(shown.shows(&choices.root));
     assert!(choices.existing.is_active() && choices.go_on.is_sensitive());
     choices.new.set_active(true);
     assert!(choices.at_stake.is_visible(), "its passphrase is saved");
@@ -197,6 +242,7 @@ pub(in crate::ui) fn cancelling_goes_back_and_closing_ends_the_setup() {
     spin_until("the proof", || {
         world.server.offers.load(Ordering::SeqCst) > 0
     });
+    spin_until("the steps", || shown.shows(&shown.dialog.progress.root));
     shown.dialog.progress.cancel.emit_clicked();
     assert!(!shown.dialog.window.is_visible());
     let switches = shown.switches.clone();

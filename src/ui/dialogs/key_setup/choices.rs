@@ -6,12 +6,12 @@ use zeroize::Zeroizing;
 use super::form::{
     Form, KINDS, NO_KEYRING, NO_PASSPHRASE_WARNING, Protect, account_text, existing_text,
 };
-use super::{page_label, titled};
+use super::{page, page_label, titled};
 use crate::store::model::SessionConfig;
 use crate::transport::keys::{Account, KeyKind};
 use crate::ui::dialogs::auth::typed_secret;
 use crate::ui::dialogs::key_setup::flow::Found;
-use crate::ui::widgets::{button_row, error_label};
+use crate::ui::widgets::error_label;
 
 pub(super) struct Choices {
     pub(super) root: gtk4::Box,
@@ -67,9 +67,9 @@ fn save_box() -> gtk4::CheckButton {
 
 impl Choices {
     pub(super) fn new(session: &SessionConfig, account: &Account) -> Self {
-        let root = column(12);
-        root.append(&titled(&format!("Key login for “{}”", session.name)));
-        root.append(&page_label(&format!(
+        let content = column(12);
+        content.append(&titled(&format!("Key login for “{}”", session.name)));
+        content.append(&page_label(&format!(
             "Sign in to {} with a key of its own. The session changes only after the key \
              has signed in.",
             account_text(account)
@@ -82,7 +82,7 @@ impl Choices {
         looking.append(&gtk4::Label::new(Some(
             "Looking for a key you already have…",
         )));
-        root.append(&looking);
+        content.append(&looking);
 
         let form = column(12);
         let existing = gtk4::CheckButton::with_label("Use the key this account already has");
@@ -158,16 +158,16 @@ impl Choices {
             form.append(row);
         }
         form.set_visible(false);
-        root.append(&form);
+        content.append(&form);
 
         let error = error_label();
         error.set_max_width_chars(super::TEXT_WIDTH);
         error.set_visible(false);
-        root.append(&error);
+        content.append(&error);
         let cancel = gtk4::Button::with_label("Cancel");
         let go_on = gtk4::Button::with_label("Continue");
         go_on.set_sensitive(false);
-        root.append(&button_row(&[&cancel, &go_on]));
+        let root = page(&content, &[&cancel, &go_on]);
 
         Self {
             root,
