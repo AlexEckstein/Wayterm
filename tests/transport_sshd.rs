@@ -10,13 +10,17 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use common::*;
+use russh::ChannelMsg;
+use russh::keys::ssh_key::LineEnding;
 use wayterm::sftp::{SftpClient, SftpCommand, ShellCwdProbe, commands::DirEntry};
+use wayterm::store::model::SessionConfig;
 use wayterm::transport::auth::{AuthConfig, AuthMethodKind, AuthOutcome, authenticate_chain};
 use wayterm::transport::connection::{AuthMethod, SshConnection};
 use wayterm::transport::credentials::CredentialManager;
 use wayterm::transport::host_stats::{self, Sample, Wanted};
+use wayterm::transport::key_install::{Installed, install, verify};
 use wayterm::transport::ssh::SSHTransport;
-use wayterm::transport::types::{Transport, TransportEvent, TransportState};
+use wayterm::transport::types::{Transport, TransportError, TransportEvent, TransportState};
 
 fn ssh_transport(connection: Arc<SshConnection>) -> (SSHTransport, mpsc::Receiver<TransportEvent>) {
     let (tx, rx) = mpsc::channel(64);
@@ -720,4 +724,61 @@ async fn the_server_streams_every_figure_on_one_channel() {
         .await
         .expect("dropping the receiver ends the stream")
         .unwrap();
+}
+
+/// Run `command` on the server to its end, and return what it printed.
+async fn run_remote(connection: &SshConnection, command: &str) -> String {
+    let mut channel = connection.open_session_channel().await.unwrap();
+    channel.exec(true, command).await.unwrap();
+    let mut output = Vec::new();
+    while let Some(msg) = channel.wait().await {
+        if let ChannelMsg::Data { data } = msg {
+            output.extend_from_slice(&data);
+        }
+    }
+    String::from_utf8(output).unwrap()
+}
+
+/// The whole server side of the key setup. The account's file already holds
+/// the key other tests sign in with, so it is put back as it was.
+#[tokio::test]
+async fn an_installed_key_signs_in_and_an_uninstalled_one_does_not() {
+    let Some(f) = fixture() else { return };
+
+    let connection = connect_password(&f).await;
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("key");
+    let key = host_key();
+    key.write_openssh_file(&key_path, LineEnding::LF).unwrap();
+    let key_path = key_path.to_str().unwrap();
+    let session = SessionConfig {
+        host: Some(f.host.clone()),
+        port: Some(f.port),
+        username: Some(f.user.clone()),
+        ..Default::default()
+    };
+    let proof = || verify(&session, key_path, None, accept_all_verifier(), None);
+
+    let backup = format!(".ssh/authorized_keys.wayterm-{}", unique_tag());
+    let save = format!("cp -p .ssh/authorized_keys {backup} && cat {backup}");
+    let original = run_remote(&connection, &save).await;
+    assert!(!original.is_empty(), "the account has no authorized_keys");
+
+    let before = proof().await;
+    let first = install(&connection, key.public_key()).await;
+    let second = install(&connection, key.public_key()).await;
+    let installed = run_remote(&connection, "cat .ssh/authorized_keys").await;
+    let after = proof().await;
+    let restore = format!("mv {backup} .ssh/authorized_keys && cat .ssh/authorized_keys");
+    assert_eq!(run_remote(&connection, &restore).await, original);
+
+    assert!(
+        matches!(before, Err(TransportError::AuthFailed(_))),
+        "{before:?}"
+    );
+    assert_eq!(first, Ok(Installed::Added));
+    assert_eq!(second, Ok(Installed::AlreadyThere));
+    let line = key.public_key().to_openssh().unwrap();
+    assert_eq!(installed, format!("{original}{}\n", line.trim_end()));
+    after.expect("the installed key signs in");
 }
