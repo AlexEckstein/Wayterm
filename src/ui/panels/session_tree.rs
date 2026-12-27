@@ -12,13 +12,16 @@ use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, pango};
 
 use crate::store::SessionStore;
-use crate::store::model::SessionConfig;
+use crate::store::model::{SessionConfig, SessionType};
 use crate::transport::credentials::{CredentialError, CredentialSource, KeyringSource};
 use crate::ui::dialogs::folder::FolderDialog;
+use crate::ui::dialogs::key_setup;
 use crate::ui::dialogs::session::{
     SecretActions, SessionDialog, collect_folders, collect_peer_sessions,
 };
 use crate::ui::icons::{FOLDER_ICON, resolve_icon, session_type_icon};
+use crate::ui::settings::credentials::on_runtime_pool;
+use crate::ui::tabs::key_offer::KEY_SETUP_ACTION;
 use crate::ui::widgets::{confirm, data, prompt_text, set_data, window_of};
 
 /// One row of the tree, in display order.
@@ -426,6 +429,7 @@ impl SessionTree {
                 "edit-session",
                 Box::new(move |tree| tree.edit_session(Some(id))),
             );
+            self.offer_key_setup(id, &menu);
             item(
                 "Clone Session",
                 "clone-session",
@@ -454,6 +458,31 @@ impl SessionTree {
             0,
         )));
         self.popover.popup();
+    }
+
+    /// Add Set Up Key Login… to the end of `menu` if session `id` can use it.
+    /// One that has a key file gets it once that file proves unusable, as it
+    /// is read off the UI thread.
+    fn offer_key_setup(&self, id: i64, menu: &gio::Menu) {
+        let session = match self.store.get_session(id) {
+            Ok(session) if session.session_type == SessionType::SSH => session,
+            _ => return,
+        };
+        let item = gio::MenuItem::new(Some("Set Up Key Login…"), None);
+        let action = format!("win.{KEY_SETUP_ACTION}");
+        item.set_action_and_target_value(Some(&action), Some(&id.to_variant()));
+        if key_setup::key_to_check(&session).is_none() {
+            return menu.append_item(&item);
+        }
+        let (menu, position) = (menu.clone(), menu.n_items());
+        glib::MainContext::default().spawn_local(async move {
+            let home = std::env::home_dir();
+            let in_use =
+                on_runtime_pool(move || key_setup::key_in_use(&session, home.as_deref())).await;
+            if in_use == Some(None) {
+                menu.insert_item(position, &item);
+            }
+        });
     }
 
     /// Register the tree's window actions (doc 11 §Handlers):
