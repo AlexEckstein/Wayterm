@@ -212,4 +212,3 @@ display and no process-global state except where noted:
   main thread included.
 - The file's modes are set when it is created; an existing file or
   directory keeps the modes it has.
-- The Flatpak's log location is not verified (doc 14).

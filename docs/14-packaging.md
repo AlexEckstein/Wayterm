@@ -141,19 +141,38 @@ packaging/rpm/build.sh
 
 ### Flatpak
 
-`packaging/flatpak/com.alex-eckstein.wayterm.json`: GNOME runtime 47 with
-the Rust SDK extension, VTE 0.78 built for GTK 4 as a module, then
+`packaging/flatpak/com.alex-eckstein.wayterm.json`: GNOME runtime 51 with
+the Rust SDK extension, VTE 0.84 built for GTK 4 as a module, then
 Wayterm.
 
 ```sh
 flatpak-builder --user --install build-dir packaging/flatpak/com.alex-eckstein.wayterm.json
 ```
 
+The Flatpak's id is `com.alex_eckstein.wayterm`: Flatpak allows a hyphen
+only in an id's last segment. The app inside keeps its own id (§App
+icon). The manifest renames the desktop entry, metainfo and icon to match
+the Flatpak's id, and lets the sandbox own the app's bus name.
+
+Wayterm's own build has network access. Cargo downloads the crates and
+checks them against `Cargo.lock` (`--locked`), and `build.rs` fetches and
+checks the pinned libghostty-vt and Zig (doc 02 §libghostty-vt pin), so a
+dependency change needs nothing here.
+
+A GNOME runtime is supported for about a year, and Flathub then marks it
+end-of-life: it gets no more security fixes. §Release has the check. A
+move to a new runtime takes the newest stable VTE from
+<https://download.gnome.org/sources/vte/> with it, checksum from the
+`.sha256sum` file beside the tarball, and needs the Rust extension for the
+freedesktop release the new SDK is based on.
+
 Sandbox permissions: network, Wayland with X11 fallback (RDP embedding
 needs X11, doc 08 §Wayland), DRI, PulseAudio, the Secret Service
 (`org.freedesktop.secrets`), and the home directory (SSH keys and config,
 file transfers). Inside the sandbox the keyring source uses the portal
-(doc 05 §Keyring).
+(doc 05 §Keyring). The app's data is under
+`~/.var/app/com.alex_eckstein.wayterm/`, the diagnostics log in its
+`.local/state/wayterm/logs/` (doc 16).
 
 ## Release
 
@@ -208,7 +227,13 @@ anything else.
 
 A release goes out like this:
 
-1. main is green on CI for the commit being released.
+1. main is green on CI for the commit being released, and the Flatpak's
+   runtime is supported. This prints an `End-of-life` line if it is not,
+   and the manifest then moves to a newer one first (§Flatpak):
+
+   ```sh
+   flatpak remote-info flathub org.gnome.Platform//51 | grep -i end-of-life
+   ```
 2. The release commit sets `version` in `Cargo.toml` (SemVer: minor for
    features, patch for fixes) and adds a `<release>` entry to the
    metainfo with the day's date and a short description.
@@ -231,15 +256,13 @@ A release goes out like this:
 
 ## Limitations
 
-- The Flatpak build fetches crates over the network
-  (`--share=network` at build time) — fine for local builds, not for
-  Flathub, which needs vendored cargo sources. `build.rs` fetches
-  libghostty-vt and Zig over the same network, and the Flatpak has not
-  been built since it began to. The release workflow does
-  not build it, and its sandbox access to SSH keys, the keyring and files
-  is not verified, nor is handing a file opened from the SFTP sidebar to
-  another application (doc 07 §Opening files).
-- The AppImage, `.deb`, Arch package and RPM target x86_64 only.
+- The release workflow and CI do not build the Flatpak, and its build
+  downloads crates, which Flathub does not allow. Its sandbox access to
+  SSH keys, the keyring and files is not verified, nor is handing a file
+  opened from the SFTP sidebar to another application (doc 07 §Opening
+  files). A local shell tab runs the sandbox's shell, not the host's. The
+  sandbox does not let the app reach the tray.
+- The AppImage, `.deb`, Arch package, RPM and Flatpak target x86_64 only.
 - The packages carry no signature of their own, so `apt`, `pacman` and
   `dnf` cannot check them; only the attestation shows where they came
   from. Releases up to 0.3.1 have neither an attestation nor `SHA256SUMS`.
