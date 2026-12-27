@@ -1,6 +1,7 @@
 //! Small GTK helpers shared by the dialogs, tabs and sidebars.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -211,6 +212,18 @@ pub fn prompt_text(parent: Option<&gtk4::Window>, title: &str, initial: &str) ->
     vbox.append(&buttons);
     modal.window.set_child(Some(&vbox));
     modal.run()
+}
+
+/// The local path of a file-dialog answer; `None` when cancelled.
+pub fn picked_path(file: Result<gio::File, glib::Error>) -> Option<PathBuf> {
+    match file {
+        Ok(file) => file.path(),
+        Err(err) if err.matches(gtk4::DialogError::Dismissed) => None,
+        Err(err) => {
+            tracing::warn!(error = %err, "file dialog failed");
+            None
+        }
+    }
 }
 
 /// `[Cancel] [accept]` alert; `on_accept` runs only if the user accepts.

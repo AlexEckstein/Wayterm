@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use russh::client::{self, Handle, Msg};
-use russh::keys::{HashAlg, PublicKeyOrCertificate, load_secret_key};
+use russh::keys::{HashAlg, PublicKeyOrCertificate};
 use russh::{Channel, ChannelId, Disconnect};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
@@ -16,6 +16,7 @@ use crate::transport::auth::{AuthConfig, AuthOutcome, ChallengeResponder, authen
 use crate::transport::credentials::CredentialManager;
 use crate::transport::handshake::{HandshakeTimeout, ServerClock};
 use crate::transport::hostkey::{HostKeyDecision, HostKeyFacts, HostKeyVerifier};
+use crate::transport::keys::{KeyFile, inspect};
 use crate::transport::traffic::Traffic;
 use crate::transport::types::TransportError;
 
@@ -270,8 +271,11 @@ pub(crate) fn auth_config<'a>(
 
 fn key_needs_passphrase(path: &str) -> bool {
     matches!(
-        load_secret_key(Path::new(path), None),
-        Err(russh::keys::Error::KeyIsEncrypted)
+        inspect(Path::new(path)),
+        KeyFile::Key {
+            encrypted: true,
+            ..
+        }
     )
 }
 
