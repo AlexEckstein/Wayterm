@@ -59,11 +59,16 @@ fn chain_rejects_self_jump() {
 }
 
 #[test]
-fn hop_params_defaults_to_port_22_and_rejects_blanks() {
+fn hop_params_trims_defaults_to_port_22_and_rejects_blanks() {
     let mut cfg = session(1, "s", None);
     cfg.port = None;
     let params = hop_params(&cfg).unwrap();
     assert_eq!(params.port, 22);
+
+    cfg.host = Some(" h ".to_string());
+    cfg.username = Some("u ".to_string());
+    let params = hop_params(&cfg).unwrap();
+    assert_eq!((params.host, params.username), ("h".into(), "u".into()));
 
     cfg.host = Some("   ".to_string());
     assert!(matches!(

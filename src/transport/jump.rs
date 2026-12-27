@@ -50,33 +50,23 @@ pub fn check_jump_chain(
     Ok(())
 }
 
-/// Where a hop dials: host, port (default 22), username. A row missing
-/// either is a connect error, never a dial to the wrong place.
+/// Where a hop dials: host and username, trimmed, and port (default 22). A
+/// row missing either is a connect error, never a dial to the wrong place.
 pub fn hop_params(config: &SessionConfig) -> Result<ConnectParams, TransportError> {
-    let host = config
-        .host
-        .clone()
-        .filter(|h| !h.trim().is_empty())
-        .ok_or_else(|| {
-            TransportError::ConnectionFailed(format!(
-                "session '{}' has no host configured",
+    let filled = |field: &Option<String>, what: &str| {
+        let text = field.as_deref().unwrap_or_default().trim();
+        if text.is_empty() {
+            return Err(TransportError::ConnectionFailed(format!(
+                "session '{}' has no {what} configured",
                 config.name
-            ))
-        })?;
-    let username = config
-        .username
-        .clone()
-        .filter(|u| !u.trim().is_empty())
-        .ok_or_else(|| {
-            TransportError::ConnectionFailed(format!(
-                "session '{}' has no username configured",
-                config.name
-            ))
-        })?;
+            )));
+        }
+        Ok(text.to_string())
+    };
     Ok(ConnectParams {
-        host,
+        host: filled(&config.host, "host")?,
         port: config.port.unwrap_or(22),
-        username,
+        username: filled(&config.username, "username")?,
     })
 }
 
