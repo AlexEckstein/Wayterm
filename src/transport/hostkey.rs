@@ -82,6 +82,8 @@ pub type UnknownHostPrompt = Arc<dyn Fn(&HostKeyFacts) -> HostKeyDecision + Send
 #[derive(Clone, Default)]
 pub struct SessionKeySet {
     inner: Arc<Mutex<KeySetInner>>,
+    /// Held while a verifier decides on a key, the user's answer included.
+    deciding: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -107,6 +109,7 @@ impl SessionKeySet {
         let seeded = seed.len();
         Self {
             inner: Arc::new(Mutex::new(KeySetInner { keys: seed, seeded })),
+            deciding: Arc::default(),
         }
     }
 
@@ -126,6 +129,12 @@ impl SessionKeySet {
     /// sessions trust (the supervisor's pool key).
     pub fn identity(&self) -> BTreeSet<SessionHostKey> {
         self.lock().keys.iter().cloned().collect()
+    }
+
+    /// Until no key is being decided on: one the user is being asked about
+    /// may yet be [`added`](Self::added).
+    pub async fn decided(&self) {
+        drop(self.deciding.lock().await);
     }
 
     fn is_empty(&self) -> bool {
@@ -257,6 +266,7 @@ impl HostKeyVerifier {
     /// cannot be encoded or should be recorded and cannot be. Only `off`
     /// connects regardless.
     pub fn verify(&self, facts: &HostKeyFacts, key: &PublicKey) -> HostKeyDecision {
+        let _deciding = self.session_keys.deciding.try_lock();
         let (host, port) = (facts.host.as_str(), facts.port);
         let rejected = |why: &dyn fmt::Display| {
             // Every reason is a static text or an io error: no key material.

@@ -12,7 +12,8 @@ A connection manager that auto-accepts host keys is a MITM hole: that is
 a release blocker, not a feature gap.
 
 Code: `src/transport/` — `connection.rs` (`SshConnection`, the russh
-handler), `supervisor.rs` (the pool), `ssh.rs` (`SSHTransport`),
+handler), `supervisor.rs` (the pool), `handshake.rs` (the connect
+timeout), `ssh.rs` (`SSHTransport`),
 `hostkey.rs`, `auth.rs` (the chain; `auth/password.rs`,
 `auth/identities.rs`), `jump.rs`, `forward.rs`, `traffic.rs`,
 `host_stats.rs`, `bandwidth.rs`, `load.rs`, `disks.rs`, `remote_script.rs`;
@@ -47,6 +48,8 @@ included.
   dials fresh, even while other consumers still hold it;
 - concurrent dials for one key may race; the loser disconnects its own
   connection and adopts the winner's;
+- each dial belongs to one tab's attempt, and ending the attempt ends only
+  that dial (§Connect timeout);
 - dialing runs host-key verification and the auth chain. Because prompts
   block until answered, the UI runs the dial on tokio's blocking pool and
   each prompt hops to the GTK main thread; a gone main loop means reject
@@ -54,6 +57,30 @@ included.
 
 So two tabs to the same user@host share one connection, and the SFTP
 sidebar never logs in a second time.
+
+## Connect timeout
+
+A hop has 30 s (`HANDSHAKE_TIMEOUT`, `src/transport/handshake.rs`) to
+accept the connection and finish the key exchange, host name lookup
+included. A jumped target has its own 30 s, from the request for its
+direct-tcpip channel on. When they run out the dial fails with "timed out
+after 30 s waiting for `host:port`", a `ConnectionFailed` like a refused
+connection, so an automatic reconnect tries again (doc 03 §Reconnect).
+
+The clock stops during the host-key check (§Host key verification), which
+happens inside the key exchange and may be waiting on the user, and
+authentication comes after it, so no prompt counts against the limit.
+
+russh exchanges keys in a task of its own, which outlives a dropped dial
+while the server is silent. So the dial's stream fails (`CutStream`) once
+the dial times out or is dropped before the keys are exchanged, which ends
+that task and closes the socket or channel.
+
+An attempt that is cancelled, superseded or whose tab closes (doc 03
+§Connect flow) drops its dial at once. If the user is then being asked
+about a host key, the dial is dropped after they answer, so that a key
+they accept is still saved. A password prompt blocks the dial's own
+thread, so its dial ends after the answer too.
 
 ## SSHTransport
 
@@ -541,11 +568,13 @@ and run the target's SSH session over that stream.
   target. The target holds the jump hop's `Arc` for its whole life, so the
   supervisor's monitor releases the bastion only after the last target
   over it is dropped.
+- Each hop has its own connect timeout (§Connect timeout).
 - No SFTP task runs over a jumped connection; the sidebar says so instead
   of attaching.
 
 **`ssh -W` fallback.** With `ssh_options.ssh_w_fallback` set, a target
-whose direct-tcpip channel the jump hop refuses is reached through
+whose direct-tcpip channel the jump hop refuses (not one it leaves
+unanswered, which times out) is reached through
 `ssh -W target:port -o BatchMode=yes -- user@jump` as the stream (OpenSSH
 never prompts on a tty Wayterm does not own; after `--` a stored user name
 is never read as an option). The child carries no secrets, `BW_SESSION`
@@ -663,6 +692,9 @@ Re-verify these when bumping a dependency; these APIs have moved before.
 - The session dialog edits only `ssh_options.compression`, so keepalives
   can only be set by an import and `ssh_w_fallback` only by a JSON import
   (doc 10).
+- The connect timeout is fixed, and ends with the key exchange: a server
+  that goes silent during authentication holds the attempt until it is
+  cancelled.
 - A redial or new tab that starts before keepalives catch a dead link is
   handed that connection and waits on it; once keepalives close it, the
   attempt fails and the next one dials fresh.

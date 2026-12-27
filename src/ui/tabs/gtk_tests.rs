@@ -605,6 +605,47 @@ pub(in crate::ui) fn a_user_connect_ends_the_reconnect_run() {
     resilience::teardown_tab(tab_id);
 }
 
+/// Cancel, a new attempt and closing the tab each cancel the attempt in
+/// flight, so its dial ends there and then.
+pub(in crate::ui) fn a_superseded_attempt_is_cancelled() {
+    let notebook = gtk4::Notebook::new();
+    let session = Rc::new(SessionConfig {
+        id: 1,
+        name: "db".into(),
+        session_type: SessionType::SSH,
+        host: Some("db.example".into()),
+        username: Some("ops".into()),
+        ..Default::default()
+    });
+    // Outside a window the SSH flow stops before it dials.
+    let page = page_content(&session);
+    notebook.append_page(&page, None::<&gtk4::Widget>);
+    install_teardown_on_remove(&notebook);
+    let attempt = || state(&page).attempt.borrow().clone();
+
+    start_connect(&notebook, &page, &session);
+    let first = attempt();
+    assert!(!first.is_cancelled());
+    start_connect(&notebook, &page, &session);
+    assert!(first.is_cancelled(), "Retry left the old attempt dialing");
+
+    let second = attempt();
+    assert!(!second.is_cancelled());
+    views::show_connecting_view(&page, "db.example", 22);
+    let cancel = page
+        .first_child()
+        .and_then(|view| view.last_child())
+        .and_downcast::<gtk4::Button>()
+        .expect("the Cancel button");
+    cancel.emit_clicked();
+    assert!(second.is_cancelled(), "Cancel left the attempt dialing");
+
+    start_connect(&notebook, &page, &session);
+    let third = attempt();
+    notebook.remove_page(notebook.page_num(&page));
+    assert!(third.is_cancelled(), "closing left the attempt dialing");
+}
+
 /// So does a transport that fails to connect after the page was wired:
 /// the error view must not sit over live forwards and a live sidebar.
 pub(in crate::ui) fn a_failed_transport_ends_the_connection() {

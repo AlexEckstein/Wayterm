@@ -10,13 +10,14 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use russh::client::{self, Config, Handle};
+use russh::client::{Config, Handle};
 use russh::{Preferred, compression, kex};
 
 use crate::store::model::{SessionHostKey, SshOptions};
 use crate::transport::auth::ChallengeResponder;
 use crate::transport::connection::{AppClientHandler, AuthMethod, HandlerError, SshConnection};
 use crate::transport::credentials::CredentialManager;
+use crate::transport::handshake::Handshake;
 use crate::transport::hostkey::HostKeyVerifier;
 use crate::transport::traffic::{CountingStream, Traffic};
 use crate::transport::types::TransportError;
@@ -304,12 +305,17 @@ impl ConnectionSupervisor<SshConnection> {
                 AppClientHandler::new(params.host.clone(), params.port, auth.verifier.clone())
                     .with_traffic(Arc::clone(&traffic));
             tracing::info!(host = %params.host, port = params.port, session = %session, "connecting");
+            let handshake = Handshake::start(params);
             let handle = async {
-                let socket = tokio::net::TcpStream::connect((params.host.as_str(), params.port))
-                    .await
+                let address = (params.host.as_str(), params.port);
+                let socket = handshake
+                    .within(tokio::net::TcpStream::connect(address))
+                    .await?
                     .map_err(|err| HandlerError::Ssh(russh::Error::IO(err)))?;
                 let stream = CountingStream::new(socket, Arc::clone(&traffic));
-                client::connect_stream(client_config(params, auth), stream, handler).await
+                handshake
+                    .connect(client_config(params, auth), stream, handler)
+                    .await
             }
             .await
             .map_err(|err| {

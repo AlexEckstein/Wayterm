@@ -10,6 +10,7 @@ pub mod credentials;
 pub mod disks;
 pub mod factory;
 pub mod forward;
+pub mod handshake;
 pub mod host_stats;
 pub mod hostkey;
 pub mod jump;

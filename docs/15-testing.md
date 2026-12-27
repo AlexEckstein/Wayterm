@@ -115,6 +115,12 @@ Highlights:
 - **Keepalives:** an in-process russh server behind a proxy that goes
   silent: keepalives close the connection, and the pool dials fresh while
   the dead one is still held (`tests/keepalive.rs`).
+- **Connect timeout:** listeners that never speak, or stop after the
+  identification line, and a jump host that never answers for its target,
+  against tokio's paused clock: the dial fails after the limit and closes
+  its socket, a dropped dial closes it too without touching another to the
+  same host, and an hour at the host-key and password prompts does not
+  count (`tests/connect_timeout.rs`).
 - **Compression:** an in-process russh server that only speaks
   `zlib@openssh.com` echoes data for a compressing session and finds no
   common method for one that does not; a server without zlib takes a
