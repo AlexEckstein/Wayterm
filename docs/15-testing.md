@@ -198,9 +198,10 @@ terminal, including a non-UTF-8 byte.
 GTK binds to the first thread that initializes it, so every widget check
 in the library runs from one ignored test, `ui::gtk_tests::widgets`, under
 xvfb, with GLib warnings and criticals made fatal for each check. It
-covers the challenge dialog, session dialog, the key setup dialog (clicked
-through against the flow tests' server), Tunnels dialog, session tree (menu, nesting,
-drag moves, folder cycles), SFTP sidebar (the header's column menu, a
+covers the challenge dialog, the host-key and RDP certificate dialogs
+(focus on the text, none of it selected), session dialog, the key setup
+dialog (clicked through against the flow tests' server), Tunnels dialog,
+session tree (menu, nesting, drag moves, folder cycles), SFTP sidebar (the header's column menu, a
 file opened and its save uploaded through a fake task, a local tab's
 sidebar over the real file task), side dock, host
 picker, macro editor and panel (record and play through a real VTE),

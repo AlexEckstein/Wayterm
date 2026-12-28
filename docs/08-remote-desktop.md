@@ -145,6 +145,8 @@ known-hosts store, so the table is the single source of truth.
   connected and stderr shows a different fingerprint. The warning shows
   both fingerprints and the MITM caution; only an explicit Update and
   Connect records the new one and retries.
+- Both dialogs open with the focus on their text and none of it selected,
+  as the host-key dialogs do (doc 04 §Host key verification).
 - An unreadable trust store fails the connect: it is not treated as first
   contact, which would let the user re-pin a host whose pin merely failed
   to load.

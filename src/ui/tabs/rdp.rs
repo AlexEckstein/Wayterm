@@ -885,6 +885,18 @@ mod tests;
 pub(in crate::ui) mod gtk_tests {
     use super::*;
 
+    pub(in crate::ui) fn the_certificate_dialogs_open_with_no_text_selected() {
+        use crate::ui::dialogs::hostkey::gtk_tests::opens_unselected;
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        let unknown = opens_unselected("Accept", || unknown_cert_decision("desk", 3389, &new));
+        assert_eq!(unknown, None);
+        let changed = opens_unselected("Disconnect", || {
+            changed_cert_decision("desk", 3389, &old, &new)
+        });
+        assert_eq!(changed, ChangeChoice::KeepRefusing);
+    }
+
     pub(in crate::ui) fn rdp_embed_builds_and_tracks() {
         // GLib criticals abort instead of scrolling by.
         let _fatal = crate::ui::gtk_tests::FatalWarnings::new();

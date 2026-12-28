@@ -10,7 +10,7 @@ use gtk4::prelude::*;
 pub use crate::transport::hostkey::HostKeyQuestion;
 use crate::transport::hostkey::{HostKeyDecision, HostKeyFacts, HostKeyPrompt};
 use crate::ui::dialogs::auth::{run_on_gtk_main_thread, top_level_parent};
-use crate::ui::widgets::{Modal, button_row, set_margins, wrapped_label};
+use crate::ui::widgets::{Modal, button_row, focus_unselected, set_margins, wrapped_label};
 
 /// Unknown-host buttons: cancel first, then the affirmative one, which is
 /// the default.
@@ -153,6 +153,7 @@ fn show(facts: &HostKeyFacts, question: HostKeyQuestion) -> Option<bool> {
     }
     vbox.append(&button_row(&row.iter().collect::<Vec<_>>()));
     modal.window.set_child(Some(&vbox));
+    focus_unselected(&body);
     modal.run()
 }
 
@@ -182,3 +183,7 @@ pub fn host_key_prompt() -> HostKeyPrompt {
 
 #[cfg(test)]
 mod tests;
+
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(in crate::ui) mod gtk_tests;

@@ -103,6 +103,14 @@ pub fn error_label() -> gtk4::Label {
     label
 }
 
+/// Focus `text`, a selectable label in a window, with nothing selected: a
+/// label that gets the focus by itself selects all its text. For prompts
+/// that may open while the user types: on a button, Space would answer.
+pub fn focus_unselected(text: &gtk4::Label) {
+    text.grab_focus();
+    text.select_region(0, 0);
+}
+
 /// `buttons` in a right-aligned row, in the given order.
 pub fn button_row(buttons: &[&gtk4::Button]) -> gtk4::Box {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
@@ -177,6 +185,8 @@ impl<T: 'static> Modal<T> {
         // the focused widget besides: cut both, or the content outlives the
         // dialog, typed secrets included.
         gtk4::prelude::GtkWindowExt::set_focus(&self.window, gtk4::Widget::NONE);
+        // GTK complains about a default button that goes before the window.
+        self.window.set_default_widget(gtk4::Widget::NONE);
         self.window.set_child(gtk4::Widget::NONE);
         self.result.take()
     }

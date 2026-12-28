@@ -288,8 +288,11 @@ target.
    of the keys involved — the man-in-the-middle signal. A warning
    (`dialogs::hostkey::prompt_changed`) shows the key type, fingerprint and
    host:port and asks **Deny** (the default) or **Accept and add to this
-   session**. Accepting connects and adds the key to this session's set
-   only: known_hosts is never written, so other sessions and other SSH
+   session**. This dialog and the unknown-host one open with the focus
+   on their text, none of it selected: the fingerprint can be copied, Enter
+   presses the default button, and a Space typed as the dialog appears
+   answers nothing. Accepting connects and adds the key to this session's
+   set only: known_hosts is never written, so other sessions and other SSH
    clients still see the change, and `ssh-keygen -R` stays the remedy for a
    stale global entry. A key under an `@revoked` entry fails outright,
    whatever the session trusts.
