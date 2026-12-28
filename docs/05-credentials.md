@@ -219,7 +219,9 @@ finds the same passphrase, or nothing if it was not to be saved: no key
 reaches a server that the session could not unlock, whether for a failed
 save or because another source answers first. When the setup ends before the
 key file is written, the session's own entry is put back as it was
-(`KeyringSource::undo_store`); another tool's item is never touched.
+(`KeyringSource::undo_store`); another tool's item is never touched. If that
+fails and the earlier passphrase is lost, the reason the dialog gives says
+so; when the window was closed meanwhile, only the log does.
 
 A key that another session already uses comes with a passphrase saved under
 that session's id. The setup copies it to this session's entry without
@@ -271,5 +273,8 @@ one entry. The Bitwarden source keys on the session name instead.
   tool's item removes Wayterm's entry and leaves that item. **Forget**
   does too; the item then shows as saved the next time the dialog opens,
   and a second Forget removes it.
+- A saved password belongs to the session, not to its host: it stays when
+  the host or user is edited, and the next password sign-in, the key
+  setup's (doc 04 §Installing) included, sends it to the new one.
 - An item that carries only a session name serves every session of that
   name, so Forget in one of them removes it for all.

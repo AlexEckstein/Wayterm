@@ -351,8 +351,13 @@ impl Setup {
 
     async fn install(&self, key: PublicKey) -> Result<(), Outcome> {
         let report = Arc::clone(&self.work.report);
+        let mut session = self.session.clone();
+        // Its key cannot be read, or there would be no setup.
+        if session.auth_method == Some(AuthMethod::Key) {
+            session.auth_method = Some(AuthMethod::Password);
+        }
         let installed = self
-            .dial(Step::Connect, move |dial, env| async move {
+            .dial(Step::Connect, &session, move |dial, env| async move {
                 let auth = dial.auth_with(&*env.auth);
                 let conn = dial.connect(&env.supervisor, &auth).await?;
                 report.send_replace(Step::Install);
@@ -391,7 +396,7 @@ impl Setup {
         };
         let file = self.work.file(&key.path);
         let proven = self
-            .dial(Step::Verify, move |dial, env| async move {
+            .dial(Step::Verify, &self.session, move |dial, env| async move {
                 let auth = dial.auth_with(&*env.auth);
                 let jump = dial.jump.as_ref().zip(auth.jump.as_ref());
                 let jump = jump.map(|(hop, auth)| ProofJump {
@@ -422,18 +427,23 @@ impl Setup {
         Outcome::Unproven { reason, hint }
     }
 
-    /// Run `call` as a tab runs its dial, and save the host keys the user
+    /// Run `call` as a tab of `session` runs its dial, and save the host keys the user
     /// accepts during it. The key is for the account the setup started with,
     /// so a jump host with another address by now is not dialed.
-    async fn dial<T, F>(&self, step: Step, call: impl FnOnce(Dial, Env) -> F) -> Result<T, Failed>
+    async fn dial<T, F>(
+        &self,
+        step: Step,
+        session: &SessionConfig,
+        call: impl FnOnce(Dial, Env) -> F,
+    ) -> Result<T, Failed>
     where
         T: Send + 'static,
         F: Future<Output = Result<T, TransportError>> + Send + 'static,
     {
         self.work.enter(step);
-        let dial = Dial::new(&self.session, Some(&self.store)).map_err(Failed::Other)?;
+        let dial = Dial::new(session, Some(&self.store)).map_err(Failed::Other)?;
         let jump = dial.jump.as_ref().map(|hop| hop.session.clone());
-        if Account::from_session(&self.session, jump.as_slice()).as_ref() != Some(&self.account) {
+        if Account::from_session(session, jump.as_slice()).as_ref() != Some(&self.account) {
             return Err(Failed::Other(
                 "the address of the jump host changed in the meantime".into(),
             ));
@@ -476,13 +486,21 @@ impl Setup {
             Some(Err(why)) => return Outcome::NotSwitched(why),
             None => return Outcome::NotSwitched("The passphrase could not be checked.".into()),
         };
-        let outcome = self.switch_row(ready.key.path);
-        if outcome == Outcome::Switched {
-            saved.keep();
-        } else {
-            on_runtime_pool(move || drop(saved)).await;
+        match self.switch_row(ready.key.path) {
+            Outcome::Switched => {
+                saved.keep();
+                Outcome::Switched
+            }
+            Outcome::NotSwitched(why) => {
+                let reason = why.clone();
+                let undone = on_runtime_pool(move || saved.undo(&reason)).await;
+                Outcome::NotSwitched(undone.unwrap_or(why))
+            }
+            outcome => {
+                on_runtime_pool(move || drop(saved)).await;
+                outcome
+            }
         }
-        outcome
     }
 
     fn switch_row(&self, path: String) -> Outcome {
@@ -529,11 +547,17 @@ impl Setup {
             .is_some_and(|saved| saved.unwrap_or(false))
     }
 
-    pub(super) async fn forget_password(&self) -> Result<(), String> {
+    /// Whether a password is still saved after it, one that is found by the
+    /// session's name.
+    pub(super) async fn forget_password(&self) -> Result<bool, String> {
         let (passphrases, id) = (self.work.passphrases.clone(), self.session.id.to_string());
         match on_runtime_pool(move || passphrases.keyring().delete_entry(&id, "password")).await {
-            Some(Ok(())) => Ok(()),
-            Some(Err(err)) => Err(format!("Could not remove the saved password: {err}")),
+            Some(Ok(())) => Ok(self.password_saved().await),
+            Some(Err(err)) => {
+                let session = self.session.id;
+                tracing::warn!(session, error = %err, "the saved password was not removed");
+                Err(format!("Could not remove the saved password: {err}."))
+            }
             None => Err("Could not remove the saved password.".into()),
         }
     }
@@ -671,8 +695,13 @@ impl Work {
 
         self.enter(Step::SaveKey);
         let saved = self.settle(passphrase.as_ref(), save)?;
-        let file = keys::write(&self.ssh_dir, &self.account, &key)
-            .map_err(|err| Stopped::because(format!("The key file was not written: {err}.")))?;
+        let file = match keys::write(&self.ssh_dir, &self.account, &key) {
+            Ok(file) => file,
+            Err(err) => {
+                let why = format!("The key file was not written: {err}.");
+                return Err(Stopped::Failed(saved.undo(&why)));
+            }
+        };
         saved.keep();
         let path = collapse_tilde(&file, self.home.as_deref());
         tracing::info!(session = self.session_id, path = %path, "key file written");

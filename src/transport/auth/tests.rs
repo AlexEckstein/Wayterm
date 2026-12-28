@@ -88,7 +88,10 @@ struct Script {
     /// Sent with every round.
     name: &'static str,
     instructions: &'static str,
+    /// Without any, keyboard-interactive fails before it asks.
     rounds: Vec<Round>,
+    /// It also does until the password was accepted.
+    asks_after_password: bool,
     /// Ask again within the exchange instead of failing it.
     repeats_round: bool,
 }
@@ -184,7 +187,11 @@ impl server::Handler for Server {
     ) -> Result<Auth, Self::Error> {
         let Some(response) = response else {
             self.round = 0;
-            return Ok(self.round());
+            let too_early = self.script.asks_after_password && self.offers.contains(&PASSWORD);
+            return Ok(match self.script.rounds.is_empty() || too_early {
+                true => self.reject(KBD),
+                false => self.round(),
+            });
         };
         let answers: Vec<String> = response
             .map(|answer| String::from_utf8(answer.to_vec()).unwrap())
@@ -441,8 +448,9 @@ async fn the_code_after_the_saved_password_is_the_users() {
     assert_eq!(log, ["kbd [right]", "dialog Code:", "kbd [123456]"]);
 }
 
-/// Also when the server stops offering the method that rejected it, which
-/// must not read as "never offered".
+/// The server's own prompt takes the place of the re-prompt, also when the
+/// server stops offering the method that rejected the password, which must
+/// not read as "never offered".
 #[tokio::test]
 async fn a_rejected_password_is_not_sent_again() {
     for drops_rejected in [false, true] {
@@ -456,23 +464,135 @@ async fn a_rejected_password_is_not_sent_again() {
                 ..Script::default()
             },
             sources: vec![Box::new(keyring(&fake))],
-            dialogs: if drops_rejected {
-                vec![Some("right")]
-            } else {
-                vec![Some("typo"), Some("right")]
-            },
+            dialogs: vec![Some("right")],
             ..Attempt::default()
         }
         .run()
         .await;
         result.unwrap();
-        let mut expected = vec!["password stale"];
-        if !drops_rejected {
-            expected.extend(["own dialog Password (retry):", "password typo"]);
-        }
-        expected.extend(["dialog Password:", "kbd [right]"]);
-        assert_eq!(log, expected);
+        assert_eq!(log, ["password stale", "dialog Password:", "kbd [right]"]);
         assert_eq!(saved_in(&fake).as_deref(), Some("right"));
+    }
+}
+
+/// OpenSSH without PAM offers keyboard-interactive and has nothing to ask.
+#[tokio::test]
+async fn a_server_that_offers_to_ask_but_does_not_leaves_the_retry() {
+    let run = async |answer, drops_rejected| {
+        let fake = keyring_with(b"stale");
+        let (result, log) = Attempt {
+            script: Script {
+                offers: vec![PASSWORD, KBD],
+                password: "right",
+                drops_rejected,
+                ..Script::default()
+            },
+            sources: vec![Box::new(keyring(&fake))],
+            dialogs: vec![Some(answer)],
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        (result, log, saved_in(&fake).unwrap())
+    };
+    let retry = |answer| {
+        let sent = format!("password {answer}");
+        ["password stale", "own dialog Password (retry):", &sent].map(String::from)
+    };
+    let (result, log, saved) = run("right", false).await;
+    result.unwrap();
+    assert_eq!(log, retry("right"));
+    assert_eq!(saved, "right");
+
+    let (result, log, saved) = run("typo", false).await;
+    assert!(failure(result).starts_with("password: rejected after retry"));
+    assert_eq!(log, retry("typo"));
+    assert_eq!(saved, "stale");
+
+    let (result, log, _) = run("right", true).await;
+    failure(result);
+    assert_eq!(log, ["password stale"], "it takes no other password");
+}
+
+#[tokio::test]
+async fn a_password_corrected_at_the_retry_is_followed_by_the_second_factor() {
+    for (code, saved) in [("123456", "right"), ("000000", "stale")] {
+        let fake = keyring_with(b"stale");
+        let (result, log) = Attempt {
+            script: Script {
+                offers: vec![PASSWORD, KBD],
+                password: "right",
+                then: Some(KBD),
+                rounds: vec![ask("Code: ", "123456")],
+                asks_after_password: true,
+                ..Script::default()
+            },
+            sources: vec![Box::new(keyring(&fake))],
+            dialogs: vec![Some("right"), Some(code)],
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        assert_eq!(result.is_ok(), saved == "right");
+        let sent = format!("kbd [{code}]");
+        assert_eq!(
+            log,
+            [
+                "password stale",
+                "own dialog Password (retry):",
+                "password right",
+                "dialog Code:",
+                &sent
+            ]
+        );
+        assert_eq!(saved_in(&fake).as_deref(), Some(saved));
+    }
+}
+
+#[tokio::test]
+async fn only_repeated_wrong_passwords_hint_at_a_lockout() {
+    let kbd = |offers: &[MethodKind], then| Script {
+        offers: offers.to_vec(),
+        password: "right",
+        then,
+        rounds: vec![ask("Password: ", "right")],
+        ..Script::default()
+    };
+    let no_prompt = Script {
+        drops_rejected: true,
+        rounds: Vec::new(),
+        ..kbd(&[PASSWORD, KBD], None)
+    };
+    for (script, saved, dialogs, hint) in [
+        (password_server(), "stale", vec![Some("typo")], true),
+        (
+            kbd(&[PASSWORD, KBD], None),
+            "stale",
+            vec![Some("typo")],
+            true,
+        ),
+        (kbd(&[KBD], None), "stale", vec![Some("typo")], true),
+        (no_prompt, "stale", vec![], false),
+        (
+            kbd(&[PASSWORD], Some(KBD)),
+            "right",
+            vec![Some("typo")],
+            false,
+        ),
+    ] {
+        let context = format!("{:?}", script.offers);
+        let fake = keyring_with(saved.as_bytes());
+        let (result, _) = Attempt {
+            script,
+            sources: vec![Box::new(keyring(&fake))],
+            dialogs,
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        let reason = failure(result);
+        let hinted = reason.contains("refuse even the right one");
+        assert_eq!(hinted, hint, "{context}: {reason}");
     }
 }
 

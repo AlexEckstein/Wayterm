@@ -21,6 +21,9 @@ use crate::transport::credentials::{CredentialError, CredentialManager, SavedSec
 /// password and its retry must fit in too.
 const MAX_KEYS: usize = 3;
 
+const LOCKOUT: &str =
+    "; after several wrong passwords, a server may refuse even the right one for a while";
+
 type Secret = Zeroizing<Vec<u8>>;
 
 pub(super) struct SessionPassword<'a> {
@@ -33,6 +36,10 @@ pub(super) struct SessionPassword<'a> {
     spent: bool,
     /// The server rejected the saved password.
     stale: bool,
+    /// The re-prompt waits for keyboard-interactive, which may ask itself.
+    retry_deferred: bool,
+    /// Passwords and challenge answers rejected so far.
+    rejections: usize,
     /// What the user typed in its place, once the server accepted it.
     correction: Option<Secret>,
     exchange: ExchangeLog,
@@ -64,6 +71,7 @@ struct ExchangeLog {
     answered: bool,
     /// What the user typed at the others.
     typed: Vec<Secret>,
+    rejected: bool,
 }
 
 enum Sent {
@@ -82,6 +90,8 @@ impl<'a> SessionPassword<'a> {
             saved: None,
             spent: false,
             stale: false,
+            retry_deferred: false,
+            rejections: 0,
             correction: None,
             exchange: ExchangeLog::default(),
             key_note: "",
@@ -92,13 +102,15 @@ impl<'a> SessionPassword<'a> {
         self.offered.contains(&method)
     }
 
-    /// Everything before keyboard-interactive. `unused` loses the key
-    /// methods that were tried.
+    /// Everything before keyboard-interactive, which follows if `asks_next`
+    /// and the server offers it. `unused` loses the key methods that were
+    /// tried.
     pub async fn authenticate(
         &mut self,
         handle: &mut Handle<AppClientHandler>,
         username: &str,
         unused: &mut Vec<AuthMethodKind>,
+        asks_next: bool,
     ) -> Result<Step, String> {
         // Asks what the server offers, as OpenSSH does. Its answer to a
         // password would not do: a server may drop a method it has just
@@ -115,7 +127,7 @@ impl<'a> SessionPassword<'a> {
             return Ok(Step::Accepted);
         }
         if self.offers(MethodKind::Password) {
-            self.try_password(handle, username).await
+            self.try_password(handle, username, asks_next).await
         } else {
             Err(format!(
                 "not offered by the server, which accepts {}{}",
@@ -216,11 +228,13 @@ impl<'a> SessionPassword<'a> {
         false
     }
 
-    /// Send the password, re-prompting once if it is wrong.
+    /// Send the password. If it is wrong, re-prompt once, unless the server
+    /// is about to ask: servers lock an account after a few wrong ones.
     async fn try_password(
         &mut self,
         handle: &mut Handle<AppClientHandler>,
         username: &str,
+        asks_next: bool,
     ) -> Result<Step, String> {
         let Some(secret) = self.take_password() else {
             return Ok(Step::Cancelled);
@@ -230,9 +244,35 @@ impl<'a> SessionPassword<'a> {
             Sent::Partial => return Err(self.wants_more()),
             Sent::Rejected => self.stale = self.saved.is_some(),
         }
-        if !self.offers(MethodKind::Password) && self.offers(MethodKind::KeyboardInteractive) {
+        if self.offers(MethodKind::KeyboardInteractive)
+            && (asks_next || !self.offers(MethodKind::Password))
+        {
+            self.retry_deferred = asks_next;
             return Err("rejected".into());
         }
+        self.retry(handle, username).await
+    }
+
+    /// Whether keyboard-interactive failed without asking the user anything,
+    /// so that the re-prompt is still due.
+    pub fn retry_due(&self) -> bool {
+        self.retry_deferred
+            && self.exchange.rejected
+            && self.exchange.rounds == 0
+            && self.offers(MethodKind::Password)
+    }
+
+    /// Whether the server took what the user typed at the re-prompt.
+    pub fn corrected(&self) -> bool {
+        self.correction.is_some()
+    }
+
+    pub async fn retry(
+        &mut self,
+        handle: &mut Handle<AppClientHandler>,
+        username: &str,
+    ) -> Result<Step, String> {
+        self.retry_deferred = false;
         let Some(responder) = self.responder else {
             return Err("rejected, no re-prompt available".into());
         };
@@ -268,7 +308,20 @@ impl<'a> SessionPassword<'a> {
             .authenticate_password(username, String::from_utf8_lossy(password))
             .await
             .map_err(|e| format!("password auth: {e}"))?;
-        Ok(self.note(result))
+        let sent = self.note(result);
+        match sent {
+            Sent::Rejected => self.rejections += 1,
+            Sent::Accepted | Sent::Partial => self.rejections = 0,
+        }
+        Ok(sent)
+    }
+
+    /// Ends the failure reason after more than one wrong password.
+    pub fn lockout_note(&self) -> &'static str {
+        match self.rejections {
+            0 | 1 => "",
+            _ => LOCKOUT,
+        }
     }
 
     fn wants_more(&self) -> String {
@@ -321,6 +374,8 @@ impl<'a> SessionPassword<'a> {
     /// answered with the session's password.
     pub fn exchange_rejected(&mut self, remaining: MethodSet) -> bool {
         self.offered = remaining;
+        self.exchange.rejected = true;
+        self.rejections += usize::from(self.exchange.rounds > 0);
         let ours = self.exchange.answered;
         self.stale |= ours && self.saved.is_some();
         ours && self.offers(MethodKind::KeyboardInteractive)

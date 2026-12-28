@@ -16,7 +16,7 @@ use super::flow::{
 use super::form::{Form, Protect, account_text, existing_text};
 use super::passphrase::{AtStake, KEY_PASSPHRASE, Secret};
 use crate::store::model::{AuthMethod, SessionConfig, SessionHostKey, SessionType};
-use crate::transport::credentials::tests::FakeKeyring;
+use crate::transport::credentials::tests::{FakeKeyring, NAME_ONLY_PASSWORD};
 use crate::transport::hostkey::HostKeyQuestion;
 use crate::transport::keys::{
     self, Account, ExistingKey, KeyError, KeyKind, generate_passphrase, unlock,
@@ -298,6 +298,44 @@ async fn a_key_file_that_cannot_be_written_puts_the_old_passphrase_back() {
     assert!(why.contains("was not written"), "{why}");
 }
 
+/// The keyring locks right after the new passphrase was saved, or before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_passphrase_that_is_lost_is_told() {
+    for (had_one, locks_before, lost) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let world = World::fresh().await;
+        let session = world.session("web", |_| {});
+        let old = generate_passphrase();
+        if had_one {
+            world.save(&session, KEY_PASSPHRASE, &old);
+        }
+        std::fs::write(world.ssh_dir(), "not a directory").unwrap();
+        let keyring = Arc::clone(&world.keyring);
+        let lock = move || keyring.refuse_writes(Some("it is locked"));
+        if locks_before {
+            lock();
+        } else {
+            // The entry from before is looked up, then the new one.
+            let keyring = Arc::clone(&world.keyring);
+            world
+                .keyring
+                .after_next_find(move || keyring.after_next_find(lock));
+        }
+        let setup = world.setup(&session);
+        let why = chosen(setup.start(new_key(Protection::Generated)).await);
+        let failed = match locks_before {
+            true => "Could not save the passphrase",
+            false => "was not written",
+        };
+        assert!(why.contains(failed), "{why}");
+        assert_eq!(why.contains("could not be put back"), lost, "{why}");
+        assert_eq!(world.saved(&session) == Some(old), had_one && !lost);
+    }
+}
+
 /// Without an entry from before, none is left.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failure_before_the_file_leaves_no_new_entry() {
@@ -358,6 +396,27 @@ async fn a_failed_try_to_add_the_key_can_be_repeated() {
     assert_eq!(setup.install_again().await, Outcome::Switched);
     assert_eq!((setup.key(), world.saved(&session)), (key, saved));
     assert_eq!(world.key_files().len(), 2, "no second key");
+    let path = world.default_path(&session);
+    assert_eq!(json(&world.row(session.id)), switched(&session, &path));
+}
+
+/// The key's file is gone, so the password installs the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_whose_key_is_missing_signs_in_with_the_password() {
+    let world = World::fresh().await;
+    let session = world.session("web", |s| {
+        s.auth_method = Some(AuthMethod::Key);
+        s.key_path = Some("~/.ssh/gone".into());
+    });
+    world.server.refuses_keys.store(true, Ordering::SeqCst);
+    let setup = world.setup(&session);
+    let outcome = setup.start(new_key(Protection::Generated)).await;
+    assert!(matches!(outcome, Outcome::Unproven { .. }), "{outcome:?}");
+    assert_eq!(world.prompts.load(Ordering::SeqCst), 1);
+    assert_eq!(json(&world.row(session.id)), json(&session));
+
+    world.server.refuses_keys.store(false, Ordering::SeqCst);
+    assert_eq!(setup.prove().await, Outcome::Switched);
     let path = world.default_path(&session);
     assert_eq!(json(&world.row(session.id)), switched(&session, &path));
 }
@@ -801,7 +860,15 @@ async fn the_saved_password_goes_only_when_told_to() {
     world.save(&session, "password", &generate_passphrase());
     setup.start(new_key(Protection::Generated)).await;
     assert!(setup.password_saved().await);
-    setup.forget_password().await.unwrap();
+    // Another tool's, found by the session's name, is not the setup's own.
+    let named = NAME_ONLY_PASSWORD.map(|(key, value)| match key {
+        "session_name" => (key, "web"),
+        _ => (key, value),
+    });
+    world.keyring.seed(&named, b"another");
+    assert_eq!(setup.forget_password().await, Ok(true));
+    assert!(setup.password_saved().await);
+    assert_eq!(setup.forget_password().await, Ok(false));
     assert!(!setup.password_saved().await);
     assert!(world.saved(&session).is_some(), "the passphrase stays");
 }

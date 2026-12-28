@@ -465,11 +465,21 @@ Then:
 3. **The prompt**, only when no key was accepted and the server takes a
    password. Cancelling it cancels the connect.
 
-The password goes to the `password` method if the server offers it. A
-rejected one is re-prompted **once** ("Password (retry): "); one the server
-accepts as the first of several factors is not. Keyboard-interactive runs
-last, if offered, and the password answers its first round when all of
-this holds:
+The password goes to the `password` method if the server offers it. When it
+is rejected, the user gets **one** more try, since many servers lock an
+account after a few wrong passwords (`pam_faillock`: three by default). It
+is the server's own prompt when keyboard-interactive is offered, else a
+re-prompt ("Password (retry): "). The re-prompt also comes when
+keyboard-interactive fails without having asked anything, as OpenSSH's does
+without PAM, if the server still takes a password. A password the server
+accepts as the first of several factors is not asked for again. When more
+than one was rejected, the failure reason ends with a note that the server
+may refuse even the right one for a while. When the server takes the
+re-prompt's password as the first of several factors, keyboard-interactive
+runs once more.
+
+Keyboard-interactive runs last, if offered, and the password answers its
+first round when all of this holds:
 
 - the password has not been sent yet: one the `password` method took or
   rejected is never sent again;
@@ -540,9 +550,8 @@ leaves a session that still connects.
 It is offered on a saved SSH session with a host and a username, unless that
 session already signs in with a key file that can be read. Closing the
 window cancels at any step: a dial under way is dropped, and nothing more is
-changed. The steps show only once they take longer than a moment, the window
-never gets lower while it is open, and its buttons stay outside the part
-that scrolls, so they can be reached at any height.
+changed. The steps show only once they take longer than a moment. The window
+is always as high as the page it shows, and nothing in it scrolls.
 
 Code: `src/transport/keys.rs` (key files), `src/transport/key_install.rs`
 (the server side and the proof), `src/ui/dialogs/key_setup.rs` with
@@ -589,6 +598,8 @@ host was changed is another account with the same keyring entry.
 The install runs over an authenticated connection of the session: the
 pooled one if a tab holds it, else a fresh dial with the session's own
 method, prompts and host-key check, through its jump host if it has one.
+A `key` session is here because its key file cannot be read, so it signs in
+as a password session (§Password sessions) for this dial alone.
 Neither this dial nor the proof's is made when the jump host's address is no
 longer the one the setup started with.
 
@@ -628,7 +639,8 @@ username or jump host changed, the jump host's own address included, is not
 switched, and the dialog says so.
 Before the switch the key's passphrase is saved and looked up once more,
 since a setup of the same session in another window may have saved its own.
-That one comes back when the row is not switched after all. A failure
+That one comes back when the row is not switched after all, and the dialog
+says so if it cannot (doc 05 §Key passphrases). A failure
 shows the reason, with **Verify again**, and changes nothing; the key files,
 the saved passphrase and a line already added on the server stay
 for the next try. When the server refused the key, a hint names the usual
@@ -644,8 +656,10 @@ session may have no other way to sign in and the server may not exist yet;
 its first connect is then the proof. The last page says so and does not
 offer to forget the saved password.
 
-The saved password stays in the keyring as the way back, unless **Forget
-the saved password** is ticked on the last page. Tabs that are open keep
+The saved password stays in the keyring as the way back. **Forget Saved
+Password** on the last page removes it at once, and the page says whether
+that worked, and when a password that another tool saved under the session's
+name is left (doc 05 §Limitations); closing the window removes nothing. Tabs that are open keep
 their connection and method; the next one opened uses the key.
 
 ### The offer after a password sign-in
@@ -801,8 +815,8 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   their session either.
 - Key setup takes one server that is reached both directly and through a jump
   host, or through two of them, for separate accounts with a key each.
-- Key setup forgets the saved password only when its last page is closed
-  with **Close**, not with Escape or the window's own button.
+- The key setup's window does not scroll: a screen lower than its page cuts
+  the buttons off.
 - The offer bar's buttons cannot be reached with the keyboard.
 - Key setup writes to `~/.ssh/authorized_keys` only. A server that reads
   another file (`AuthorizedKeysFile`, or dropbear's for root) fails the
@@ -818,6 +832,13 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   connect time.
 - A password session that has a saved password offers no key, so a server
   that wants a key **and** a password refuses it.
+- After a rejected password, a server's own prompt replaces Wayterm's
+  re-prompt whatever it asks for: where it wants only a code, a wrong saved
+  password cannot be corrected during the connect, only in Settings. Nor
+  does that prompt say that the saved password was the wrong one.
+- Wayterm gives one more try after a wrong password, but a server may repeat
+  its own prompt and so take more. It also counts across connects, so a
+  second failed sign-in may still lock the account.
 - The password prompt is recognised by its English wording; a localised
   one goes to the challenge dialog.
 - RSA over SHA-1 (`ssh-rsa`) is neither made nor accepted, and there is no
