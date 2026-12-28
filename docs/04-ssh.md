@@ -548,9 +548,8 @@ leaves a session that still connects.
 It is offered on a saved SSH session with a host and a username, unless that
 session already signs in with a key file that can be read. Closing the
 window cancels at any step: a dial under way is dropped, and nothing more is
-changed. The steps show only once they take longer than a moment, the window
-never gets lower while it is open, and its buttons stay outside the part
-that scrolls, so they can be reached at any height.
+changed. The steps show only once they take longer than a moment. The window
+is always as high as the page it shows, and nothing in it scrolls.
 
 Code: `src/transport/keys.rs` (key files), `src/transport/key_install.rs`
 (the server side and the proof), `src/ui/dialogs/key_setup.rs` with
@@ -813,6 +812,8 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   their session either.
 - Key setup takes one server that is reached both directly and through a jump
   host, or through two of them, for separate accounts with a key each.
+- The key setup's window does not scroll: a screen lower than its page cuts
+  the buttons off.
 - The offer bar's buttons cannot be reached with the keyboard.
 - Key setup writes to `~/.ssh/authorized_keys` only. A server that reads
   another file (`AuthorizedKeysFile`, or dropbear's for root) fails the

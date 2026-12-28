@@ -73,7 +73,7 @@ mod gtk_tests {
         super::dialogs::key_setup::gtk_tests::a_key_to_add_by_hand_is_shown_until_it_signs_in();
         super::dialogs::key_setup::gtk_tests::a_failed_try_can_be_repeated();
         super::dialogs::key_setup::gtk_tests::a_key_may_be_taken_on_trust_and_keys_work_the_pages();
-        super::dialogs::key_setup::gtk_tests::the_buttons_stay_in_reach();
+        super::dialogs::key_setup::gtk_tests::the_window_fits_its_page();
         super::dialogs::key_setup::gtk_tests::cancelling_goes_back_and_closing_ends_the_setup();
         super::dialogs::key_setup::gtk_tests::the_action_explains_a_refusal();
         super::dialogs::tunnels::gtk_tests::rows_status_and_toggle();

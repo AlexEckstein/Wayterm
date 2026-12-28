@@ -113,17 +113,11 @@ fn page_label(text: &str) -> gtk4::Label {
     label
 }
 
-/// `content` over `buttons`, which stay in sight when the window is lower
-/// than the content.
+/// `content` over `buttons`. Nothing scrolls, so that the window always has
+/// the height of the page it shows.
 fn page(content: &gtk4::Box, buttons: &[&gtk4::Button]) -> gtk4::Box {
-    let scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .propagate_natural_height(true)
-        .vexpand(true)
-        .child(content)
-        .build();
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
-    page.append(&scroller);
+    page.append(content);
     page.append(&button_row(buttons));
     page
 }
@@ -158,6 +152,19 @@ impl Dialog {
         let stack = gtk4::Stack::new();
         stack.set_hhomogeneous(false);
         stack.set_vhomogeneous(false);
+        window.connect_realize(|window| {
+            let resized = window.downgrade();
+            let surface = window.surface().expect("a realized window has one");
+            // X11 can lose the second of two new heights within a frame.
+            surface.connect_height_notify(move |_| {
+                let window = resized.clone();
+                glib::timeout_add_local_once(Duration::from_millis(50), move || {
+                    if let Some(window) = window.upgrade() {
+                        window.queue_resize();
+                    }
+                });
+            });
+        });
 
         set_margins(&stack, 18);
         for page in [&choices.root, &progress.root, &report.root] {
@@ -198,8 +205,7 @@ impl Dialog {
         let dialog = Rc::downgrade(self);
         self.choices.connect_changed(move || {
             with(&dialog, |dialog| {
-                dialog.keep_height();
-                dialog.choices.sync(&dialog.found.borrow());
+                dialog.choices.sync(&dialog.found.borrow())
             });
         });
 
@@ -251,7 +257,6 @@ impl Dialog {
             let found = dialog.setup.look().await;
             drawn(&dialog.window).await;
             dialog.found.replace(found);
-            dialog.keep_height();
             dialog.choices.fill(&dialog.found.borrow());
         });
     }
@@ -344,17 +349,9 @@ impl Dialog {
         self.report.copy.set_label("Copied");
     }
 
-    /// Keep the window at least as high as it is. One that shrinks and grows
-    /// again at once can stay small on X11, with the buttons out of reach.
-    fn keep_height(&self) {
-        let height = self.stack.height().max(self.stack.height_request());
-        self.stack.set_height_request(height);
-    }
-
     /// Show `steps` in place of the page there is, unless they are done in a
     /// moment.
     fn show_progress(self: &Rc<Self>, steps: Vec<(Step, String)>) {
-        self.keep_height();
         self.progress.set_steps(steps);
         self.set_busy(true);
         let dialog = Rc::downgrade(self);
@@ -379,7 +376,6 @@ impl Dialog {
             waiting.remove();
         }
         self.set_busy(false);
-        self.keep_height();
     }
 
     async fn show(self: &Rc<Self>, outcome: Outcome) {
@@ -429,7 +425,6 @@ impl Dialog {
         glib::MainContext::default().spawn_local(async move {
             let removed = dialog.setup.forget_password().await;
             dialog.set_busy(false);
-            dialog.keep_height();
             dialog.report.show_forgotten(removed);
         });
     }

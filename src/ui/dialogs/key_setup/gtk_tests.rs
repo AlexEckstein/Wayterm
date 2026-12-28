@@ -36,14 +36,20 @@ impl Shown {
         spin_until("the first page", || {
             dialog.choices.existing.is_visible() || dialog.choices.new.is_mapped()
         });
-        spin_until("room for the whole page", || {
-            let (_, needed, ..) = dialog
-                .stack
-                .measure(gtk4::Orientation::Vertical, dialog.window.width());
-            // Xvfb's own screen has 480, and tells GTK of more.
-            dialog.window.height() >= needed.min(480)
+        let shown = Self { dialog, switches };
+        shown.until_fitted();
+        shown
+    }
+
+    /// The window is as high as the page it shows.
+    fn until_fitted(&self) -> i32 {
+        let (window, stack) = (&self.dialog.window, &self.dialog.stack);
+        let page = || stack.visible_child().unwrap();
+        spin_until("the window fits its page", || {
+            let (least, ..) = page().measure(gtk4::Orientation::Vertical, page().width());
+            page().height() == least && window.height() == stack.height() + 36
         });
-        Self { dialog, switches }
+        window.height()
     }
 
     fn shows(&self, page: &gtk4::Box) -> bool {
@@ -166,6 +172,7 @@ pub(in crate::ui) fn a_session_is_switched_and_its_password_forgotten() {
     assert_eq!(world.keyring.len(), 1, "the passphrase is left");
     assert!(!report.reason.is_visible() && !report.forget.is_visible());
     assert!(report.hint.text().contains("was removed"));
+    shown.until_fitted();
     shown.dialog.window.close();
     shown.assert_freed();
 
@@ -306,16 +313,26 @@ pub(in crate::ui) fn a_key_may_be_taken_on_trust_and_keys_work_the_pages() {
     shown.assert_freed();
 }
 
-/// Work that is done in a moment changes the page once, a window never gets
-/// lower, and the buttons do not depend on its height.
-pub(in crate::ui) fn the_buttons_stay_in_reach() {
+/// Work that is done in a moment changes the page once, and the window grows
+/// and shrinks with what it shows.
+pub(in crate::ui) fn the_window_fits_its_page() {
     let runtime = runtime();
     let _guard = runtime.enter();
     let world = runtime.block_on(World::new(FakeKeyring::default()));
     let session = world.session("web", |_| {});
     let shown = Shown::new(&world, &session);
     let dialog = &shown.dialog;
-    let height = dialog.window.height();
+    let height = shown.until_fitted();
+    for _ in 0..3 {
+        dialog.choices.typed.set_active(true);
+        assert!(shown.until_fitted() > height);
+        dialog.choices.generated.set_active(true);
+        assert_eq!(shown.until_fitted(), height);
+    }
+    // There and back before a frame is drawn.
+    dialog.choices.generated.set_active(true);
+    dialog.choices.typed.set_active(true);
+    assert!(shown.until_fitted() > height);
     dialog.choices.unprotected.set_active(true);
     dialog.choices.by_hand.set_active(true);
     let pages = Rc::new(RefCell::new(Vec::new()));
@@ -326,23 +343,13 @@ pub(in crate::ui) fn the_buttons_stay_in_reach() {
     dialog.choices.go_on.emit_clicked();
     shown.until_reported();
     assert_eq!(*pages.borrow(), [Some(dialog.report.root.clone().upcast())]);
-    spin_until("the button is in the window", || {
-        let bounds = dialog.report.verify.compute_bounds(&dialog.window);
-        bounds.is_some_and(|button| {
-            button.height() > 0.0 && button.y() + button.height() <= dialog.window.height() as f32
-        })
-    });
-    assert!(dialog.window.height() >= height);
-
-    for root in [
-        &dialog.choices.root,
-        &dialog.progress.root,
-        &dialog.report.root,
-    ] {
-        let (least, ..) = root.measure(gtk4::Orientation::Vertical, WIDTH);
-        let scroller = root.first_child().and_downcast::<gtk4::ScrolledWindow>();
-        assert!(scroller.is_some() && least < 144, "needs {least} px");
-    }
+    shown.until_fitted();
+    dialog.show_progress(proof_steps().into());
+    spin_until("the steps", || shown.shows(&dialog.progress.root));
+    assert!(shown.until_fitted() < height);
+    dialog.end_progress();
+    dialog.stack.set_visible_child(&dialog.report.root);
+    shown.until_fitted();
     dialog.window.close();
     shown.assert_freed();
 }
