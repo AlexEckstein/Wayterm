@@ -7,6 +7,9 @@ use super::{TEXT_WIDTH, page, page_label, titled};
 use crate::transport::keys::Account;
 use crate::ui::widgets::error_label;
 
+const ANOTHER_PASSWORD: &str = "The saved password was removed, but another program saved one under \
+     this session's name. Forgetting that too removes it for every session with this name.";
+
 /// Who puts the key on the server.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Adder {
@@ -197,14 +200,19 @@ impl Report {
         }
     }
 
-    /// What came of removing the saved password.
-    pub(super) fn show_forgotten(&self, removed: Result<(), String>) {
+    /// What came of removing the saved password: whether another is left.
+    pub(super) fn show_forgotten(&self, removed: Result<bool, String>) {
         show_text(&self.reason, removed.as_ref().err().map(String::as_str));
-        if removed.is_ok() {
-            show_text(&self.hint, Some("The saved password was removed."));
-            self.close.grab_focus();
-            self.forget.set_visible(false);
-        }
+        let Ok(another) = removed else {
+            return show_text(&self.hint, None);
+        };
+        let text = match another {
+            true => ANOTHER_PASSWORD,
+            false => "The saved password was removed.",
+        };
+        show_text(&self.hint, Some(text));
+        self.close.grab_focus();
+        self.forget.set_visible(another);
     }
 }
 

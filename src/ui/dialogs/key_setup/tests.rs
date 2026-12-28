@@ -16,7 +16,7 @@ use super::flow::{
 use super::form::{Form, Protect, account_text, existing_text};
 use super::passphrase::{AtStake, KEY_PASSPHRASE, Secret};
 use crate::store::model::{AuthMethod, SessionConfig, SessionHostKey, SessionType};
-use crate::transport::credentials::tests::FakeKeyring;
+use crate::transport::credentials::tests::{FakeKeyring, NAME_ONLY_PASSWORD};
 use crate::transport::hostkey::HostKeyQuestion;
 use crate::transport::keys::{
     self, Account, ExistingKey, KeyError, KeyKind, generate_passphrase, unlock,
@@ -860,7 +860,15 @@ async fn the_saved_password_goes_only_when_told_to() {
     world.save(&session, "password", &generate_passphrase());
     setup.start(new_key(Protection::Generated)).await;
     assert!(setup.password_saved().await);
-    setup.forget_password().await.unwrap();
+    // Another tool's, found by the session's name, is not the setup's own.
+    let named = NAME_ONLY_PASSWORD.map(|(key, value)| match key {
+        "session_name" => (key, "web"),
+        _ => (key, value),
+    });
+    world.keyring.seed(&named, b"another");
+    assert_eq!(setup.forget_password().await, Ok(true));
+    assert!(setup.password_saved().await);
+    assert_eq!(setup.forget_password().await, Ok(false));
     assert!(!setup.password_saved().await);
     assert!(world.saved(&session).is_some(), "the passphrase stays");
 }

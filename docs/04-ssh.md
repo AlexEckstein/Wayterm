@@ -658,7 +658,8 @@ offer to forget the saved password.
 
 The saved password stays in the keyring as the way back. **Forget Saved
 Password** on the last page removes it at once, and the page says whether
-that worked; closing the window removes nothing. Tabs that are open keep
+that worked, and when a password that another tool saved under the session's
+name is left (doc 05 §Limitations); closing the window removes nothing. Tabs that are open keep
 their connection and method; the next one opened uses the key.
 
 ### The offer after a password sign-in

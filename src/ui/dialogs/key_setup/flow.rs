@@ -547,10 +547,12 @@ impl Setup {
             .is_some_and(|saved| saved.unwrap_or(false))
     }
 
-    pub(super) async fn forget_password(&self) -> Result<(), String> {
+    /// Whether a password is still saved after it, one that is found by the
+    /// session's name.
+    pub(super) async fn forget_password(&self) -> Result<bool, String> {
         let (passphrases, id) = (self.work.passphrases.clone(), self.session.id.to_string());
         match on_runtime_pool(move || passphrases.keyring().delete_entry(&id, "password")).await {
-            Some(Ok(())) => Ok(()),
+            Some(Ok(())) => Ok(self.password_saved().await),
             Some(Err(err)) => {
                 let session = self.session.id;
                 tracing::warn!(session, error = %err, "the saved password was not removed");
