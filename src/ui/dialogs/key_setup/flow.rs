@@ -21,6 +21,7 @@ use crate::store::SessionStore;
 use crate::store::model::{AuthMethod, SessionConfig, SessionType, collapse_tilde, expand_tilde};
 use crate::transport::connection::SshConnection;
 use crate::transport::credentials::KeyringSource;
+use crate::transport::jump::hop_params;
 use crate::transport::key_install::{self, InstallError, ProofError, ProofJump};
 use crate::transport::keys::{self, Account, ExistingKey, KeyError, KeyFile, KeyKind};
 use crate::transport::supervisor::{ConnectionSupervisor, HopAuth};
@@ -59,13 +60,20 @@ impl Env {
 }
 
 /// Why `session` cannot be set up, as far as its row tells.
-pub(super) fn refusal(session: &SessionConfig) -> Option<&'static str> {
+pub(super) fn refusal(session: &SessionConfig, sessions: &[SessionConfig]) -> Option<&'static str> {
     if session.session_type != SessionType::SSH {
         return Some("Only SSH sessions sign in with a key.");
     }
-    Account::from_session(session)
+    if hop_params(session).is_err() {
+        return Some(
+            "The session needs a host and a username first. Edit the session to add them.",
+        );
+    }
+    Account::from_session(session, sessions)
         .is_none()
-        .then_some("The session needs a host and a username first. Edit the session to add them.")
+        .then_some(
+            "Its jump host needs a host and a username first. Edit that session to add them.",
+        )
 }
 
 /// The path of the key `session` signs in with already. Setting up another
@@ -184,7 +192,7 @@ pub(super) struct Setup {
 impl Setup {
     /// `None` when [`refusal`] has a reason.
     pub(super) fn new(env: Env, store: Rc<SessionStore>, session: SessionConfig) -> Option<Self> {
-        let account = Account::from_session(&session)?;
+        let account = Account::from_session(&session, &collect_peer_sessions(&store))?;
         let settings = CredentialSettings::load(&store);
         let (report, step) = watch::channel(Step::Idle);
         let work = Work {
@@ -415,7 +423,8 @@ impl Setup {
     }
 
     /// Run `call` as a tab runs its dial, and save the host keys the user
-    /// accepts during it.
+    /// accepts during it. The key is for the account the setup started with,
+    /// so a jump host with another address by now is not dialed.
     async fn dial<T, F>(&self, step: Step, call: impl FnOnce(Dial, Env) -> F) -> Result<T, Failed>
     where
         T: Send + 'static,
@@ -423,6 +432,12 @@ impl Setup {
     {
         self.work.enter(step);
         let dial = Dial::new(&self.session, Some(&self.store)).map_err(Failed::Other)?;
+        let jump = dial.jump.as_ref().map(|hop| hop.session.clone());
+        if Account::from_session(&self.session, jump.as_slice()).as_ref() != Some(&self.account) {
+            return Err(Failed::Other(
+                "the address of the jump host changed in the meantime".into(),
+            ));
+        }
         let trusted = dial.trusted();
         let dialing = spawn_dial(
             self.work.cancel.clone(),
@@ -438,7 +453,8 @@ impl Setup {
 
     /// Point the row, as it is now, at the key, if a connect finds the
     /// passphrase of just this key: another window's setup of the same
-    /// session may have saved its own since.
+    /// session may have saved its own since. That one stays, or comes back,
+    /// when the row is not switched.
     async fn switch(&self) -> Outcome {
         if self.cancelled() {
             return Outcome::Cancelled;
@@ -447,46 +463,62 @@ impl Setup {
         let Some(ready) = self.ready.borrow().clone() else {
             return Outcome::Choose(None);
         };
-        if let Some(passphrase) = ready.passphrase {
-            let passphrases = self.work.passphrases.clone();
-            let settle = move || {
-                let saved = passphrases.settle(&passphrase, ready.save)?;
-                saved.keep();
-                Ok(())
-            };
-            let settled = on_runtime_pool(settle).await;
-            if let Err(why) =
-                settled.unwrap_or_else(|| Err("The passphrase could not be checked.".into()))
-            {
-                return Outcome::NotSwitched(why);
-            }
-            if self.cancelled() {
-                return Outcome::Cancelled;
-            }
+        if let Err(why) = self.row_to_switch() {
+            return Outcome::NotSwitched(why);
         }
-        let path = ready.key.path;
-        let mut row = match self.store.get_session(self.session.id) {
-            Ok(row) => row,
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                return Outcome::NotSwitched("The session was deleted in the meantime.".into());
-            }
-            Err(err) => {
-                return Outcome::NotSwitched(format!("The session could not be read: {err}."));
-            }
+        let Some(passphrase) = ready.passphrase else {
+            return self.switch_row(ready.key.path);
         };
-        if Account::from_session(&row).as_ref() != Some(&self.account)
-            || row.jump_session_id != self.session.jump_session_id
-        {
-            return Outcome::NotSwitched(
-                "Its host, port, username or jump host changed in the meantime.".into(),
-            );
+        let passphrases = self.work.passphrases.clone();
+        let settled = on_runtime_pool(move || passphrases.settle(&passphrase, ready.save)).await;
+        let saved = match settled {
+            Some(Ok(saved)) => saved,
+            Some(Err(why)) => return Outcome::NotSwitched(why),
+            None => return Outcome::NotSwitched("The passphrase could not be checked.".into()),
+        };
+        let outcome = self.switch_row(ready.key.path);
+        if outcome == Outcome::Switched {
+            saved.keep();
+        } else {
+            on_runtime_pool(move || drop(saved)).await;
         }
+        outcome
+    }
+
+    fn switch_row(&self, path: String) -> Outcome {
+        if self.cancelled() {
+            return Outcome::Cancelled;
+        }
+        let mut row = match self.row_to_switch() {
+            Ok(row) => row,
+            Err(why) => return Outcome::NotSwitched(why),
+        };
         row.auth_method = Some(AuthMethod::Key);
         row.key_path = Some(path);
         match self.store.update_session(&row) {
             Ok(()) => Outcome::Switched,
             Err(err) => Outcome::NotSwitched(format!("The session could not be saved: {err}.")),
         }
+    }
+
+    /// The row as it is now, if it is still the account of this setup.
+    fn row_to_switch(&self) -> Result<SessionConfig, String> {
+        let row = self
+            .store
+            .get_session(self.session.id)
+            .map_err(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    "The session was deleted in the meantime.".to_string()
+                }
+                err => format!("The session could not be read: {err}."),
+            })?;
+        let account = Account::from_session(&row, &collect_peer_sessions(&self.store));
+        if account.as_ref() != Some(&self.account)
+            || row.jump_session_id != self.session.jump_session_id
+        {
+            return Err("Its host, port, username or jump host changed in the meantime.".into());
+        }
+        Ok(row)
     }
 
     /// Whether the keyring still holds the session's password.
@@ -583,18 +615,27 @@ impl Work {
                 Existing { key, ask, copies }
             }),
         };
-        let own_files: Vec<String> = keys::own_files(&self.account, &self.ssh_dir)
-            .iter()
-            .map(|file| collapse_tilde(file, home))
-            .collect();
-        let paths = existing.iter().map(|existing| existing.key.path.as_str());
-        let paths = paths.chain(own_files.iter().map(String::as_str));
         let own_path = self.key_path.as_deref();
+        // The session may have been another account when the passphrase was
+        // saved, so the files of every account count, its own first.
+        let files = keys::own_files(&self.account, &self.ssh_dir);
+        let files = files.into_iter().chain(keys::made_files(&self.ssh_dir));
+        let mut paths: Vec<String> = Vec::new();
+        for path in existing
+            .iter()
+            .map(|existing| existing.key.path.clone())
+            .chain(own_path.map(str::to_string))
+            .chain(files.map(|file| collapse_tilde(&file, home)))
+        {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
         Found {
             keyring,
             at_stake: self
                 .passphrases
-                .at_stake(paths.chain(own_path), own_path, home),
+                .at_stake(paths.iter().map(String::as_str), own_path, home),
             existing,
         }
     }

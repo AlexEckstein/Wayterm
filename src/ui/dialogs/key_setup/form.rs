@@ -123,12 +123,20 @@ impl Form {
     }
 }
 
-/// `user@host`, with the port when it is not 22.
+/// `user@host` and the jump host, each with its port when it is not 22.
 pub(super) fn account_text(account: &Account) -> String {
-    let Account { user, host, port } = account;
-    match port {
-        22 => format!("{user}@{host}"),
-        port => format!("{user}@{host}, port {port}"),
+    let with_port = |host: &str, port| match port {
+        22 => host.to_string(),
+        port => format!("{host}, port {port}"),
+    };
+    let target = format!(
+        "{}@{}",
+        account.user,
+        with_port(&account.host, account.port)
+    );
+    match &account.jump {
+        Some((host, port)) => format!("{target} through {}", with_port(host, *port)),
+        None => target,
     }
 }
 

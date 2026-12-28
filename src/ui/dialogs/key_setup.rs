@@ -15,6 +15,7 @@ use gtk4::{gio, glib};
 
 use crate::store::SessionStore;
 use crate::transport::supervisor::ConnectionSupervisor;
+use crate::ui::dialogs::session::collect_peer_sessions;
 use crate::ui::main_window::SUPERVISOR_KEY;
 use crate::ui::tabs::key_offer::KEY_SETUP_ACTION;
 use crate::ui::widgets::{
@@ -72,7 +73,7 @@ fn open(
         Err(err) => return tracing::warn!(session = id, error = %err, "failed to load session"),
     };
     let refuse = |detail: &str| say_no(parent, &session.name, detail);
-    if let Some(why) = refusal(&session) {
+    if let Some(why) = refusal(&session, &collect_peer_sessions(store)) {
         return refuse(why);
     }
     let env = data::<Arc<ConnectionSupervisor>>(parent, SUPERVISOR_KEY).and_then(Env::of_the_user);

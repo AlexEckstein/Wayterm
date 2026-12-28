@@ -11,6 +11,14 @@ fn account(user: &str, host: &str, port: u16) -> Account {
         user: user.into(),
         host: host.into(),
         port,
+        jump: None,
+    }
+}
+
+fn behind(jump: &str, port: u16, account: Account) -> Account {
+    Account {
+        jump: Some((jump.into(), port)),
+        ..account
     }
 }
 
@@ -272,6 +280,11 @@ fn file_names_follow_the_account() {
     let changed = name("a", "fe80::1", 22);
     assert!(changed.starts_with("wayterm_a@fe80__1+"), "{changed}");
     assert!(!name("../../x", "/etc", 22).contains('/'));
+
+    let jumped = |jump| default_name(&behind(jump, 22, account("a", "web", 22)), KeyKind::Ed25519);
+    let changed = jumped("bastion");
+    assert!(changed.starts_with("wayterm_a@web+"), "{changed}");
+    assert_eq!(changed, jumped("Bastion"));
 }
 
 #[test]
@@ -288,6 +301,10 @@ fn accounts_that_clean_up_alike_get_names_of_their_own() {
         account("A_b", "web", 22),
         account("a_b", &"w".repeat(200), 22),
         account("a_b", &"w".repeat(201), 22),
+        behind("a", 22, account("a_b", "web", 22)),
+        behind("a", 2222, account("a_b", "web", 22)),
+        behind("b", 22, account("a_b", "web", 22)),
+        behind("a", 22, account("a_b", "web", 2222)),
     ];
     let mut names: Vec<String> = accounts
         .iter()
@@ -480,7 +497,7 @@ fn an_account_needs_an_ssh_session_with_host_and_user() {
     let of = |change: fn(&mut SessionConfig)| {
         let mut session = full.clone();
         change(&mut session);
-        Account::from_session(&session)
+        Account::from_session(&session, &[])
     };
     assert_eq!(of(|_| ()), Some(account("deploy", "WEB", 22)));
     assert_eq!(
@@ -495,6 +512,25 @@ fn an_account_needs_an_ssh_session_with_host_and_user() {
     assert_eq!(of(|s| s.host = Some(" ".into())), None);
     assert_eq!(of(|s| s.username = None), None);
     assert_eq!(of(|s| s.session_type = SessionType::RDP), None);
+}
+
+#[test]
+fn the_jump_hosts_address_is_part_of_the_account() {
+    let jump = |id, host| session(id, host, Path::new("k"));
+    let sessions = [jump(2, "a"), jump(3, "A"), jump(4, "b"), jump(5, " ")];
+    let through = |id| {
+        let mut target = session(1, "web", Path::new("k"));
+        target.jump_session_id = id;
+        Account::from_session(&target, &sessions)
+    };
+    let direct = account("deploy", "web", 22);
+    assert_eq!(through(None), Some(direct.clone()));
+    assert_eq!(through(Some(2)), Some(behind("a", 22, direct.clone())));
+    assert_eq!(through(Some(2)), through(Some(3)), "two rows, one host");
+    assert_ne!(through(Some(2)), through(Some(4)));
+    assert_ne!(through(Some(2)), Some(direct));
+    assert_eq!(through(Some(5)), None, "it has no host");
+    assert_eq!(through(Some(9)), None, "it is gone");
 }
 
 /// A home directory with a key for [`web`] under its default name.

@@ -553,13 +553,16 @@ offer after a password sign-in).
 
 - **One key per account.** A key belongs to one user, host and port, so it
   can be revoked or lost without touching another server's, and servers
-  cannot link the user by a shared public key.
+  cannot link the user by a shared public key. The jump host's own host and
+  port are part of the account, since the same address behind another jump
+  host can be another machine.
 - **Name.** `~/.ssh/wayterm_<user>@<host>_ed25519` (`_rsa` for RSA), with
   `+<port>` after the host when it is not 22. The host is lowercased.
   Characters outside `A-Z a-z 0-9 . _ -` become `_`, and a name changed
-  that way, or cut for length, gets `+` and a short hash of the account.
-  No user or host brings a `+` of its own, so two accounts never share a
-  name: `web+2222` is port 2222 of `web`, `web-2222` a host.
+  that way, cut for length, or of an account behind a jump host, gets `+`
+  and a short hash of the account. No user or host brings a `+` of its own,
+  so two accounts never share a name: `web+2222` is port 2222 of `web`,
+  `web-2222` a host.
 - **Type.** Ed25519, or RSA with 4096 bits for a server too old for it.
 - **Never overwritten.** Both files are created exclusively, the private one
   with mode 0600 and `<name>.pub` with 0644; `~/.ssh` is created with 0700
@@ -572,19 +575,22 @@ offer after a password sign-in).
   are doc 05 §Key passphrases.
 
 **Reuse.** When the account already has a key, the dialog offers that one
-first: the key of another session with the same user, host and port, else
-the newest file under one of the account's names. This is also how a setup
-that stopped half way is picked up again.
+first: the key of another session with the same user, host, port and jump
+host, else the newest file under one of the account's names. This is also
+how a setup that stopped half way is picked up again.
 
 When the passphrase of the chosen key would replace a saved one that opens
-another key file of this account, or may open one that is not there, the
-first page says so.
+another key file Wayterm made, or may open one that is not there, the first
+page says so. The files of every account count: a session whose host or jump
+host was changed is another account with the same keyring entry.
 
 ### Installing
 
 The install runs over an authenticated connection of the session: the
 pooled one if a tab holds it, else a fresh dial with the session's own
 method, prompts and host-key check, through its jump host if it has one.
+Neither this dial nor the proof's is made when the jump host's address is no
+longer the one the setup started with.
 
 A `sh` script on an exec channel (`remote_script.rs`) appends the public
 key to `~/.ssh/authorized_keys`:
@@ -618,11 +624,13 @@ key: no agent, no password and no prompt. It checks the host key as the
 session does and goes through the same jump host. When it signs in, the row
 is read afresh and gets `auth_method` `key` and the `key_path`; nothing else
 in it changes. A row that was deleted meanwhile, or whose host, port,
-username or jump host changed, is not switched, and the dialog says so.
+username or jump host changed, the jump host's own address included, is not
+switched, and the dialog says so.
 Before the switch the key's passphrase is saved and looked up once more,
-since a setup of the same session in another window may have saved its own. A
-failure shows the reason, with **Verify again**, and changes nothing; the
-key files, the saved passphrase and a line already added on the server stay
+since a setup of the same session in another window may have saved its own.
+That one comes back when the row is not switched after all. A failure
+shows the reason, with **Verify again**, and changes nothing; the key files,
+the saved passphrase and a line already added on the server stay
 for the next try. When the server refused the key, a hint names the usual
 causes: a home directory that others may write to, or another key file. A
 server that may only take RSA keys with SHA-1 signatures is named as such
@@ -791,9 +799,8 @@ Re-verify these when bumping a dependency; these APIs have moved before.
 - Key setup handles one session at a time. It cannot replace or revoke a
   key: `authorized_keys` lines and key files are never removed, not with
   their session either.
-- Key setup tells accounts apart by user, host and port, not by jump host:
-  hosts that share an address behind different jump hosts are offered the
-  same key.
+- Key setup takes one server that is reached both directly and through a jump
+  host, or through two of them, for separate accounts with a key each.
 - Key setup forgets the saved password only when its last page is closed
   with **Close**, not with Escape or the window's own button.
 - The offer bar's buttons cannot be reached with the keyboard.
