@@ -73,6 +73,7 @@ mod gtk_tests {
         super::dialogs::key_setup::gtk_tests::a_session_is_switched_and_its_password_forgotten();
         super::dialogs::key_setup::gtk_tests::without_a_keyring_the_choices_say_so();
         super::dialogs::key_setup::gtk_tests::a_key_to_add_by_hand_is_shown_until_it_signs_in();
+        super::dialogs::key_setup::gtk_tests::a_long_key_is_shortened_but_copied_whole();
         super::dialogs::key_setup::gtk_tests::a_failed_try_can_be_repeated();
         super::dialogs::key_setup::gtk_tests::a_key_may_be_taken_on_trust_and_keys_work_the_pages();
         super::dialogs::key_setup::gtk_tests::the_window_fits_its_page();

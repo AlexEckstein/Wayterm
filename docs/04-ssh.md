@@ -517,8 +517,10 @@ Only sockets owned by the current user are used. Without an agent, an
 `agent` session fails with "no SSH agent found", or with "the SSH agent
 holds no keys" when one answered empty.
 
-The default key files are `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa`. A
-key the agent holds as well is offered once. Only password sessions use
+The default key files are `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa`,
+`id_mldsa44_ed25519` and `id_mldsa87_p384`, in that order: the last two are
+post-quantum types that few servers take yet, and only 3 offers are made
+(§Password sessions). A key the agent holds as well is offered once. Only password sessions use
 them: a `key` session tries its own key alone, an `agent` session the
 agent alone.
 
@@ -568,14 +570,22 @@ offer after a password sign-in).
   cannot link the user by a shared public key. The jump host's own host and
   port are part of the account, since the same address behind another jump
   host can be another machine.
-- **Name.** `~/.ssh/wayterm_<user>@<host>_ed25519` (`_rsa` for RSA), with
+- **Name.** `~/.ssh/wayterm_<user>@<host>_ed25519` (or `_mldsa44-ed25519`,
+  `_mldsa87-p384`, `_rsa`, without a `_` of their own), with
   `+<port>` after the host when it is not 22. The host is lowercased.
   Characters outside `A-Z a-z 0-9 . _ -` become `_`, and a name changed
   that way, cut for length, or of an account behind a jump host, gets `+`
   and a short hash of the account. No user or host brings a `+` of its own,
   so two accounts never share a name: `web+2222` is port 2222 of `web`,
   `web-2222` a host.
-- **Type.** Ed25519, or RSA with 4096 bits for a server too old for it.
+- **Type.** Ed25519 unless another is chosen:
+  - ML-DSA-44 + Ed25519 (`ssh-mldsa44-ed25519`), for a server with OpenSSH
+    10.6 or later;
+  - ML-DSA-87 + P-384 (`ssh-mldsa87-p384`), OpenSSH 10.7 or later;
+  - RSA with 4096 bits, for a server too old for Ed25519.
+
+  The two ML-DSA types are post-quantum hybrids: a forger has to break both
+  halves. Ed25519 stays the default while few servers take them.
 - **Never overwritten.** Both files are created exclusively, the private one
   with mode 0600 and `<name>.pub` with 0644; `~/.ssh` is created with 0700
   when missing. When either name is taken, `_2`, `_3`, … follows.
@@ -624,7 +634,8 @@ on accepting passwords, which the last page says.
 
 **By hand.** When the script cannot run (Windows, network gear, SFTP-only
 accounts) or reports a failure, the dialog shows the public key to copy and
-where it goes, and **Verify** goes on from there. A server that cannot be
+where it goes, and **Verify** goes on from there. An ML-DSA key is too long
+for the page, so only its start and end are shown; **Copy** takes all of it. A server that cannot be
 reached, or a wrong password, ends here too. **Try Again** repeats the
 install with the same key. A cancelled password prompt goes back to the choices
 instead, where the key just made is offered. **I'll add it myself**
@@ -647,7 +658,8 @@ says so if it cannot (doc 05 §Key passphrases). A failure
 shows the reason, with **Verify again**, and changes nothing; the key files,
 the saved passphrase and a line already added on the server stay
 for the next try. When the server refused the key, a hint names the usual
-causes: a home directory that others may write to, or another key file. A
+causes: a home directory that others may write to, or another key file; for
+an ML-DSA key it first names the OpenSSH version the type needs. A
 server that may only take RSA keys with SHA-1 signatures is named as such
 instead, and so is a jump host whose own sign-in fails.
 
@@ -816,6 +828,14 @@ Re-verify these when bumping a dependency; these APIs have moved before.
 - Key setup handles one session at a time. It cannot replace or revoke a
   key: `authorized_keys` lines and key files are never removed, not with
   their session either.
+- Key setup cannot tell beforehand whether a server takes an ML-DSA key:
+  russh keeps the server's `server-sig-algs` to itself. A server that is too
+  old shows only at the proof, and the line stays in its `authorized_keys`,
+  where it does nothing.
+- An ML-DSA default key file is not offered to a password session when three
+  other keys were.
+- Signing in with `ssh-mldsa87-p384` has been tested only against russh's own
+  server, not yet against OpenSSH 10.7.
 - Key setup takes one server that is reached both directly and through a jump
   host, or through two of them, for separate accounts with a key each.
 - The key setup's window does not scroll: a screen lower than its page cuts

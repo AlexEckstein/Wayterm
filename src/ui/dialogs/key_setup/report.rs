@@ -10,6 +10,25 @@ use crate::ui::widgets::error_label;
 const ANOTHER_PASSWORD: &str = "The saved password was removed, but another program saved one under \
      this session's name. Forgetting that too removes it for every session with this name.";
 
+/// A longer key would make the page higher than a screen. An RSA key fits.
+const LONGEST_SHOWN: usize = 1000;
+
+/// The start and end of a key that is too long to show, and what to say.
+fn shortened(line: &str) -> Option<(String, String)> {
+    let length = line.chars().count();
+    if length <= LONGEST_SHOWN {
+        return None;
+    }
+    let start: String = line.chars().take(80).collect();
+    let end: String = line.chars().skip(length - 40).collect();
+    Some((
+        format!("{start}…{end}"),
+        format!(
+            "Only the start and end of its {length} characters are shown. Copy takes all of it."
+        ),
+    ))
+}
+
 /// Who puts the key on the server.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Adder {
@@ -114,6 +133,7 @@ pub(super) struct Report {
     text: gtk4::Label,
     pub(super) key_rows: gtk4::Box,
     pub(super) key: gtk4::Label,
+    pub(super) key_note: gtk4::Label,
     pub(super) copy: gtk4::Button,
     pub(super) forget: gtk4::Button,
     pub(super) close: gtk4::Button,
@@ -136,11 +156,14 @@ impl Report {
         plain.insert(gtk4::pango::AttrInt::new_insert_hyphens(false));
         key.set_attributes(Some(&plain));
         key.update_property(&[gtk4::accessible::Property::Label("Public key")]);
+        let key_note = page_label("");
+        key_note.add_css_class("dim-label");
         let copy = gtk4::Button::with_label("Copy");
         copy.set_halign(gtk4::Align::Start);
         copy.set_tooltip_text(Some("Copy the public key"));
         let key_rows = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         key_rows.append(&key);
+        key_rows.append(&key_note);
         key_rows.append(&copy);
         let forget = gtk4::Button::with_label("Forget Saved Password");
         forget.set_halign(gtk4::Align::Start);
@@ -168,6 +191,7 @@ impl Report {
             text,
             key_rows,
             key,
+            key_note,
             copy,
             forget,
             close,
@@ -186,7 +210,11 @@ impl Report {
         show_text(&self.text, Some(&page.text));
         let open = page.verify.is_some();
         self.key_rows.set_visible(open && adder != Adder::Wayterm);
-        self.key.set_text(public_line);
+        let (shown, note) = shortened(public_line).unzip();
+        self.key.set_text(shown.as_deref().unwrap_or(public_line));
+        // Part of a key is no use to copy.
+        self.key.set_selectable(shown.is_none());
+        show_text(&self.key_note, note.as_deref());
         self.copy.set_label("Copy");
         self.forget.set_visible(page.forget);
         self.retry.set_visible(open && adder == Adder::UserInstead);
@@ -220,4 +248,21 @@ impl Report {
 fn show_text(label: &gtk4::Label, text: Option<&str>) {
     label.set_text(text.unwrap_or_default());
     label.set_visible(text.is_some_and(|text| !text.is_empty()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_key_too_long_for_the_page_is_shortened() {
+        let line = |blob: usize| format!("ssh-x {} wayterm@desk", "A".repeat(blob));
+        assert_eq!(shortened(&line(700)), None);
+
+        let (shown, note) = shortened(&line(3600)).unwrap();
+        assert!(shown.starts_with("ssh-x AAAA") && shown.contains('…'));
+        assert!(shown.ends_with("AAAA wayterm@desk"), "{shown}");
+        assert_eq!(shown.chars().count(), 121);
+        assert!(note.contains("3619 characters"), "{note}");
+    }
 }

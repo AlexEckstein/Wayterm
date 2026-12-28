@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::keys::ssh_key::{Cipher, Kdf, LineEnding};
-use russh::keys::{PrivateKey, PublicKey};
+use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{
     self, Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Session, VerifiedPublicKey,
 };
@@ -300,7 +300,10 @@ struct KeyFile {
 
 impl KeyFile {
     fn new(passphrase: Option<&str>) -> Self {
-        let key: PrivateKey = common::host_key();
+        Self::of(common::host_key(), passphrase)
+    }
+
+    fn of(key: PrivateKey, passphrase: Option<&str>) -> Self {
         let public = key.public_key().clone();
         let key = match passphrase {
             None => key,
@@ -418,6 +421,23 @@ async fn a_key_the_server_takes_is_proven_on_a_connection_of_its_own() {
     assert_eq!(seen.auth()[before..], ["key"]);
     // Only the tab's connection is left.
     seen.until_live(1).await;
+}
+
+#[tokio::test]
+async fn post_quantum_keys_sign_in() {
+    for algorithm in [Algorithm::MlDsa44Ed25519, Algorithm::MlDsa87P384] {
+        let key = PrivateKey::random(&mut rand::rng(), algorithm).unwrap();
+        let key = KeyFile::of(key, Some("a passphrase"));
+        let (port, seen) = start_server(Script {
+            accepts: Some(key.public.clone()),
+            ..Script::default()
+        })
+        .await;
+        proof(port, &key, Some("a passphrase"))
+            .await
+            .expect("the key signs in");
+        assert_eq!(seen.auth(), ["key"]);
+    }
 }
 
 #[tokio::test]

@@ -96,15 +96,25 @@ impl Eq for Account {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeyKind {
     Ed25519,
+    MlDsa44Ed25519,
+    MlDsa87P384,
     Rsa4096,
 }
 
 impl KeyKind {
-    const ALL: [Self; 2] = [Self::Ed25519, Self::Rsa4096];
+    const ALL: [Self; 4] = [
+        Self::Ed25519,
+        Self::MlDsa44Ed25519,
+        Self::MlDsa87P384,
+        Self::Rsa4096,
+    ];
 
+    /// Without a `_`, so that no host name can end in one ([`default_name`]).
     fn suffix(self) -> &'static str {
         match self {
             Self::Ed25519 => "ed25519",
+            Self::MlDsa44Ed25519 => "mldsa44-ed25519",
+            Self::MlDsa87P384 => "mldsa87-p384",
             Self::Rsa4096 => "rsa",
         }
     }
@@ -112,6 +122,8 @@ impl KeyKind {
     fn algorithm(self) -> Algorithm {
         match self {
             Self::Ed25519 => Algorithm::Ed25519,
+            Self::MlDsa44Ed25519 => Algorithm::MlDsa44Ed25519,
+            Self::MlDsa87P384 => Algorithm::MlDsa87P384,
             // `PrivateKey::random` makes it 4096 bits.
             Self::Rsa4096 => Algorithm::Rsa { hash: None },
         }

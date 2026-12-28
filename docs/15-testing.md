@@ -138,7 +138,8 @@ Highlights:
   repairs, how a failure is named, hostile key comments and a script cut off
   on the way (`src/transport/key_install/tests.rs`). An in-process russh
   server covers noise before the result, no shell, silence past the limit,
-  and the proof: a connection of its own that offers this key alone, also
+  and the proof: a connection of its own that offers this key alone, of
+  each post-quantum type too, also
   through a jump host, and fails when a second factor is asked for
   (`tests/key_install.rs`).
 - **Key setup, the flow:** against a temporary home, a fake keyring and an
@@ -146,7 +147,8 @@ Highlights:
   each kind of passphrase, the old keyring entry put back on a failure or
   cancel before the key file, a passphrase that is not found again or that
   another source answers, an existing key with and without its passphrase,
-  a failed install repeated, a failed proof, a cancel while the server is silent, a jump host, a
+  a failed install repeated, a failed proof, both post-quantum types and the
+  hint when they are refused, a cancel while the server is silent, a jump host, a
   changed host key, and a row that was edited or deleted meanwhile
   (`src/ui/dialogs/key_setup/tests.rs`).
 - **Hotkeys:** registry, conflict rules, the default table's invariants,

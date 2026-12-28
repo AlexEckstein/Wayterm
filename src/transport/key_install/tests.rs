@@ -13,6 +13,7 @@ use russh::keys::{PrivateKey, encode_pkcs8_pem_encrypted};
 use tempfile::TempDir;
 
 use super::*;
+use crate::transport::keys::{KeyKind, generate};
 
 const SHELLS: [&[&str]; 4] = [&["sh"], &["dash"], &["busybox", "sh"], &["bash", "--posix"]];
 
@@ -144,6 +145,27 @@ fn an_empty_home_gets_the_directory_and_the_file() {
         assert_eq!(account.content(), account.line());
         assert_eq!(mode(account.home().join(".ssh")), 0o700);
         assert_eq!(mode(account.file()), 0o600);
+    });
+}
+
+/// The longest line there is, among others.
+#[test]
+fn a_post_quantum_key_is_added_once() {
+    let key = generate(KeyKind::MlDsa87P384, None, "wayterm@laptop").unwrap();
+    under_each_shell(|account| {
+        let account = Account {
+            shell: account.shell,
+            root: tempfile::tempdir().unwrap(),
+            key: key.public().clone(),
+        };
+        fs::create_dir(account.home()).unwrap();
+        account.with_file("ssh-rsa AAAAother me@old\n");
+        assert_eq!(account.install(), Ok(Installed::Added));
+        assert_eq!(account.install(), Ok(Installed::AlreadyThere));
+        assert_eq!(
+            account.content(),
+            format!("ssh-rsa AAAAother me@old\n{}", account.line())
+        );
     });
 }
 

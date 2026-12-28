@@ -6,8 +6,16 @@ use super::passphrase::{AtStake, Secret};
 use crate::transport::keys::{Account, KeyKind};
 use crate::ui::settings::credentials::saved::check_typed;
 
-pub(super) const KINDS: [(KeyKind, &str); 2] = [
+pub(super) const KINDS: [(KeyKind, &str); 4] = [
     (KeyKind::Ed25519, "Ed25519"),
+    (
+        KeyKind::MlDsa44Ed25519,
+        "ML-DSA-44 + Ed25519, post-quantum, needs OpenSSH 10.6",
+    ),
+    (
+        KeyKind::MlDsa87P384,
+        "ML-DSA-87 + P-384, post-quantum, needs OpenSSH 10.7",
+    ),
     (KeyKind::Rsa4096, "RSA 4096, for old servers"),
 ];
 

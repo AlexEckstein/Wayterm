@@ -10,8 +10,8 @@ use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use super::flow::{
-    Existing, Found, KeyChoice, Outcome, Plan, Protection, REFUSED_HINT, Setup, Step, key_in_use,
-    refusal,
+    Existing, Found, KeyChoice, MLDSA44_HINT, MLDSA87_HINT, Outcome, Plan, Protection,
+    REFUSED_HINT, Setup, Step, key_in_use, refusal,
 };
 use super::form::{Form, Protect, account_text, existing_text};
 use super::passphrase::{AtStake, KEY_PASSPHRASE, Secret};
@@ -27,11 +27,12 @@ pub(super) mod world;
 use world::World;
 
 fn new_key(protection: Protection) -> Plan {
+    new_key_of(KeyKind::Ed25519, protection)
+}
+
+fn new_key_of(kind: KeyKind, protection: Protection) -> Plan {
     Plan {
-        key: KeyChoice::New {
-            kind: KeyKind::Ed25519,
-            protection,
-        },
+        key: KeyChoice::New { kind, protection },
         by_hand: false,
     }
 }
@@ -472,6 +473,33 @@ async fn a_failed_proof_changes_nothing_and_can_be_tried_again() {
     world.server.refuses_keys.store(false, Ordering::SeqCst);
     assert_eq!(setup.prove().await, Outcome::Switched);
     assert_eq!(world.key_files().len(), 2);
+}
+
+/// The refusal names the version the type needs, since an older server
+/// refuses it like any other key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_quantum_key_is_set_up_or_its_refusal_names_the_version() {
+    for (kind, expected) in [
+        (KeyKind::MlDsa44Ed25519, MLDSA44_HINT),
+        (KeyKind::MlDsa87P384, MLDSA87_HINT),
+    ] {
+        let world = World::fresh().await;
+        world.server.refuses_keys.store(true, Ordering::SeqCst);
+        let session = world.session("web", |_| {});
+        let setup = world.setup(&session);
+        let outcome = setup.start(new_key_of(kind, Protection::Generated)).await;
+        let Outcome::Unproven { hint, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(hint, Some(expected));
+        assert_eq!(json(&world.row(session.id)), json(&session));
+
+        world.server.refuses_keys.store(false, Ordering::SeqCst);
+        assert_eq!(setup.prove().await, Outcome::Switched);
+        let (line, path) = setup.key().unwrap();
+        assert_eq!(world.authorized_keys(), format!("{line}\n"));
+        assert_eq!(json(&world.row(session.id)), switched(&session, &path));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
