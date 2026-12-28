@@ -161,6 +161,14 @@ impl<T: 'static> Modal<T> {
         button
     }
 
+    /// Focus the default button, once the content is set. Otherwise a
+    /// selectable label above it takes the focus and selects all its text.
+    pub fn focus_default(&self) {
+        if let Some(button) = self.window.default_widget() {
+            button.grab_focus();
+        }
+    }
+
     /// Present the window and run a nested main loop until it closes, so
     /// the caller stays synchronous. `None` = closed without an answer, by
     /// itself or with its parent.

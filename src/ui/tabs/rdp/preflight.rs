@@ -155,7 +155,7 @@ pub fn changed_cert_decision(host: &str, port: u16, stored: &str, seen: &str) ->
 const CERT_TITLE: &str = "RDP certificate verification";
 
 /// Lay out a certificate modal: fixed width, selectable body text, then
-/// `buttons` right-aligned.
+/// `buttons` right-aligned, the default one focused.
 fn fill_cert_modal<T: 'static>(
     modal: &Modal<T>,
     width: i32,
@@ -171,6 +171,7 @@ fn fill_cert_modal<T: 'static>(
     vbox.append(&body);
     vbox.append(&button_row(buttons));
     modal.window.set_child(Some(&vbox));
+    modal.focus_default();
 }
 
 /// The stored fingerprint for `(host, port)`, via a throwaway store handle

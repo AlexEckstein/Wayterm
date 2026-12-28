@@ -153,6 +153,7 @@ fn show(facts: &HostKeyFacts, question: HostKeyQuestion) -> Option<bool> {
     }
     vbox.append(&button_row(&row.iter().collect::<Vec<_>>()));
     modal.window.set_child(Some(&vbox));
+    modal.focus_default();
     modal.run()
 }
 
@@ -182,3 +183,7 @@ pub fn host_key_prompt() -> HostKeyPrompt {
 
 #[cfg(test)]
 mod tests;
+
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(in crate::ui) mod gtk_tests;

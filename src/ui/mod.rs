@@ -68,6 +68,7 @@ mod gtk_tests {
         super::dialogs::session::key_file_gtk_tests::a_stale_answer_is_dropped();
         super::dialogs::session::key_file_gtk_tests::the_dialog_shows_and_keeps_the_key_file();
         super::dialogs::auth::gtk_tests::a_prompt_belongs_to_the_open_dialog_and_goes_with_it();
+        super::dialogs::hostkey::gtk_tests::the_prompts_open_on_their_default_button();
         super::dialogs::key_setup::gtk_tests::a_session_is_switched_and_its_password_forgotten();
         super::dialogs::key_setup::gtk_tests::without_a_keyring_the_choices_say_so();
         super::dialogs::key_setup::gtk_tests::a_key_to_add_by_hand_is_shown_until_it_signs_in();
@@ -135,6 +136,7 @@ mod gtk_tests {
         super::appearance::gtk_tests::the_chrome_follows_the_desktop_preference();
         super::translucency::gtk_tests::a_translucent_terminal_clears_the_window_under_it();
         super::tabs::vnc::gtk_tests::vnc_view_draws_and_routes_input();
+        super::tabs::rdp::gtk_tests::the_certificate_dialogs_open_on_their_default_button();
         super::tabs::rdp::gtk_tests::rdp_embed_builds_and_tracks();
         super::tabs::rdp::gtk_tests::rdp_child_follows_the_area_and_dies_with_the_page();
         super::tabs::key_offer::gtk_tests::the_bar_offers_and_leaves_the_keyboard_alone();
