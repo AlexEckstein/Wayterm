@@ -177,6 +177,8 @@ impl<T: 'static> Modal<T> {
         // the focused widget besides: cut both, or the content outlives the
         // dialog, typed secrets included.
         gtk4::prelude::GtkWindowExt::set_focus(&self.window, gtk4::Widget::NONE);
+        // GTK complains about a default button that goes before the window.
+        self.window.set_default_widget(gtk4::Widget::NONE);
         self.window.set_child(gtk4::Widget::NONE);
         self.result.take()
     }
