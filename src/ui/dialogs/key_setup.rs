@@ -345,7 +345,9 @@ impl Dialog {
     }
 
     fn copy(self: &Rc<Self>) {
-        self.window.clipboard().set_text(&self.report.key.text());
+        // The page may show only part of it.
+        let (line, _) = self.setup.key().unwrap_or_default();
+        self.window.clipboard().set_text(&line);
         self.report.copy.set_label("Copied");
     }
 

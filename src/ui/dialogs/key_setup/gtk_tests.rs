@@ -218,6 +218,7 @@ pub(in crate::ui) fn a_key_to_add_by_hand_is_shown_until_it_signs_in() {
     assert!(!report.reason.is_visible() && !report.retry.is_visible());
     let line = report.key.text();
     assert!(line.starts_with("ssh-ed25519 "), "{line}");
+    assert!(report.key.is_selectable() && !report.key_note.is_visible());
     assert_eq!(world.dials(), 0);
 
     report.verify.emit_clicked();
@@ -234,6 +235,46 @@ pub(in crate::ui) fn a_key_to_add_by_hand_is_shown_until_it_signs_in() {
     shown.until_reported();
     assert_eq!(shown.switches.get(), 1);
     assert!(!report.forget.is_visible(), "no password is saved");
+    shown.dialog.window.close();
+    shown.assert_freed();
+}
+
+pub(in crate::ui) fn a_long_key_is_shortened_but_copied_whole() {
+    let runtime = runtime();
+    let _guard = runtime.enter();
+    let world = runtime.block_on(World::new(FakeKeyring::default()));
+    let session = world.session("web", |_| {});
+    let shown = Shown::new(&world, &session);
+    let width = shown.dialog.window.width();
+    let choices = &shown.dialog.choices;
+    let longest = form::KINDS
+        .iter()
+        .position(|(kind, _)| *kind == crate::transport::keys::KeyKind::MlDsa87P384);
+    choices.kind.set_selected(longest.unwrap() as u32);
+    choices.by_hand.set_active(true);
+    shown.until_fitted();
+    assert_eq!(shown.dialog.window.width(), width, "the type's name fits");
+    choices.go_on.emit_clicked();
+    shown.until_reported();
+    assert!(shown.until_fitted() < 600);
+    let report = &shown.dialog.report;
+    let (line, _) = shown.dialog.setup.key().unwrap();
+    assert!(line.len() > 3000);
+    assert!(report.key.text().len() < 200 && !report.key.is_selectable());
+    assert!(report.key_note.is_visible());
+
+    report.copy.emit_clicked();
+    let copied = Rc::new(RefCell::new(None));
+    let slot = copied.clone();
+    shown
+        .dialog
+        .window
+        .clipboard()
+        .read_text_async(gio::Cancellable::NONE, move |text| {
+            slot.replace(text.ok().flatten());
+        });
+    spin_until("the clipboard", || copied.borrow().is_some());
+    assert_eq!(copied.borrow().as_deref(), Some(line.as_str()));
     shown.dialog.window.close();
     shown.assert_freed();
 }

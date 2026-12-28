@@ -183,6 +183,8 @@ fn key_type(key: &PublicKey) -> String {
     match key.algorithm() {
         Algorithm::Ed25519 => "Ed25519".into(),
         Algorithm::Ecdsa { .. } => "ECDSA".into(),
+        Algorithm::MlDsa44Ed25519 => "ML-DSA-44 + Ed25519".into(),
+        Algorithm::MlDsa87P384 => "ML-DSA-87 + P-384".into(),
         Algorithm::Rsa { .. } => match key.key_data().rsa() {
             Some(rsa) => format!("{}-bit RSA", rsa.key_size()),
             None => "RSA".into(),

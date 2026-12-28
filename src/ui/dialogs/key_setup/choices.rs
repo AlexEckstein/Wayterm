@@ -24,7 +24,7 @@ pub(super) struct Choices {
     pub(super) save_existing: gtk4::CheckButton,
     pub(super) new: gtk4::CheckButton,
     new_rows: gtk4::Box,
-    kind: gtk4::DropDown,
+    pub(super) kind: gtk4::DropDown,
     pub(super) generated: gtk4::CheckButton,
     no_keyring: gtk4::Label,
     pub(super) typed: gtk4::CheckButton,

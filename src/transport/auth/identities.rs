@@ -22,7 +22,14 @@ const RUNTIME_SOCKETS: [&str; 5] = [
     "gnupg/S.gpg-agent.ssh",
 ];
 
-const KEY_FILES: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
+/// The types that few servers take yet come last: only so many are offered.
+const KEY_FILES: [&str; 5] = [
+    "id_ed25519",
+    "id_ecdsa",
+    "id_rsa",
+    "id_mldsa44_ed25519",
+    "id_mldsa87_p384",
+];
 
 /// How long an agent may take to list its keys; signing may wait on the
 /// user and has no limit.

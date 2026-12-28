@@ -127,7 +127,13 @@ fn ssh_auth_sock_comes_first_and_is_not_listed_twice() {
         identities.agent_sockets,
         expected.map(|name| dir.join(name))
     );
-    let files = ["id_ed25519", "id_ecdsa", "id_rsa"];
+    let files = [
+        "id_ed25519",
+        "id_ecdsa",
+        "id_rsa",
+        "id_mldsa44_ed25519",
+        "id_mldsa87_p384",
+    ];
     assert_eq!(
         identities.key_files(),
         files.map(|name| Path::new("/home/u/.ssh").join(name))

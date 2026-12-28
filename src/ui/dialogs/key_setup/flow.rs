@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use russh::keys::PublicKey;
+use russh::keys::{Algorithm, PublicKey};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +34,21 @@ use crate::ui::tabs::dial::{Dial, Hop, save_accepted_keys, spawn_dial};
 pub(super) const REFUSED_HINT: &str = "It does not say why. A common cause is a home directory there \
      that others may write to: “chmod go-w ~” on the server ends that. The server may also read \
      its keys from another file.";
+pub(super) const MLDSA44_HINT: &str = "The server may be too old for this type of key, which needs \
+     OpenSSH 10.6 or later. Ed25519 works with older ones. On a server that is new enough, a \
+     common cause is a home directory there that others may write to: “chmod go-w ~” ends that.";
+pub(super) const MLDSA87_HINT: &str = "The server may be too old for this type of key, which needs \
+     OpenSSH 10.7 or later. Ed25519 works with older ones. On a server that is new enough, a \
+     common cause is a home directory there that others may write to: “chmod go-w ~” ends that.";
+
+/// What to look at when the server refused a key of this type.
+fn refused_hint(algorithm: &Algorithm) -> &'static str {
+    match algorithm {
+        Algorithm::MlDsa44Ed25519 => MLDSA44_HINT,
+        Algorithm::MlDsa87P384 => MLDSA87_HINT,
+        _ => REFUSED_HINT,
+    }
+}
 
 /// What the setup works with outside itself.
 #[derive(Clone)]
@@ -389,7 +404,10 @@ impl Setup {
 
     async fn prove_and_switch(&self) -> Outcome {
         let Some(Ready {
-            key, passphrase, ..
+            key,
+            public,
+            passphrase,
+            ..
         }) = self.ready.borrow().clone()
         else {
             return Outcome::Choose(None);
@@ -419,7 +437,7 @@ impl Setup {
             }
             Ok(Err(ProofError::Refused(note))) => (
                 format!("The server refused the key{note}."),
-                note.is_empty().then_some(REFUSED_HINT),
+                note.is_empty().then(|| refused_hint(&public.algorithm())),
             ),
             Ok(Err(ProofError::Other(err))) => (format!("{err}."), None),
             Err(err) => (format!("{err}."), None),

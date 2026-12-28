@@ -103,6 +103,53 @@ fn a_key_with_a_passphrase_opens_with_that_one_only() {
     assert!(matches!(unlock(&path, None), Err(KeyError::Locked)));
 }
 
+const POST_QUANTUM: [(KeyKind, &str); 2] = [
+    (KeyKind::MlDsa44Ed25519, "mldsa44-ed25519"),
+    (KeyKind::MlDsa87P384, "mldsa87-p384"),
+];
+
+#[test]
+fn post_quantum_keys_are_written_and_found_like_the_others() {
+    for (kind, name) in POST_QUANTUM {
+        let dir = tempdir().unwrap();
+        let passphrase = generate_passphrase();
+        let key = generate(kind, Some(&passphrase), "wayterm@desk").unwrap();
+        let line = public_line(key.public());
+        assert!(line.starts_with(&format!("ssh-{name} ")), "{line}");
+        assert!(line.ends_with(" wayterm@desk"), "{line}");
+        assert!(line.chars().all(is_plain), "{line}");
+
+        let path = write(dir.path(), &web(), &key).unwrap();
+        assert!(path.ends_with(format!("wayterm_deploy@web.example.com_{name}")));
+        assert_eq!(key_at(&path), (true, Some(key.public().clone())));
+        assert!(matches!(unlock(&path, None), Err(KeyError::Locked)));
+        assert_eq!(&unlock(&path, Some(&passphrase)).unwrap(), key.public());
+        assert_eq!(own_files(&web(), dir.path()), [path]);
+    }
+}
+
+/// Where the local OpenSSH knows the type.
+#[test]
+fn openssh_reads_post_quantum_keys() {
+    let Ok(known) = Command::new("ssh").args(["-Q", "key"]).output() else {
+        println!("Skipping: no ssh");
+        return;
+    };
+    let known = String::from_utf8(known.stdout).unwrap();
+    for (kind, name) in POST_QUANTUM {
+        if !known.lines().any(|line| line == format!("ssh-{name}")) {
+            println!("Skipping {name}: this OpenSSH does not know it");
+            continue;
+        }
+        let dir = tempdir().unwrap();
+        let passphrase = generate_passphrase();
+        let key = generate(kind, Some(&passphrase), "wayterm@desk").unwrap();
+        let path = write(dir.path(), &web(), &key).unwrap();
+        let line = ssh_keygen(&["-y", "-P", &passphrase, "-f"], &path).unwrap();
+        assert_eq!(line.trim_end(), public_line(key.public()));
+    }
+}
+
 #[test]
 fn an_empty_passphrase_is_refused() {
     let result = generate(KeyKind::Ed25519, Some(""), "c");
@@ -276,6 +323,10 @@ fn file_names_follow_the_account() {
     assert_eq!(
         default_name(&account("a", "web", 22), KeyKind::Rsa4096),
         "wayterm_a@web_rsa"
+    );
+    assert_ne!(
+        name("a", "web_mldsa44", 22),
+        default_name(&account("a", "web", 22), KeyKind::MlDsa44Ed25519)
     );
     let changed = name("a", "fe80::1", 22);
     assert!(changed.starts_with("wayterm_a@fe80__1+"), "{changed}");
