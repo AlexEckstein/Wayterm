@@ -597,6 +597,8 @@ host was changed is another account with the same keyring entry.
 The install runs over an authenticated connection of the session: the
 pooled one if a tab holds it, else a fresh dial with the session's own
 method, prompts and host-key check, through its jump host if it has one.
+A `key` session is here because its key file cannot be read, so it signs in
+as a password session (§Password sessions) for this dial alone.
 Neither this dial nor the proof's is made when the jump host's address is no
 longer the one the setup started with.
 

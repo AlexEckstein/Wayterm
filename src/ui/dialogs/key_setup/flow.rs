@@ -351,8 +351,13 @@ impl Setup {
 
     async fn install(&self, key: PublicKey) -> Result<(), Outcome> {
         let report = Arc::clone(&self.work.report);
+        let mut session = self.session.clone();
+        // Its key cannot be read, or there would be no setup.
+        if session.auth_method == Some(AuthMethod::Key) {
+            session.auth_method = Some(AuthMethod::Password);
+        }
         let installed = self
-            .dial(Step::Connect, move |dial, env| async move {
+            .dial(Step::Connect, &session, move |dial, env| async move {
                 let auth = dial.auth_with(&*env.auth);
                 let conn = dial.connect(&env.supervisor, &auth).await?;
                 report.send_replace(Step::Install);
@@ -391,7 +396,7 @@ impl Setup {
         };
         let file = self.work.file(&key.path);
         let proven = self
-            .dial(Step::Verify, move |dial, env| async move {
+            .dial(Step::Verify, &self.session, move |dial, env| async move {
                 let auth = dial.auth_with(&*env.auth);
                 let jump = dial.jump.as_ref().zip(auth.jump.as_ref());
                 let jump = jump.map(|(hop, auth)| ProofJump {
@@ -422,18 +427,23 @@ impl Setup {
         Outcome::Unproven { reason, hint }
     }
 
-    /// Run `call` as a tab runs its dial, and save the host keys the user
+    /// Run `call` as a tab of `session` runs its dial, and save the host keys the user
     /// accepts during it. The key is for the account the setup started with,
     /// so a jump host with another address by now is not dialed.
-    async fn dial<T, F>(&self, step: Step, call: impl FnOnce(Dial, Env) -> F) -> Result<T, Failed>
+    async fn dial<T, F>(
+        &self,
+        step: Step,
+        session: &SessionConfig,
+        call: impl FnOnce(Dial, Env) -> F,
+    ) -> Result<T, Failed>
     where
         T: Send + 'static,
         F: Future<Output = Result<T, TransportError>> + Send + 'static,
     {
         self.work.enter(step);
-        let dial = Dial::new(&self.session, Some(&self.store)).map_err(Failed::Other)?;
+        let dial = Dial::new(session, Some(&self.store)).map_err(Failed::Other)?;
         let jump = dial.jump.as_ref().map(|hop| hop.session.clone());
-        if Account::from_session(&self.session, jump.as_slice()).as_ref() != Some(&self.account) {
+        if Account::from_session(session, jump.as_slice()).as_ref() != Some(&self.account) {
             return Err(Failed::Other(
                 "the address of the jump host changed in the meantime".into(),
             ));

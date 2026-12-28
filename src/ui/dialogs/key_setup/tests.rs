@@ -362,6 +362,27 @@ async fn a_failed_try_to_add_the_key_can_be_repeated() {
     assert_eq!(json(&world.row(session.id)), switched(&session, &path));
 }
 
+/// The key's file is gone, so the password installs the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_whose_key_is_missing_signs_in_with_the_password() {
+    let world = World::fresh().await;
+    let session = world.session("web", |s| {
+        s.auth_method = Some(AuthMethod::Key);
+        s.key_path = Some("~/.ssh/gone".into());
+    });
+    world.server.refuses_keys.store(true, Ordering::SeqCst);
+    let setup = world.setup(&session);
+    let outcome = setup.start(new_key(Protection::Generated)).await;
+    assert!(matches!(outcome, Outcome::Unproven { .. }), "{outcome:?}");
+    assert_eq!(world.prompts.load(Ordering::SeqCst), 1);
+    assert_eq!(json(&world.row(session.id)), json(&session));
+
+    world.server.refuses_keys.store(false, Ordering::SeqCst);
+    assert_eq!(setup.prove().await, Outcome::Switched);
+    let path = world.default_path(&session);
+    assert_eq!(json(&world.row(session.id)), switched(&session, &path));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_without_a_shell_is_finished_by_hand() {
     let world = World::fresh().await;
