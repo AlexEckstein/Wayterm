@@ -356,4 +356,4 @@ where
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::ui) mod tests;

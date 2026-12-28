@@ -29,8 +29,9 @@ fn tab_in(state: TransportState) -> LiveTab {
     LiveTab::new(always_ok_connect(), CancellationToken::new(), state)
 }
 
-/// The registry is process-global, so its tests take turns.
-fn fresh() -> tokio::sync::MutexGuard<'static, ()> {
+/// The registry and the two settings are process-global, so the tests that
+/// change them take turns.
+pub(in crate::ui) fn fresh() -> tokio::sync::MutexGuard<'static, ()> {
     loop {
         match TEST_LOCK.try_lock() {
             Ok(guard) => {
