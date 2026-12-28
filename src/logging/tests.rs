@@ -42,6 +42,13 @@ impl<'a> MakeWriter<'a> for LogBuffer {
 /// through the production subscriber and filter built from `directives` as
 /// `WAYTERM_LOG` would give them.
 pub(crate) fn capture(directives: Option<&str>) -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+    // With one subscriber registered, tracing asks only the calling
+    // thread's whether a log call is enabled, and caches the answer for the
+    // process: a parallel test without a subscriber would turn the call off
+    // here too. A second one, never dropped, makes it ask all of them.
+    static SECOND: OnceLock<tracing::Dispatch> = OnceLock::new();
+    SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+
     let buffer = LogBuffer::default();
     let (filter, _) = filter_for(directives);
     let guard =
@@ -77,6 +84,24 @@ fn events_are_plain_utc_lines_with_level_target_and_message() {
         assert!(stamp.ends_with('Z'), "{line}");
     }
     assert!(!output.contains('\x1b'), "{output:?}");
+}
+
+/// A log call first reached by a thread with no subscriber, as in a parallel
+/// test, is still captured on this one.
+#[test]
+fn another_thread_cannot_turn_a_captured_call_off() {
+    let event = || tracing::warn!("logged by both threads");
+    let (buffer, guard) = capture(None);
+    std::thread::spawn(event).join().unwrap();
+    event();
+    drop(guard);
+
+    let output = buffer.contents();
+    assert_eq!(
+        output.matches("logged by both threads").count(),
+        1,
+        "{output}"
+    );
 }
 
 #[test]
