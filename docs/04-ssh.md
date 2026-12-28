@@ -654,8 +654,9 @@ session may have no other way to sign in and the server may not exist yet;
 its first connect is then the proof. The last page says so and does not
 offer to forget the saved password.
 
-The saved password stays in the keyring as the way back, unless **Forget
-the saved password** is ticked on the last page. Tabs that are open keep
+The saved password stays in the keyring as the way back. **Forget Saved
+Password** on the last page removes it at once, and the page says whether
+that worked; closing the window removes nothing. Tabs that are open keep
 their connection and method; the next one opened uses the key.
 
 ### The offer after a password sign-in
@@ -811,8 +812,6 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   their session either.
 - Key setup takes one server that is reached both directly and through a jump
   host, or through two of them, for separate accounts with a key each.
-- Key setup forgets the saved password only when its last page is closed
-  with **Close**, not with Escape or the window's own button.
 - The offer bar's buttons cannot be reached with the keyboard.
 - Key setup writes to `~/.ssh/authorized_keys` only. A server that reads
   another file (`AuthorizedKeysFile`, or dropbear's for root) fails the

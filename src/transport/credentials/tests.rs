@@ -109,6 +109,8 @@ pub(crate) struct FakeKeyring {
     undeletable: Option<&'static str>,
     /// Creates succeed and store nothing.
     forgetful: bool,
+    /// Writes fail with this reason, for as long as it is set.
+    writes_refused: Mutex<Option<&'static str>>,
     /// Runs once, after the next `find` has its answer.
     after_find: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -139,6 +141,10 @@ impl FakeKeyring {
         *self.after_find.lock().unwrap() = Some(Box::new(run));
     }
 
+    pub(crate) fn refuse_writes(&self, reason: Option<&'static str>) {
+        *self.writes_refused.lock().unwrap() = reason;
+    }
+
     /// An item as the real schema (or another libsecret client) writes it.
     pub(crate) fn seed(&self, attributes: &[(&str, &str)], secret: &[u8]) {
         let attributes = attributes
@@ -160,6 +166,7 @@ impl FakeKeyring {
     fn check_write(&self) -> Result<(), String> {
         self.check()?;
         self.read_only
+            .or(*self.writes_refused.lock().unwrap())
             .map_or(Ok(()), |reason| Err(reason.to_string()))
     }
 }

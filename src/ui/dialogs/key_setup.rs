@@ -34,7 +34,7 @@ pub(crate) use flow::key_in_use;
 use flow::{Env, Found, Outcome, Setup, Step, refusal};
 use form::{Protect, account_text};
 use progress::Progress;
-use report::{Adder, Page, Report, show_text};
+use report::{Adder, Page, Report};
 
 /// Characters a line of text may have before it wraps.
 const TEXT_WIDTH: i32 = 60;
@@ -189,7 +189,8 @@ impl Dialog {
         on(&self.choices.cancel, close);
         on(&self.choices.go_on, Self::go_on);
         on(&self.progress.cancel, close);
-        on(&self.report.close, Self::close_report);
+        on(&self.report.close, close);
+        on(&self.report.forget, Self::forget_password);
         on(&self.report.retry, Self::retry);
         on(&self.report.verify, Self::verify);
         on(&self.report.trust, Self::ask_trust);
@@ -422,25 +423,14 @@ impl Dialog {
         }
     }
 
-    /// Close, first removing the saved password if that was asked for.
-    fn close_report(self: &Rc<Self>) {
-        let report = &self.report;
-        if !(report.forget.is_visible() && report.forget.is_active()) {
-            return self.window.close();
-        }
+    fn forget_password(self: &Rc<Self>) {
         self.set_busy(true);
         let dialog = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let removed = dialog.setup.forget_password().await;
-            let report = &dialog.report;
             dialog.set_busy(false);
-            match removed {
-                Ok(()) => dialog.window.close(),
-                Err(why) => {
-                    report.forget.set_active(false);
-                    show_text(&report.reason, Some(&why));
-                }
-            }
+            dialog.keep_height();
+            dialog.report.show_forgotten(removed);
         });
     }
 }

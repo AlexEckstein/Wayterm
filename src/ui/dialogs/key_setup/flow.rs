@@ -543,7 +543,11 @@ impl Setup {
         let (passphrases, id) = (self.work.passphrases.clone(), self.session.id.to_string());
         match on_runtime_pool(move || passphrases.keyring().delete_entry(&id, "password")).await {
             Some(Ok(())) => Ok(()),
-            Some(Err(err)) => Err(format!("Could not remove the saved password: {err}")),
+            Some(Err(err)) => {
+                let session = self.session.id;
+                tracing::warn!(session, error = %err, "the saved password was not removed");
+                Err(format!("Could not remove the saved password: {err}."))
+            }
             None => Err("Could not remove the saved password.".into()),
         }
     }

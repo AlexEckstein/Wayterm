@@ -152,13 +152,33 @@ pub(in crate::ui) fn a_session_is_switched_and_its_password_forgotten() {
     assert_eq!(world.row(session.id).auth_method, Some(AuthMethod::Key));
     assert_eq!(world.saved(&session), Some(typed));
     assert!(!report.verify.is_visible() && !report.key_rows.is_visible());
-    assert!(report.forget.is_visible() && !report.forget.is_active());
+    assert!(report.forget.is_visible() && !report.reason.is_visible());
+    world.keyring.refuse_writes(Some("it is locked"));
+    report.forget.emit_clicked();
+    assert!(!report.forget.is_sensitive(), "once is enough");
+    shown.until_reported();
+    assert!(report.reason.text().contains("it is locked"));
+    assert!(report.forget.is_visible(), "it can be tried again");
     assert_eq!(world.keyring.len(), 2);
-    report.forget.set_active(true);
-    report.close.emit_clicked();
-    let window = shown.dialog.window.clone();
-    spin_until("the window closes", || !window.is_visible());
+    world.keyring.refuse_writes(None);
+    report.forget.emit_clicked();
+    shown.until_reported();
     assert_eq!(world.keyring.len(), 1, "the passphrase is left");
+    assert!(!report.reason.is_visible() && !report.forget.is_visible());
+    assert!(report.hint.text().contains("was removed"));
+    shown.dialog.window.close();
+    shown.assert_freed();
+
+    // Closing removes nothing by itself.
+    let session = world.session("db", |s| s.username = Some("db".into()));
+    world.save(&session, "password", &generate_passphrase());
+    let shown = Shown::new(&world, &session);
+    shown.dialog.choices.go_on.emit_clicked();
+    shown.until_reported();
+    assert!(shown.dialog.report.forget.is_visible());
+    shown.dialog.report.close.emit_clicked();
+    assert!(!shown.dialog.window.is_visible());
+    assert_eq!(world.keyring.len(), 3);
     shown.assert_freed();
 }
 

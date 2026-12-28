@@ -112,7 +112,7 @@ pub(super) struct Report {
     pub(super) key_rows: gtk4::Box,
     pub(super) key: gtk4::Label,
     pub(super) copy: gtk4::Button,
-    pub(super) forget: gtk4::CheckButton,
+    pub(super) forget: gtk4::Button,
     pub(super) close: gtk4::Button,
     pub(super) retry: gtk4::Button,
     pub(super) trust: gtk4::Button,
@@ -139,7 +139,8 @@ impl Report {
         let key_rows = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         key_rows.append(&key);
         key_rows.append(&copy);
-        let forget = gtk4::CheckButton::with_label("Forget the saved password");
+        let forget = gtk4::Button::with_label("Forget Saved Password");
+        forget.set_halign(gtk4::Align::Start);
         let close = gtk4::Button::with_label("Close");
         let retry = gtk4::Button::with_label("Try Again");
         retry.set_tooltip_text(Some("Connect and add the key once more"));
@@ -195,10 +196,20 @@ impl Report {
             _ => &self.close,
         }
     }
+
+    /// What came of removing the saved password.
+    pub(super) fn show_forgotten(&self, removed: Result<(), String>) {
+        show_text(&self.reason, removed.as_ref().err().map(String::as_str));
+        if removed.is_ok() {
+            show_text(&self.hint, Some("The saved password was removed."));
+            self.close.grab_focus();
+            self.forget.set_visible(false);
+        }
+    }
 }
 
 /// `text` in `label`, which is hidden without one.
-pub(super) fn show_text(label: &gtk4::Label, text: Option<&str>) {
+fn show_text(label: &gtk4::Label, text: Option<&str>) {
     label.set_text(text.unwrap_or_default());
     label.set_visible(text.is_some_and(|text| !text.is_empty()));
 }
