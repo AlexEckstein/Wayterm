@@ -52,6 +52,7 @@ mod gtk_tests {
     #[test]
     #[ignore = "needs a display; run under xvfb-run"]
     fn widgets() {
+        let _guard = super::tabs::resilience::tests::take_turn();
         gtk4::init().expect("gtk init");
         super::dialogs::auth::gtk_tests::server_text_is_plain_wrapped_and_scrolls();
         super::dialogs::auth::gtk_tests::only_a_servers_dialog_carries_the_note();

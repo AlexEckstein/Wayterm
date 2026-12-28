@@ -151,7 +151,9 @@ display and no process-global state except where noted:
   `MakeWriter` on a shared buffer, installed for the test's thread only
   (`capture`): levels, the default filter, `WAYTERM_LOG` values through
   `filter_for`, and the own-targets rule. Other modules' tests use the
-  same helper for the events of §What is logged;
+  same helper for the events of §What is logged. It keeps a second, silent
+  subscriber registered, so a parallel test without one cannot turn a log
+  call off for the whole process;
 - control characters in a message, a field, an error and a span's field,
   and a multi-line panic record, through the production subscriber to a
   buffer and a file;

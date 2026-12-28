@@ -29,18 +29,17 @@ fn tab_in(state: TransportState) -> LiveTab {
     LiveTab::new(always_ok_connect(), CancellationToken::new(), state)
 }
 
-/// The registry is process-global, so its tests take turns.
+/// The registry and the two settings are process-global, so the tests that
+/// change them take turns.
+pub(in crate::ui) fn take_turn() -> tokio::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.blocking_lock()
+}
+
+/// [`take_turn`], starting from an empty registry and the default settings.
 fn fresh() -> tokio::sync::MutexGuard<'static, ()> {
-    loop {
-        match TEST_LOCK.try_lock() {
-            Ok(guard) => {
-                reset_registry();
-                return guard;
-            }
-            // A sync test cannot await, so spin instead.
-            Err(_) => std::thread::yield_now(),
-        }
-    }
+    let guard = take_turn();
+    reset_registry();
+    guard
 }
 
 /// [`fresh`] for async tests.
