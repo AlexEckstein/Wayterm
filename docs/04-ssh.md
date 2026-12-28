@@ -580,14 +580,17 @@ host, else the newest file under one of the account's names. This is also
 how a setup that stopped half way is picked up again.
 
 When the passphrase of the chosen key would replace a saved one that opens
-another key file of this account, or may open one that is not there, the
-first page says so.
+another key file Wayterm made, or may open one that is not there, the first
+page says so. The files of every account count: a session whose host or jump
+host was changed is another account with the same keyring entry.
 
 ### Installing
 
 The install runs over an authenticated connection of the session: the
 pooled one if a tab holds it, else a fresh dial with the session's own
 method, prompts and host-key check, through its jump host if it has one.
+Neither this dial nor the proof's is made when the jump host's address is no
+longer the one the setup started with.
 
 A `sh` script on an exec channel (`remote_script.rs`) appends the public
 key to `~/.ssh/authorized_keys`:

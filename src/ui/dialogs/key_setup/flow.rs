@@ -423,7 +423,8 @@ impl Setup {
     }
 
     /// Run `call` as a tab runs its dial, and save the host keys the user
-    /// accepts during it.
+    /// accepts during it. The key is for the account the setup started with,
+    /// so a jump host with another address by now is not dialed.
     async fn dial<T, F>(&self, step: Step, call: impl FnOnce(Dial, Env) -> F) -> Result<T, Failed>
     where
         T: Send + 'static,
@@ -431,6 +432,12 @@ impl Setup {
     {
         self.work.enter(step);
         let dial = Dial::new(&self.session, Some(&self.store)).map_err(Failed::Other)?;
+        let jump = dial.jump.as_ref().map(|hop| hop.session.clone());
+        if Account::from_session(&self.session, jump.as_slice()).as_ref() != Some(&self.account) {
+            return Err(Failed::Other(
+                "the address of the jump host changed in the meantime".into(),
+            ));
+        }
         let trusted = dial.trusted();
         let dialing = spawn_dial(
             self.work.cancel.clone(),
@@ -592,18 +599,27 @@ impl Work {
                 Existing { key, ask, copies }
             }),
         };
-        let own_files: Vec<String> = keys::own_files(&self.account, &self.ssh_dir)
-            .iter()
-            .map(|file| collapse_tilde(file, home))
-            .collect();
-        let paths = existing.iter().map(|existing| existing.key.path.as_str());
-        let paths = paths.chain(own_files.iter().map(String::as_str));
         let own_path = self.key_path.as_deref();
+        // The session may have been another account when the passphrase was
+        // saved, so the files of every account count, its own first.
+        let files = keys::own_files(&self.account, &self.ssh_dir);
+        let files = files.into_iter().chain(keys::made_files(&self.ssh_dir));
+        let mut paths: Vec<String> = Vec::new();
+        for path in existing
+            .iter()
+            .map(|existing| existing.key.path.clone())
+            .chain(own_path.map(str::to_string))
+            .chain(files.map(|file| collapse_tilde(&file, home)))
+        {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
         Found {
             keyring,
             at_stake: self
                 .passphrases
-                .at_stake(paths.chain(own_path), own_path, home),
+                .at_stake(paths.iter().map(String::as_str), own_path, home),
             existing,
         }
     }

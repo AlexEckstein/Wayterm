@@ -26,6 +26,9 @@ use crate::transport::jump::hop_params;
 /// Far above any key file: the largest RSA key takes about 13 KB.
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
+/// Starts the name of every key file made here.
+const PREFIX: &str = "wayterm_";
+
 /// Longest user and host in a file name; with the port, hash, type, number
 /// and `.pub` the name stays within the 255 bytes a file name may have.
 const MAX_USER: usize = 64;
@@ -249,7 +252,7 @@ pub fn default_name(account: &Account, kind: KeyKind) -> String {
     let host = account.host.to_ascii_lowercase();
     let cut = |text: &str, max| safe(text).chars().take(max).collect::<String>();
     let (safe_user, safe_host) = (cut(&account.user, MAX_USER), cut(&host, MAX_HOST));
-    let mut name = format!("wayterm_{safe_user}@{safe_host}");
+    let mut name = format!("{PREFIX}{safe_user}@{safe_host}");
     if account.port != 22 {
         name.push_str(&format!("+{}", account.port));
     }
@@ -510,11 +513,19 @@ pub struct ExistingKey {
     pub session: Option<(i64, String)>,
 }
 
+/// The private key files that [`write`] made for any account, the newest
+/// first.
+pub fn made_files(ssh_dir: &Path) -> Vec<PathBuf> {
+    newest_first(ssh_dir, |file| {
+        file.starts_with(PREFIX) && !file.ends_with(".pub")
+    })
+}
+
 /// The private key files under the account's own names ([`write`]), the
 /// newest first.
 pub fn own_files(account: &Account, ssh_dir: &Path) -> Vec<PathBuf> {
     let names = KeyKind::ALL.map(|kind| default_name(account, kind));
-    let is_own = |file: &str| {
+    newest_first(ssh_dir, |file| {
         names
             .iter()
             .any(|name| match file.strip_prefix(name.as_str()) {
@@ -524,10 +535,13 @@ pub fn own_files(account: &Account, ssh_dir: &Path) -> Vec<PathBuf> {
                     .is_some_and(|number| number.parse::<u32>().is_ok()),
                 None => false,
             })
-    };
+    })
+}
+
+fn newest_first(ssh_dir: &Path, wanted: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(ssh_dir).into_iter().flatten().flatten();
     let mut files: Vec<_> = entries
-        .filter(|entry| entry.file_name().to_str().is_some_and(is_own))
+        .filter(|entry| entry.file_name().to_str().is_some_and(&wanted))
         .filter_map(|entry| {
             let path = entry.path();
             let modified = std::fs::metadata(&path).and_then(|file| file.modified());

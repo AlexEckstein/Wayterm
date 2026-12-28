@@ -634,7 +634,17 @@ async fn a_passphrase_that_a_new_key_would_replace_is_noticed() {
     world.save(&session, KEY_PASSPHRASE, &generate_passphrase());
     assert_eq!(at_stake(&session).await, None, "it opens nothing");
     world.save(&session, KEY_PASSPHRASE, &passphrase);
-    assert_eq!(at_stake(&session).await, Some(AtStake::Opens(path)));
+    assert_eq!(at_stake(&session).await, Some(AtStake::Opens(path.clone())));
+
+    let bastion = world.session("bastion", |_| {});
+    let mut moved = session.clone();
+    moved.jump_session_id = Some(bastion.id);
+    world.store.update_session(&moved).unwrap();
+    assert_eq!(
+        at_stake(&moved).await,
+        Some(AtStake::Opens(path)),
+        "the session is another account now, with the same keyring entry"
+    );
 
     let gone = world.home.path().join("usb/key").display().to_string();
     let session = world.session("on a stick", |s| {
@@ -643,7 +653,7 @@ async fn a_passphrase_that_a_new_key_would_replace_is_noticed() {
         s.key_path = Some(gone.clone());
     });
     assert_eq!(at_stake(&session).await, None);
-    world.save(&session, KEY_PASSPHRASE, &passphrase);
+    world.save(&session, KEY_PASSPHRASE, &generate_passphrase());
     assert_eq!(at_stake(&session).await, Some(AtStake::MayOpen(gone)));
 }
 
@@ -699,9 +709,34 @@ async fn the_same_address_behind_another_jump_host_gets_a_key_of_its_own() {
 
     let offered = async |session: &SessionConfig| world.setup(session).look().await.existing;
     let shared = offered(&behind(&a)).await.expect("the first one's key");
+    assert_eq!(shared.key.session, Some((first.id, first.name.clone())));
     assert_eq!(Some(shared.key.path), world.row(first.id).key_path);
     assert_eq!(offered(&behind(&b)).await, None);
     assert_eq!(offered(&world.session("direct", |_| {})).await, None);
+}
+
+/// Both addresses reach the server, as two real jump hosts might.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_dialed_through_a_jump_host_whose_address_changed() {
+    let world = World::fresh().await;
+    let mut bastion = world.session("bastion", |s| s.username = Some("jump".into()));
+    let session = world.session("web", |s| s.jump_session_id = Some(bastion.id));
+    let (install, prove) = (world.setup(&session), world.setup(&session));
+    prove.start(by_hand(new_key(Protection::None))).await;
+    bastion.host = Some("localhost".into());
+    world.store.update_session(&bastion).unwrap();
+
+    let outcome = install.start(new_key(Protection::None)).await;
+    let Outcome::AddByHand(Some(why)) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(why.contains("jump host changed"), "{why}");
+    let outcome = prove.prove().await;
+    let Outcome::Unproven { reason, hint: None } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(reason.contains("jump host changed"), "{reason}");
+    assert_eq!(world.dials(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -879,6 +914,15 @@ fn accounts_and_existing_keys_are_named() {
     };
     assert_eq!(account_text(&account(22)), "alex@web");
     assert_eq!(account_text(&account(2222)), "alex@web, port 2222");
+    let through = |port| Account {
+        jump: Some(("bastion".into(), port)),
+        ..account(22)
+    };
+    assert_eq!(account_text(&through(22)), "alex@web through bastion");
+    assert_eq!(
+        account_text(&through(2222)),
+        "alex@web through bastion, port 2222"
+    );
     let found = found(true, Some(false));
     let existing = found.existing.unwrap();
     assert_eq!(existing_text(&existing), "~/.ssh/k, used by “db”");
