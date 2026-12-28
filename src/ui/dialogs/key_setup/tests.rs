@@ -298,6 +298,44 @@ async fn a_key_file_that_cannot_be_written_puts_the_old_passphrase_back() {
     assert!(why.contains("was not written"), "{why}");
 }
 
+/// The keyring locks right after the new passphrase was saved, or before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_passphrase_that_is_lost_is_told() {
+    for (had_one, locks_before, lost) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let world = World::fresh().await;
+        let session = world.session("web", |_| {});
+        let old = generate_passphrase();
+        if had_one {
+            world.save(&session, KEY_PASSPHRASE, &old);
+        }
+        std::fs::write(world.ssh_dir(), "not a directory").unwrap();
+        let keyring = Arc::clone(&world.keyring);
+        let lock = move || keyring.refuse_writes(Some("it is locked"));
+        if locks_before {
+            lock();
+        } else {
+            // The entry from before is looked up, then the new one.
+            let keyring = Arc::clone(&world.keyring);
+            world
+                .keyring
+                .after_next_find(move || keyring.after_next_find(lock));
+        }
+        let setup = world.setup(&session);
+        let why = chosen(setup.start(new_key(Protection::Generated)).await);
+        let failed = match locks_before {
+            true => "Could not save the passphrase",
+            false => "was not written",
+        };
+        assert!(why.contains(failed), "{why}");
+        assert_eq!(why.contains("could not be put back"), lost, "{why}");
+        assert_eq!(world.saved(&session) == Some(old), had_one && !lost);
+    }
+}
+
 /// Without an entry from before, none is left.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failure_before_the_file_leaves_no_new_entry() {

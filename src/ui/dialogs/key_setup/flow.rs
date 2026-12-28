@@ -486,13 +486,21 @@ impl Setup {
             Some(Err(why)) => return Outcome::NotSwitched(why),
             None => return Outcome::NotSwitched("The passphrase could not be checked.".into()),
         };
-        let outcome = self.switch_row(ready.key.path);
-        if outcome == Outcome::Switched {
-            saved.keep();
-        } else {
-            on_runtime_pool(move || drop(saved)).await;
+        match self.switch_row(ready.key.path) {
+            Outcome::Switched => {
+                saved.keep();
+                Outcome::Switched
+            }
+            Outcome::NotSwitched(why) => {
+                let reason = why.clone();
+                let undone = on_runtime_pool(move || saved.undo(&reason)).await;
+                Outcome::NotSwitched(undone.unwrap_or(why))
+            }
+            outcome => {
+                on_runtime_pool(move || drop(saved)).await;
+                outcome
+            }
         }
-        outcome
     }
 
     fn switch_row(&self, path: String) -> Outcome {
@@ -685,8 +693,13 @@ impl Work {
 
         self.enter(Step::SaveKey);
         let saved = self.settle(passphrase.as_ref(), save)?;
-        let file = keys::write(&self.ssh_dir, &self.account, &key)
-            .map_err(|err| Stopped::because(format!("The key file was not written: {err}.")))?;
+        let file = match keys::write(&self.ssh_dir, &self.account, &key) {
+            Ok(file) => file,
+            Err(err) => {
+                let why = format!("The key file was not written: {err}.");
+                return Err(Stopped::Failed(saved.undo(&why)));
+            }
+        };
         saved.keep();
         let path = collapse_tilde(&file, self.home.as_deref());
         tracing::info!(session = self.session_id, path = %path, "key file written");

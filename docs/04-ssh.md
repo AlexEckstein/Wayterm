@@ -638,7 +638,8 @@ username or jump host changed, the jump host's own address included, is not
 switched, and the dialog says so.
 Before the switch the key's passphrase is saved and looked up once more,
 since a setup of the same session in another window may have saved its own.
-That one comes back when the row is not switched after all. A failure
+That one comes back when the row is not switched after all, and the dialog
+says so if it cannot (doc 05 §Key passphrases). A failure
 shows the reason, with **Verify again**, and changes nothing; the key files,
 the saved passphrase and a line already added on the server stay
 for the next try. When the server refused the key, a hint names the usual

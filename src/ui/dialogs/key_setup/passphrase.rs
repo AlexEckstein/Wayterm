@@ -123,7 +123,7 @@ impl Passphrases {
     /// Make sure that a connect gets `passphrase`: save it if `save`, then
     /// look it up as a connect does. One that is not saved must leave the
     /// connect to ask. What was saved before comes back when the
-    /// [`SavedPassphrase`] is dropped, and at once on an error.
+    /// [`SavedPassphrase`] is undone or dropped, and at once on an error.
     pub(super) fn settle(
         &self,
         passphrase: &Secret,
@@ -131,36 +131,34 @@ impl Passphrases {
     ) -> Result<SavedPassphrase, String> {
         let passphrase = stored(passphrase);
         let saved = if save {
-            self.save(&passphrase)
-                .map_err(|err| format!("Could not save the passphrase: {err}"))?
+            self.save(&passphrase)?
         } else {
             SavedPassphrase::default()
         };
-        match self.lookup_for(&self.session_id, &self.session_name) {
-            Some(found) if found == passphrase => Ok(saved),
-            None if !save => Ok(saved),
-            None => Err(
+        let why = match self.lookup_for(&self.session_id, &self.session_name) {
+            Some(found) if found == passphrase => return Ok(saved),
+            None if !save => return Ok(saved),
+            None => {
                 "The passphrase was saved, but looking it up again finds nothing. \
                  A connect could not open the key."
-                    .into(),
-            ),
-            Some(_) if save => Err(
+            }
+            Some(_) if save => {
                 "The passphrase was saved, but looking it up again finds another one. \
                  A connect could not open the key."
-                    .into(),
-            ),
-            Some(_) => Err(
+            }
+            Some(_) => {
                 "Another passphrase is already saved for this session, in the keyring or \
                  Bitwarden, and a connect would use that one. Save this one to the keyring, \
                  or make a key without a passphrase."
-                    .into(),
-            ),
-        }
+            }
+        };
+        Err(saved.undo(why))
     }
 
-    fn save(&self, passphrase: &Stored) -> Result<SavedPassphrase, CredentialError> {
+    fn save(&self, passphrase: &Stored) -> Result<SavedPassphrase, String> {
+        let failed = |err: CredentialError| format!("Could not save the passphrase: {err}.");
         let keyring = self.keyring();
-        let previous = keyring.own_secret(KEY_PASSPHRASE)?;
+        let previous = keyring.own_secret(KEY_PASSPHRASE).map_err(failed)?;
         // Before the store: a failed one may have written something.
         let change = Change {
             keyring,
@@ -168,13 +166,16 @@ impl Passphrases {
             previous,
         };
         let saved = SavedPassphrase(Some(change));
-        self.keyring().store(
+        let stored = self.keyring().store(
             &self.session_id,
             &self.session_name,
             KEY_PASSPHRASE,
             passphrase,
-        )?;
-        Ok(saved)
+        );
+        match stored {
+            Ok(()) => Ok(saved),
+            Err(err) => Err(saved.undo(&failed(err))),
+        }
     }
 }
 
@@ -188,23 +189,42 @@ struct Change {
     previous: Option<Stored>,
 }
 
+impl Change {
+    /// Why the passphrase from before is lost, if it is.
+    fn undo(&self) -> Option<CredentialError> {
+        let previous = self.previous.as_ref();
+        let undone = self
+            .keyring
+            .undo_store(KEY_PASSPHRASE, &self.saved, previous);
+        let err = undone.err()?;
+        tracing::warn!(error = %err, "the passphrase saved before was not put back");
+        let left = self.keyring.own_secret(KEY_PASSPHRASE).ok().flatten();
+        (previous.is_some() && left.as_ref() != previous).then_some(err)
+    }
+}
+
 impl SavedPassphrase {
     pub(super) fn keep(mut self) {
         self.0 = None;
+    }
+
+    /// Put back what was saved before. Returns `why`, the reason to, and
+    /// that the earlier passphrase is lost if it is.
+    pub(super) fn undo(mut self, why: &str) -> String {
+        match self.0.take().and_then(|change| change.undo()) {
+            None => why.to_string(),
+            Some(err) => format!(
+                "{why} The passphrase that was saved for this session before could not be put \
+                 back in the keyring: {err}. A key that it opens may stay locked."
+            ),
+        }
     }
 }
 
 impl Drop for SavedPassphrase {
     fn drop(&mut self) {
-        let Some(change) = self.0.take() else {
-            return;
-        };
-        let undone =
-            change
-                .keyring
-                .undo_store(KEY_PASSPHRASE, &change.saved, change.previous.as_ref());
-        if let Err(err) = undone {
-            tracing::warn!(error = %err, "the passphrase saved before was not put back");
+        if let Some(change) = self.0.take() {
+            change.undo();
         }
     }
 }

@@ -219,7 +219,9 @@ finds the same passphrase, or nothing if it was not to be saved: no key
 reaches a server that the session could not unlock, whether for a failed
 save or because another source answers first. When the setup ends before the
 key file is written, the session's own entry is put back as it was
-(`KeyringSource::undo_store`); another tool's item is never touched.
+(`KeyringSource::undo_store`); another tool's item is never touched. If that
+fails and the earlier passphrase is lost, the reason the dialog gives says
+so; when the window was closed meanwhile, only the log does.
 
 A key that another session already uses comes with a passphrase saved under
 that session's id. The setup copies it to this session's entry without
