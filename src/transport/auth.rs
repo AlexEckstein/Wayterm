@@ -68,7 +68,7 @@ pub struct AuthConfig<'a> {
     pub try_agent: bool,
     pub try_password: bool,
     pub try_keyboard_interactive: bool,
-    /// Answers the server's rounds, and the one wrong-password re-prompt.
+    /// Answers the server's rounds, and the wrong-password re-prompt.
     pub challenge_responder: Option<ChallengeResponder>,
 }
 
@@ -130,7 +130,9 @@ pub async fn authenticate_chain(
     let mut password = None;
     if config.try_password {
         let mut session = SessionPassword::new(config);
-        match session.authenticate(handle, username, &mut unused).await {
+        let asks_next = config.try_keyboard_interactive && config.challenge_responder.is_some();
+        let signed_in = session.authenticate(handle, username, &mut unused, asks_next);
+        match signed_in.await {
             Ok(Step::Accepted) => return Ok(AuthOutcome::Success),
             Ok(Step::Cancelled) => return Ok(AuthOutcome::Cancelled),
             Err(reason) => last_reason = format!("password: {reason}"),
@@ -154,6 +156,13 @@ pub async fn authenticate_chain(
                 Ok(Step::Cancelled) => return Ok(AuthOutcome::Cancelled),
                 Err(reason) => last_reason = format!("keyboard-interactive: {reason}"),
             }
+            if let Some(session) = password.as_mut().filter(|p| p.retry_due()) {
+                match session.retry(handle, username).await {
+                    Ok(Step::Accepted) => return Ok(AuthOutcome::Success),
+                    Ok(Step::Cancelled) => return Ok(AuthOutcome::Cancelled),
+                    Err(reason) => last_reason = format!("password: {reason}"),
+                }
+            }
         }
         (true, None) => {
             unused.push(AuthMethodKind::KeyboardInteractive);
@@ -164,6 +173,9 @@ pub async fn authenticate_chain(
 
     if last_reason.is_empty() {
         last_reason = "no authentication methods available".into();
+    }
+    if let Some(password) = &password {
+        last_reason.push_str(password.lockout_note());
     }
     Ok(AuthOutcome::Failed {
         reason: last_reason,

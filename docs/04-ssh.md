@@ -465,11 +465,19 @@ Then:
 3. **The prompt**, only when no key was accepted and the server takes a
    password. Cancelling it cancels the connect.
 
-The password goes to the `password` method if the server offers it. A
-rejected one is re-prompted **once** ("Password (retry): "); one the server
-accepts as the first of several factors is not. Keyboard-interactive runs
-last, if offered, and the password answers its first round when all of
-this holds:
+The password goes to the `password` method if the server offers it. When it
+is rejected, the user gets **one** more try, since many servers lock an
+account after a few wrong passwords (`pam_faillock`: three by default). It
+is the server's own prompt when keyboard-interactive is offered, else a
+re-prompt ("Password (retry): "). The re-prompt also comes when
+keyboard-interactive fails without having asked anything, as OpenSSH's does
+without PAM, if the server still takes a password. A password the server
+accepts as the first of several factors is not asked for again. When more
+than one was rejected, the failure reason ends with a note that the server
+may refuse even the right one for a while.
+
+Keyboard-interactive runs last, if offered, and the password answers its
+first round when all of this holds:
 
 - the password has not been sent yet: one the `password` method took or
   rejected is never sent again;
@@ -818,6 +826,12 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   connect time.
 - A password session that has a saved password offers no key, so a server
   that wants a key **and** a password refuses it.
+- After a rejected password, a server's own prompt replaces Wayterm's
+  re-prompt whatever it asks for: where it wants only a code, a wrong saved
+  password cannot be corrected during the connect, only in Settings. Nor
+  does that prompt say that the saved password was the wrong one.
+- One sign-in sends up to two wrong passwords, and a server counts them
+  across connects, so a second failed one may still lock the account.
 - The password prompt is recognised by its English wording; a localised
   one goes to the challenge dialog.
 - RSA over SHA-1 (`ssh-rsa`) is neither made nor accepted, and there is no
