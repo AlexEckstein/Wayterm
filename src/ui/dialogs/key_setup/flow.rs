@@ -453,7 +453,8 @@ impl Setup {
 
     /// Point the row, as it is now, at the key, if a connect finds the
     /// passphrase of just this key: another window's setup of the same
-    /// session may have saved its own since.
+    /// session may have saved its own since. That one stays, or comes back,
+    /// when the row is not switched.
     async fn switch(&self) -> Outcome {
         if self.cancelled() {
             return Outcome::Cancelled;
@@ -462,47 +463,62 @@ impl Setup {
         let Some(ready) = self.ready.borrow().clone() else {
             return Outcome::Choose(None);
         };
-        if let Some(passphrase) = ready.passphrase {
-            let passphrases = self.work.passphrases.clone();
-            let settle = move || {
-                let saved = passphrases.settle(&passphrase, ready.save)?;
-                saved.keep();
-                Ok(())
-            };
-            let settled = on_runtime_pool(settle).await;
-            if let Err(why) =
-                settled.unwrap_or_else(|| Err("The passphrase could not be checked.".into()))
-            {
-                return Outcome::NotSwitched(why);
-            }
-            if self.cancelled() {
-                return Outcome::Cancelled;
-            }
+        if let Err(why) = self.row_to_switch() {
+            return Outcome::NotSwitched(why);
         }
-        let path = ready.key.path;
-        let mut row = match self.store.get_session(self.session.id) {
-            Ok(row) => row,
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                return Outcome::NotSwitched("The session was deleted in the meantime.".into());
-            }
-            Err(err) => {
-                return Outcome::NotSwitched(format!("The session could not be read: {err}."));
-            }
+        let Some(passphrase) = ready.passphrase else {
+            return self.switch_row(ready.key.path);
         };
-        if Account::from_session(&row, &collect_peer_sessions(&self.store)).as_ref()
-            != Some(&self.account)
-            || row.jump_session_id != self.session.jump_session_id
-        {
-            return Outcome::NotSwitched(
-                "Its host, port, username or jump host changed in the meantime.".into(),
-            );
+        let passphrases = self.work.passphrases.clone();
+        let settled = on_runtime_pool(move || passphrases.settle(&passphrase, ready.save)).await;
+        let saved = match settled {
+            Some(Ok(saved)) => saved,
+            Some(Err(why)) => return Outcome::NotSwitched(why),
+            None => return Outcome::NotSwitched("The passphrase could not be checked.".into()),
+        };
+        let outcome = self.switch_row(ready.key.path);
+        if outcome == Outcome::Switched {
+            saved.keep();
+        } else {
+            on_runtime_pool(move || drop(saved)).await;
         }
+        outcome
+    }
+
+    fn switch_row(&self, path: String) -> Outcome {
+        if self.cancelled() {
+            return Outcome::Cancelled;
+        }
+        let mut row = match self.row_to_switch() {
+            Ok(row) => row,
+            Err(why) => return Outcome::NotSwitched(why),
+        };
         row.auth_method = Some(AuthMethod::Key);
         row.key_path = Some(path);
         match self.store.update_session(&row) {
             Ok(()) => Outcome::Switched,
             Err(err) => Outcome::NotSwitched(format!("The session could not be saved: {err}.")),
         }
+    }
+
+    /// The row as it is now, if it is still the account of this setup.
+    fn row_to_switch(&self) -> Result<SessionConfig, String> {
+        let row = self
+            .store
+            .get_session(self.session.id)
+            .map_err(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    "The session was deleted in the meantime.".to_string()
+                }
+                err => format!("The session could not be read: {err}."),
+            })?;
+        let account = Account::from_session(&row, &collect_peer_sessions(&self.store));
+        if account.as_ref() != Some(&self.account)
+            || row.jump_session_id != self.session.jump_session_id
+        {
+            return Err("Its host, port, username or jump host changed in the meantime.".into());
+        }
+        Ok(row)
     }
 
     /// Whether the keyring still holds the session's password.

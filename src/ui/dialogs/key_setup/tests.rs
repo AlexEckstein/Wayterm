@@ -560,6 +560,40 @@ async fn the_key_that_is_switched_to_has_its_passphrase_saved() {
     assert_eq!(json(&world.row(session.id)), json(&session));
 }
 
+/// The newer window finished after the jump host moved; the older one is
+/// still open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_that_does_not_switch_leaves_the_saved_passphrase() {
+    let world = World::fresh().await;
+    let mut bastion = world.session("bastion", |_| {});
+    let session = world.session("web", |s| s.jump_session_id = Some(bastion.id));
+    let old = world.setup(&session);
+    old.start(by_hand(new_key(Protection::Generated))).await;
+    bastion.host = Some("localhost".into());
+    world.store.update_session(&bastion).unwrap();
+    let new = world.setup(&session);
+    new.start(by_hand(new_key(Protection::Generated))).await;
+    assert_eq!(new.switch_unproven().await, Outcome::SwitchedUnproven);
+    let (saved, row) = (world.saved(&session), world.row(session.id));
+
+    let outcome = old.switch_unproven().await;
+    assert!(matches!(outcome, Outcome::NotSwitched(_)), "{outcome:?}");
+    assert_eq!(world.saved(&session), saved);
+    assert_eq!(json(&world.row(session.id)), json(&row));
+
+    // Stopped after its own passphrase was saved, it puts the other back.
+    let session = world.session("db", |s| s.username = Some("db".into()));
+    let (first, second) = (world.setup(&session), world.setup(&session));
+    first.start(by_hand(new_key(Protection::Generated))).await;
+    second.start(by_hand(new_key(Protection::Generated))).await;
+    let saved = world.saved(&session);
+    let cancel = first.cancel_token();
+    world.keyring.after_next_find(move || cancel.cancel());
+    assert_eq!(first.switch_unproven().await, Outcome::Cancelled);
+    assert_eq!(world.saved(&session), saved);
+    assert_eq!(json(&world.row(session.id)), json(&session));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn another_sessions_key_comes_with_its_saved_passphrase() {
     let world = World::fresh().await;

@@ -627,9 +627,10 @@ in it changes. A row that was deleted meanwhile, or whose host, port,
 username or jump host changed, the jump host's own address included, is not
 switched, and the dialog says so.
 Before the switch the key's passphrase is saved and looked up once more,
-since a setup of the same session in another window may have saved its own. A
-failure shows the reason, with **Verify again**, and changes nothing; the
-key files, the saved passphrase and a line already added on the server stay
+since a setup of the same session in another window may have saved its own.
+That one comes back when the row is not switched after all. A failure
+shows the reason, with **Verify again**, and changes nothing; the key files,
+the saved passphrase and a line already added on the server stay
 for the next try. When the server refused the key, a hint names the usual
 causes: a home directory that others may write to, or another key file. A
 server that may only take RSA keys with SHA-1 signatures is named as such
