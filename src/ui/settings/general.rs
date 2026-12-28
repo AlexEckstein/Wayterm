@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn backend_choice_round_trips_and_applies() {
         // `apply` also installs the reconnect settings.
-        let _guard = resilience::tests::fresh();
+        let _guard = resilience::tests::take_turn();
         let store = SessionStore::in_memory().unwrap();
         assert_eq!(backend(&store), BackendKind::Vte);
 
