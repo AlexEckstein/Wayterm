@@ -19,10 +19,10 @@ fn first_selectable(widget: &gtk4::Widget) -> Option<gtk4::Label> {
     None
 }
 
-/// The dialog `show` runs opens with its `button` focused and none of its
-/// text selected, though the text can be. Closes the dialog and returns
-/// what `show` made of that.
-pub(in crate::ui) fn opens_on_button<T>(button: &str, show: impl FnOnce() -> T) -> T {
+/// The dialog `show` runs opens with none of its selectable text selected
+/// and the focus on that text, so that Space answers nothing; Enter presses
+/// `default`. Closes the dialog and returns what `show` made of that.
+pub(in crate::ui) fn opens_unselected<T>(default: &str, show: impl FnOnce() -> T) -> T {
     let seen = Rc::new(RefCell::new(None));
     let result = seen.clone();
     // Asserting in the callback would abort instead of failing the test.
@@ -30,22 +30,27 @@ pub(in crate::ui) fn opens_on_button<T>(button: &str, show: impl FnOnce() -> T) 
         let Some(dialog) = top_level_parent().filter(|w| w.is_modal() && w.is_mapped()) else {
             return glib::ControlFlow::Continue;
         };
-        let focused = gtk4::prelude::GtkWindowExt::focus(&dialog)
+        let text = first_selectable(dialog.upcast_ref());
+        let on_text =
+            gtk4::prelude::GtkWindowExt::focus(&dialog) == text.clone().map(|text| text.upcast());
+        let selection = text.map(|text| text.selection_bounds());
+        let enter = dialog
+            .default_widget()
             .and_downcast::<gtk4::Button>()
             .and_then(|button| button.label());
-        let selection = first_selectable(dialog.upcast_ref()).map(|text| text.selection_bounds());
-        *result.borrow_mut() = Some((focused, selection));
+        *result.borrow_mut() = Some((selection, on_text, enter));
         dialog.close();
         glib::ControlFlow::Break
     });
     let answer = show();
-    let (focused, selection) = seen.take().expect("the dialog was shown");
+    let (selection, on_text, enter) = seen.take().expect("the dialog was shown");
     assert_eq!(selection, Some(None), "selectable text, none selected");
-    assert_eq!(focused.as_deref(), Some(button));
+    assert!(on_text, "the focus is on the text, not on a button");
+    assert_eq!(enter.as_deref(), Some(default));
     answer
 }
 
-pub(in crate::ui) fn the_prompts_open_on_their_default_button() {
+pub(in crate::ui) fn the_prompts_open_with_no_text_selected() {
     let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
     let facts = HostKeyFacts {
         host: "bastion.example.com".into(),
@@ -53,8 +58,8 @@ pub(in crate::ui) fn the_prompts_open_on_their_default_button() {
         key_type: "ssh-ed25519".into(),
         fingerprint_sha256: "SHA256:AnOThErFpRiNtExAMPLE0123456789=".into(),
     };
-    let changed = opens_on_button("Deny", || prompt_changed(&facts));
+    let changed = opens_unselected("Deny", || prompt_changed(&facts));
     assert_eq!(changed, HostKeyDecision::Reject);
-    let unknown = opens_on_button("Accept", || prompt_unknown(&facts));
+    let unknown = opens_unselected("Accept", || prompt_unknown(&facts));
     assert_eq!(unknown, HostKeyDecision::Reject);
 }

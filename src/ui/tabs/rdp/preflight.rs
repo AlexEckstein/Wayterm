@@ -14,7 +14,7 @@ use crate::rdp::{MIN_FREERDP_MAJOR, RdpSpec, is_supported_version, probe_binary}
 use crate::store::SessionStore;
 use crate::store::model::SessionConfig;
 use crate::ui::dialogs::auth::top_level_parent;
-use crate::ui::widgets::{Modal, button_row, set_margins, wrapped_label};
+use crate::ui::widgets::{Modal, button_row, focus_unselected, set_margins, wrapped_label};
 
 /// `RdpSpec` for the session row with `cert_arg` attached (the resolved
 /// `/cert:fingerprint:…` token, if any).
@@ -155,7 +155,7 @@ pub fn changed_cert_decision(host: &str, port: u16, stored: &str, seen: &str) ->
 const CERT_TITLE: &str = "RDP certificate verification";
 
 /// Lay out a certificate modal: fixed width, selectable body text, then
-/// `buttons` right-aligned, the default one focused.
+/// `buttons` right-aligned.
 fn fill_cert_modal<T: 'static>(
     modal: &Modal<T>,
     width: i32,
@@ -171,7 +171,7 @@ fn fill_cert_modal<T: 'static>(
     vbox.append(&body);
     vbox.append(&button_row(buttons));
     modal.window.set_child(Some(&vbox));
-    modal.focus_default();
+    focus_unselected(&body);
 }
 
 /// The stored fingerprint for `(host, port)`, via a throwaway store handle

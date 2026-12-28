@@ -103,6 +103,14 @@ pub fn error_label() -> gtk4::Label {
     label
 }
 
+/// Focus `text`, a selectable label in a window, with nothing selected: a
+/// label that gets the focus by itself selects all its text. For prompts
+/// that may open while the user types: on a button, Space would answer.
+pub fn focus_unselected(text: &gtk4::Label) {
+    text.grab_focus();
+    text.select_region(0, 0);
+}
+
 /// `buttons` in a right-aligned row, in the given order.
 pub fn button_row(buttons: &[&gtk4::Button]) -> gtk4::Box {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
@@ -159,14 +167,6 @@ impl<T: 'static> Modal<T> {
             window.close();
         });
         button
-    }
-
-    /// Focus the default button, once the content is set. Otherwise a
-    /// selectable label above it takes the focus and selects all its text.
-    pub fn focus_default(&self) {
-        if let Some(button) = self.window.default_widget() {
-            button.grab_focus();
-        }
     }
 
     /// Present the window and run a nested main loop until it closes, so
