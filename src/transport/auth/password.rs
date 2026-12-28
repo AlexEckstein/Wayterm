@@ -262,11 +262,17 @@ impl<'a> SessionPassword<'a> {
             && self.offers(MethodKind::Password)
     }
 
+    /// Whether the server took what the user typed at the re-prompt.
+    pub fn corrected(&self) -> bool {
+        self.correction.is_some()
+    }
+
     pub async fn retry(
         &mut self,
         handle: &mut Handle<AppClientHandler>,
         username: &str,
     ) -> Result<Step, String> {
+        self.retry_deferred = false;
         let Some(responder) = self.responder else {
             return Err("rejected, no re-prompt available".into());
         };

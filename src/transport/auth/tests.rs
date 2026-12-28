@@ -90,6 +90,8 @@ struct Script {
     instructions: &'static str,
     /// Without any, keyboard-interactive fails before it asks.
     rounds: Vec<Round>,
+    /// It also does until the password was accepted.
+    asks_after_password: bool,
     /// Ask again within the exchange instead of failing it.
     repeats_round: bool,
 }
@@ -185,7 +187,8 @@ impl server::Handler for Server {
     ) -> Result<Auth, Self::Error> {
         let Some(response) = response else {
             self.round = 0;
-            return Ok(match self.script.rounds.is_empty() {
+            let too_early = self.script.asks_after_password && self.offers.contains(&PASSWORD);
+            return Ok(match self.script.rounds.is_empty() || too_early {
                 true => self.reject(KBD),
                 false => self.round(),
             });
@@ -509,6 +512,41 @@ async fn a_server_that_offers_to_ask_but_does_not_leaves_the_retry() {
     let (result, log, _) = run("right", true).await;
     failure(result);
     assert_eq!(log, ["password stale"], "it takes no other password");
+}
+
+#[tokio::test]
+async fn a_password_corrected_at_the_retry_is_followed_by_the_second_factor() {
+    for (code, saved) in [("123456", "right"), ("000000", "stale")] {
+        let fake = keyring_with(b"stale");
+        let (result, log) = Attempt {
+            script: Script {
+                offers: vec![PASSWORD, KBD],
+                password: "right",
+                then: Some(KBD),
+                rounds: vec![ask("Code: ", "123456")],
+                asks_after_password: true,
+                ..Script::default()
+            },
+            sources: vec![Box::new(keyring(&fake))],
+            dialogs: vec![Some("right"), Some(code)],
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        assert_eq!(result.is_ok(), saved == "right");
+        let sent = format!("kbd [{code}]");
+        assert_eq!(
+            log,
+            [
+                "password stale",
+                "own dialog Password (retry):",
+                "password right",
+                "dialog Code:",
+                &sent
+            ]
+        );
+        assert_eq!(saved_in(&fake).as_deref(), Some(saved));
+    }
 }
 
 #[tokio::test]

@@ -474,7 +474,9 @@ keyboard-interactive fails without having asked anything, as OpenSSH's does
 without PAM, if the server still takes a password. A password the server
 accepts as the first of several factors is not asked for again. When more
 than one was rejected, the failure reason ends with a note that the server
-may refuse even the right one for a while.
+may refuse even the right one for a while. When the server takes the
+re-prompt's password as the first of several factors, keyboard-interactive
+runs once more.
 
 Keyboard-interactive runs last, if offered, and the password answers its
 first round when all of this holds:
@@ -833,8 +835,9 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   re-prompt whatever it asks for: where it wants only a code, a wrong saved
   password cannot be corrected during the connect, only in Settings. Nor
   does that prompt say that the saved password was the wrong one.
-- One sign-in sends up to two wrong passwords, and a server counts them
-  across connects, so a second failed one may still lock the account.
+- Wayterm gives one more try after a wrong password, but a server may repeat
+  its own prompt and so take more. It also counts across connects, so a
+  second failed sign-in may still lock the account.
 - The password prompt is recognised by its English wording; a localised
   one goes to the challenge dialog.
 - RSA over SHA-1 (`ssh-rsa`) is neither made nor accepted, and there is no

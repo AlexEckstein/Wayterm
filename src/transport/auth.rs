@@ -148,7 +148,7 @@ pub async fn authenticate_chain(
 
     match (config.try_keyboard_interactive, &config.challenge_responder) {
         (true, Some(_)) if !kbd_offered => {}
-        (true, Some(responder)) => {
+        (true, Some(responder)) => loop {
             match try_keyboard_interactive_auth(handle, username, responder, password.as_mut())
                 .await
             {
@@ -156,14 +156,19 @@ pub async fn authenticate_chain(
                 Ok(Step::Cancelled) => return Ok(AuthOutcome::Cancelled),
                 Err(reason) => last_reason = format!("keyboard-interactive: {reason}"),
             }
-            if let Some(session) = password.as_mut().filter(|p| p.retry_due()) {
-                match session.retry(handle, username).await {
-                    Ok(Step::Accepted) => return Ok(AuthOutcome::Success),
-                    Ok(Step::Cancelled) => return Ok(AuthOutcome::Cancelled),
-                    Err(reason) => last_reason = format!("password: {reason}"),
-                }
+            let Some(session) = password.as_mut().filter(|p| p.retry_due()) else {
+                break;
+            };
+            match session.retry(handle, username).await {
+                Ok(Step::Accepted) => return Ok(AuthOutcome::Success),
+                Ok(Step::Cancelled) => return Ok(AuthOutcome::Cancelled),
+                Err(reason) => last_reason = format!("password: {reason}"),
             }
-        }
+            // The right password may have been the first of several factors.
+            if !(session.corrected() && session.offers(MethodKind::KeyboardInteractive)) {
+                break;
+            }
+        },
         (true, None) => {
             unused.push(AuthMethodKind::KeyboardInteractive);
             last_reason = "keyboard-interactive: no challenge responder configured".into();
