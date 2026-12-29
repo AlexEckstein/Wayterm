@@ -10,6 +10,7 @@
 //! initializes GTK.
 
 use gtk4::gdk;
+use gtk4::glib::translate::FromGlib;
 
 use wayterm::hotkeys::{
     ActionContext, ActionRegistry, ConflictPolicy, DEFAULT_ACTIONS, HotkeyEngine, KeyChord,
@@ -204,6 +205,25 @@ fn capture_round_trips_through_the_accel_parser() {
             "{rendered} must stay bindable"
         );
     }
+}
+
+/// A key with no name a binding can have is refused, with the reason.
+#[test]
+fn a_key_that_cannot_be_bound_is_refused_with_the_reason() {
+    let refused = |keyval| {
+        // SAFETY: every u32 is a keyval.
+        let key = unsafe { gdk::Key::from_glib(keyval) };
+        SettingsView::chord_to_bind(KeyChord::new(key, gdk::ModifierType::empty()))
+    };
+    // The keysym of a character, which GDK names "U+263A"; and no keysym.
+    assert_eq!(
+        refused(0x0100_263A),
+        Err("U+263A cannot be used as a shortcut.".to_string())
+    );
+    assert_eq!(
+        refused(0),
+        Err("That key cannot be used as a shortcut.".to_string())
+    );
 }
 
 #[test]

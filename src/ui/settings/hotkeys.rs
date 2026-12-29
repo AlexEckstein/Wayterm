@@ -15,9 +15,11 @@ use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 use thiserror::Error;
 
-use crate::hotkeys::{Action, ActionContext, ConflictPolicy, HotkeyEngine, KeyChord, RebindError};
+use crate::hotkeys::{
+    Action, ActionContext, ConflictPolicy, HotkeyEngine, KeyChord, RebindError, ui_key_is_bindable,
+};
 use crate::store::SessionStore;
-use crate::ui::widgets::{confirm, set_margins};
+use crate::ui::widgets::{confirm, set_margins, window_of};
 
 // ---------------------------------------------------------------------------
 // Display-free data layer
@@ -92,6 +94,15 @@ impl SettingsView {
     /// A captured chord in UI format; `None` if GDK cannot name the key.
     pub fn capture_label(chord: KeyChord) -> Option<String> {
         chord.to_ui_key()
+    }
+
+    /// The chord to bind for a captured one, or why it cannot be bound.
+    pub fn chord_to_bind(chord: KeyChord) -> Result<String, String> {
+        match Self::capture_label(chord) {
+            Some(key) if ui_key_is_bindable(&key) => Ok(key),
+            Some(key) => Err(format!("{key} cannot be used as a shortcut.")),
+            None => Err("That key cannot be used as a shortcut.".to_string()),
+        }
     }
 
     /// Escape cancels capture.
@@ -321,6 +332,7 @@ fn open_capture_dialog(
     let prompt = gtk4::Label::new(Some(&format!(
         "Press the new shortcut for '{display_name}'.\nEsc cancels."
     )));
+    prompt.set_wrap(true);
     set_margins(&prompt, 18);
     dialog.set_child(Some(&prompt));
 
@@ -346,13 +358,14 @@ fn open_capture_dialog(
                 // Still waiting for the non-modifier half of the chord.
                 return glib::Propagation::Stop;
             }
-            let chord = KeyChord::new(key, modifier_state);
-            let Some(new_key) = SettingsView::capture_label(chord) else {
-                tracing::info!("captured a key GDK cannot name; ignoring it");
-                return glib::Propagation::Stop;
-            };
-            dialog.close();
-            handle_captured_key(&action_id, &new_key, &list_box, &state);
+            match SettingsView::chord_to_bind(KeyChord::new(key, modifier_state)) {
+                Ok(new_key) => {
+                    dialog.close();
+                    handle_captured_key(&action_id, &new_key, &list_box, &state);
+                }
+                // The window stays, for another chord or Escape.
+                Err(why) => prompt.set_text(&format!("{why}\nPress another one. Esc cancels.")),
+            }
             glib::Propagation::Stop
         });
     }
@@ -392,9 +405,7 @@ fn apply_asking(
     + 'static,
 ) {
     let losers = SettingsView::conflicts(&state.engine.borrow(), action_id, new_key);
-    let parent = list_box
-        .root()
-        .and_then(|root| root.downcast::<gtk4::Window>().ok());
+    let parent = window_of(list_box);
     let prompt = SettingsView::override_prompt(new_key, &losers);
 
     let (action_id, new_key) = (action_id.to_string(), new_key.to_string());
@@ -403,14 +414,17 @@ fn apply_asking(
         // Bound first: a `match` on the call would hold the engine
         // borrowed through its arms, and the refresh reads it.
         let result = apply(&mut state.engine.borrow_mut(), &state.store, policy);
-        match result {
-            Ok(_) => refresh_list(&list_box, &state),
-            Err(err) => tracing::warn!(
+        // Also after a failure: a chord that could not be saved is in
+        // effect all the same.
+        refresh_list(&list_box, &state);
+        if let Err(err) = result {
+            tracing::warn!(
                 action = %action_id,
                 chord = %new_key,
                 error = %err,
                 "failed to change a hotkey"
-            ),
+            );
+            report_failure(window_of(&list_box).as_ref(), &err);
         }
     };
     if losers.is_empty() {
@@ -424,6 +438,23 @@ fn apply_asking(
         "Override",
         move || run(ConflictPolicy::Override),
     );
+}
+
+/// Tell the user that a change did not go through.
+fn report_failure(parent: Option<&gtk4::Window>, err: &SettingsError) {
+    let (message, detail) = match err {
+        SettingsError::Db(err) => (
+            "The shortcut could not be saved",
+            format!("It is in effect now, but may be gone after a restart: {err}"),
+        ),
+        SettingsError::Rebind(err) => ("The shortcut could not be changed", err.to_string()),
+    };
+    gtk4::AlertDialog::builder()
+        .message(message)
+        .detail(detail)
+        .modal(true)
+        .build()
+        .show(parent);
 }
 
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
@@ -514,15 +545,17 @@ pub(in crate::ui) mod gtk_tests {
 
     /// Give a key press to the handlers on `window` until one takes it.
     fn press(window: &gtk4::Window, key: gdk::Key, modifiers: gdk::ModifierType) {
+        press_keyval(window, key.into_glib(), modifiers);
+    }
+
+    fn press_keyval(window: &gtk4::Window, keyval: u32, modifiers: gdk::ModifierType) {
         let taken = window
             .observe_controllers()
             .iter::<glib::Object>()
             .flatten()
             .filter_map(|c| c.downcast::<gtk4::EventControllerKey>().ok())
-            .any(|handler| {
-                handler.emit_by_name("key-pressed", &[&key.into_glib(), &0_u32, &modifiers])
-            });
-        assert!(taken, "nothing took {key:?}");
+            .any(|handler| handler.emit_by_name("key-pressed", &[&keyval, &0_u32, &modifiers]));
+        assert!(taken, "nothing took keyval {keyval:#x}");
     }
 
     fn ctrl_shift() -> gdk::ModifierType {
@@ -562,6 +595,57 @@ pub(in crate::ui) mod gtk_tests {
         click(dialog.upcast_ref(), "Override");
         wait_for(|| shown.key_text("New Tab") == "Ctrl+Shift+T");
         assert_eq!(shown.key_text("Copy Selection"), "(unbound)");
+        shown.window.destroy();
+    }
+
+    /// A key that cannot be bound is refused in the capture window, which
+    /// says why and waits for another one.
+    pub(in crate::ui) fn capture_says_why_a_key_cannot_be_used() {
+        let _fatal = FatalWarnings::new();
+        let shown = Shown::new(SessionStore::in_memory().unwrap());
+        shown.click("Copy Selection", "Capture");
+        let dialog = shown.dialog();
+
+        // The keysym of a character, which GDK names "U+263A"; and none.
+        for (keyval, refusal) in [
+            (0x0100_263A, "U+263A cannot be used as a shortcut."),
+            (0, "That key cannot be used as a shortcut."),
+        ] {
+            press_keyval(&dialog, keyval, gdk::ModifierType::empty());
+            assert!(dialog.is_visible(), "still waiting");
+            let said = labels(dialog.upcast_ref()).join(" ");
+            assert!(said.starts_with(refusal), "{said}");
+        }
+
+        press(&dialog, gdk::Key::F9, ctrl_shift());
+        wait_for(|| shown.key_text("Copy Selection") == "Ctrl+Shift+F9");
+        assert!(!dialog.is_visible());
+        shown.window.destroy();
+    }
+
+    /// A chord that cannot be saved is reported; the list shows it, as it
+    /// is in effect all the same.
+    pub(in crate::ui) fn a_failed_save_is_reported() {
+        let _fatal = FatalWarnings::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let shown = Shown::new(SessionStore::open(&path).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON hotkeys \
+                 BEGIN SELECT RAISE(ABORT, 'no room left'); END;",
+            )
+            .unwrap();
+
+        shown.capture("Copy Selection", gdk::Key::F9, ctrl_shift());
+
+        let alert = shown.dialog();
+        let said = labels(alert.upcast_ref()).join(" ");
+        assert!(said.contains("The shortcut could not be saved"), "{said}");
+        assert!(said.contains("no room left"), "{said}");
+        assert_eq!(shown.key_text("Copy Selection"), "Ctrl+Shift+F9");
+        alert.destroy();
         shown.window.destroy();
     }
 

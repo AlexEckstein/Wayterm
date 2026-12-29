@@ -205,9 +205,11 @@ The Keyboard Shortcuts page of the Settings window
 context) with Capture and Reset buttons. Capture opens a small modal that
 records the next chord (Escape cancels; bare modifiers are ignored: the
 modifier and lock keys, `AltGr` and the other level and layout switches,
-Compose, and any key the layout itself calls a modifier).
+Compose, and any key the layout itself calls a modifier). A key or chord
+that cannot be bound is refused in that window, which waits for another.
 Conflicts raise the Override? prompt, from Capture and from Reset; every
-change is saved immediately.
+change is saved immediately, and a failed save is reported: the change is
+in effect, but may be gone after a restart.
 A `ListBox` stands in for a `ColumnView`: the same columns, less machinery
 for 34 rows.
 
