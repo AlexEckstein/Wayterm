@@ -13,7 +13,7 @@ use crate::ui::widgets::{centered_label, set_margins};
 
 /// Make `child` the page's only child, filling it. A terminal it replaces is
 /// no longer the page's: the terminal shortcuts and the macro recorder must
-/// not reach a widget that is gone (doc 11 §Handlers). A connect stores its
+/// not reach a widget that is gone (doc 11 §Dispatch). A connect stores its
 /// new terminal afterwards.
 // used by ui::tabs::vnc and ui::tabs::rdp
 pub(crate) fn set_terminal_area(page: &gtk4::Widget, child: &impl IsA<gtk4::Widget>) {
