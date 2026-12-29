@@ -99,7 +99,8 @@ impl SettingsView {
         key == gdk::Key::Escape
     }
 
-    /// A bare modifier or lock key: capture keeps waiting for the chord.
+    /// A bare modifier, lock, level or layout switch, or Compose key:
+    /// capture keeps waiting for the chord.
     pub fn is_modifier_only(key: gdk::Key) -> bool {
         matches!(
             key,
@@ -117,6 +118,12 @@ impl SettingsView {
                 | gdk::Key::Hyper_R
                 | gdk::Key::Caps_Lock
                 | gdk::Key::Num_Lock
+                | gdk::Key::ISO_Level3_Shift
+                | gdk::Key::ISO_Level5_Shift
+                | gdk::Key::Mode_switch
+                | gdk::Key::ISO_Next_Group
+                | gdk::Key::ISO_Prev_Group
+                | gdk::Key::Multi_key
         )
     }
 
@@ -324,12 +331,18 @@ fn open_capture_dialog(
         let action_id = action_id.to_string();
         let list_box = list_box.clone();
         let state = Rc::clone(state);
-        key_controller.connect_key_pressed(move |_controller, key, _keycode, modifier_state| {
+        key_controller.connect_key_pressed(move |controller, key, _keycode, modifier_state| {
             if SettingsView::is_cancel_key(key) {
                 dialog.close();
                 return glib::Propagation::Stop;
             }
-            if SettingsView::is_modifier_only(key) {
+            // The event knows what the layout makes a modifier, so a key
+            // nobody listed is caught too.
+            let layout_modifier = controller
+                .current_event()
+                .and_then(|event| event.downcast::<gdk::KeyEvent>().ok())
+                .is_some_and(|event| event.is_modifier());
+            if layout_modifier || SettingsView::is_modifier_only(key) {
                 // Still waiting for the non-modifier half of the chord.
                 return glib::Propagation::Stop;
             }
@@ -549,6 +562,86 @@ pub(in crate::ui) mod gtk_tests {
         click(dialog.upcast_ref(), "Override");
         wait_for(|| shown.key_text("New Tab") == "Ctrl+Shift+T");
         assert_eq!(shown.key_text("Copy Selection"), "(unbound)");
+        shown.window.destroy();
+    }
+
+    /// A key the layout makes a modifier, though capture's list does not
+    /// name it: its key event says so, and capture keeps waiting.
+    pub(in crate::ui) fn capture_waits_past_a_modifier_of_the_layout() {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            ConnectionExt, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MappingStatus,
+        };
+        use x11rb::protocol::xtest::ConnectionExt as _;
+
+        let _fatal = FatalWarnings::new();
+        let (conn, screen) = x11rb::connect(None).expect("x11rb connect under xvfb");
+        let root = conn.setup().roots[screen].root;
+        let (first, last) = (conn.setup().min_keycode, conn.setup().max_keycode);
+        let mapping = conn.get_keyboard_mapping(first, last - first + 1);
+        let mapping = mapping.unwrap().reply().unwrap();
+        let width = mapping.keysyms_per_keycode;
+        let mut spare = mapping
+            .keysyms
+            .chunks(usize::from(width))
+            .zip(first..=last)
+            .filter(|(syms, _)| syms.iter().all(|sym| *sym == 0))
+            .map(|(_, code)| code);
+        let (modifier, plain) = (spare.next().unwrap(), spare.next().unwrap());
+        let map = |code, keysym| {
+            let mut syms = vec![0; usize::from(width)];
+            syms[0] = keysym;
+            let cookie = conn.change_keyboard_mapping(1, code, width, &syms);
+            cookie.unwrap().check().unwrap();
+        };
+        let set_modifiers = |codes: &[u8]| {
+            let cookie = conn.set_modifier_mapping(codes).unwrap();
+            assert_eq!(cookie.reply().unwrap().status, MappingStatus::SUCCESS);
+        };
+        // F13 goes into Mod3, the sixth of the eight modifiers; F14 stays
+        // an ordinary key.
+        map(modifier, gdk::Key::F13.into_glib());
+        map(plain, gdk::Key::F14.into_glib());
+        let before = conn.get_modifier_mapping().unwrap().reply().unwrap();
+        let mut codes = before.keycodes.clone();
+        let each = codes.len() / 8;
+        let free = codes[5 * each..6 * each]
+            .iter_mut()
+            .find(|code| **code == 0);
+        *free.expect("room in Mod3") = modifier;
+        set_modifiers(&codes);
+        // Until GTK has seen what our requests did.
+        let display = gdk::Display::default().unwrap();
+        let settle = || {
+            conn.get_input_focus().unwrap().reply().unwrap();
+            display.sync();
+            while glib::MainContext::default().iteration(false) {}
+        };
+
+        let shown = Shown::new(SessionStore::in_memory().unwrap());
+        shown.click("Copy Selection", "Capture");
+        let dialog = shown.dialog();
+        settle();
+        let surface = dialog.surface().unwrap();
+        let surface = surface.downcast::<gdk4_x11::X11Surface>().unwrap();
+        let window = u32::try_from(surface.xid()).unwrap();
+        conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        for code in [modifier, plain] {
+            for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+                let fake = conn.xtest_fake_input(kind, code, 0, root, 0, 0, 0);
+                fake.unwrap().check().unwrap();
+            }
+        }
+        wait_for(|| !dialog.is_visible());
+        assert_eq!(shown.key_text("Copy Selection"), "F14");
+
+        set_modifiers(&before.keycodes);
+        map(modifier, 0);
+        map(plain, 0);
+        settle();
         shown.window.destroy();
     }
 }

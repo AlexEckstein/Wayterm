@@ -229,6 +229,13 @@ fn bare_modifiers_are_not_chords() {
         gdk::Key::Super_L,
         gdk::Key::Super_R,
         gdk::Key::Caps_Lock,
+        // AltGr and the other level and layout switches, and Compose.
+        gdk::Key::ISO_Level3_Shift,
+        gdk::Key::ISO_Level5_Shift,
+        gdk::Key::Mode_switch,
+        gdk::Key::ISO_Next_Group,
+        gdk::Key::ISO_Prev_Group,
+        gdk::Key::Multi_key,
     ] {
         assert!(
             SettingsView::is_modifier_only(key),

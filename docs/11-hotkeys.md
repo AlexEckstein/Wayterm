@@ -203,7 +203,9 @@ goes through these methods, so a change takes effect live.
 The Keyboard Shortcuts page of the Settings window
 (`src/ui/settings/hotkeys.rs`, doc 13) lists every action (name | key |
 context) with Capture and Reset buttons. Capture opens a small modal that
-records the next chord (Escape cancels; bare modifiers are ignored).
+records the next chord (Escape cancels; bare modifiers are ignored: the
+modifier and lock keys, `AltGr` and the other level and layout switches,
+Compose, and any key the layout itself calls a modifier).
 Conflicts raise the Override? prompt, from Capture and from Reset; every
 change is saved immediately.
 A `ListBox` stands in for a `ColumnView`: the same columns, less machinery
