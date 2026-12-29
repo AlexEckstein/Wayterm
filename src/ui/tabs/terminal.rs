@@ -18,8 +18,8 @@ use vte4::prelude::*;
 
 use super::views::{set_terminal_area, show_error_view};
 use super::{
-    RedialReply, SessionTab, TabType, bump_gen, close_tab, current_gen, current_page, key_offer,
-    local, publish_page_state, publish_status, settle_redial, ssh, start_connect, state,
+    RedialReply, SessionTab, TabType, bump_gen, close_tab, current_gen, current_page, filled,
+    key_offer, local, publish_page_state, publish_status, settle_redial, ssh, start_connect, state,
 };
 use crate::macros::InputTap;
 use crate::store::model::SessionConfig;
@@ -264,7 +264,7 @@ fn status_endpoint(session: &SessionConfig, description: &str) -> (String, u16) 
     match TabType::of(&session.session_type) {
         TabType::Local => (description.to_string(), 0),
         _ => (
-            session.host.clone().unwrap_or_default(),
+            filled(&session.host).unwrap_or_default().to_string(),
             session.port.unwrap_or(22),
         ),
     }
@@ -586,6 +586,15 @@ mod tests {
         shell.reported("kitty-shell-cwd://box/tmp");
         shell.reported("/tmp");
         assert_eq!(shell.path().as_deref(), Some("/srv"));
+    }
+
+    #[test]
+    fn status_endpoint_shows_the_host_as_it_is_dialed() {
+        let ssh = SessionConfig {
+            host: Some("  db.example ".into()),
+            ..Default::default()
+        };
+        assert_eq!(status_endpoint(&ssh, "ignored"), ("db.example".into(), 22));
     }
 
     #[test]
