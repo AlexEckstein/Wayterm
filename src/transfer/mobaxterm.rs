@@ -28,7 +28,7 @@ pub fn parse(text: &str) -> Parsed {
             ));
             continue;
         }
-        if !lowered.starts_with("bookmarks") {
+        if !is_bookmarks(&section.name) {
             continue;
         }
         let folder = section
@@ -101,12 +101,23 @@ struct Section {
     entries: Vec<(String, String)>,
 }
 
+fn is_bookmarks(section: &str) -> bool {
+    section.to_ascii_lowercase().starts_with("bookmarks")
+}
+
 /// A minimal ini reader: `[name]` headers, `key=value` lines, `;`/`#`
 /// comments. Lines before the first header are dropped.
+///
+/// A bookmark's value starts with `#`, so in a bookmarks section a line with
+/// `=#` is one even where its name starts like a comment.
 fn sections(text: &str) -> Vec<Section> {
     let mut sections: Vec<Section> = Vec::new();
     for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+        let bookmark = line.contains("=#")
+            && sections
+                .last()
+                .is_some_and(|section| is_bookmarks(&section.name));
+        if line.is_empty() || !bookmark && (line.starts_with(';') || line.starts_with('#')) {
             continue;
         }
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
@@ -139,6 +150,20 @@ mod tests {
         assert!(bookmark("t", "plain", None).is_err());
         assert!(bookmark("t", "#109#0%%22%", None).is_err());
         assert!(bookmark("t", "#109#0%h%notaport%", None).is_err());
+    }
+
+    /// A session name may start with what opens an ini comment.
+    #[test]
+    fn bookmark_named_like_a_comment_is_read() {
+        let (_, sessions, report) = parse(
+            "[Bookmarks]\n\
+             #1 web=#109#0%h%22%u%\n\
+             ;2 db=#109#0%h%22%u%\n\
+             # a comment\n",
+        );
+        let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["#1 web", ";2 db"]);
+        assert_eq!(report.skipped, 0);
     }
 
     #[test]
