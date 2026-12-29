@@ -38,7 +38,8 @@ did next, so it never nags.
   folders parent-first, then sessions. Parsed sessions refer to their
   folder and jump host by position in the parse result; `apply_import`
   remaps both to the ids the store assigns, inserting jump targets first
-  (one hop, through an SSH session only, doc 04 §Jump hosts).
+  (one hop, through an SSH session only, doc 04 §Jump hosts). It writes in
+  one transaction: if a write fails, nothing of the import is kept.
 - **Nothing is dropped silently.** Secret fields in a source are skipped
   with a warning; unmappable entries (unsupported protocols, missing
   hosts) are warnings and count as skipped.

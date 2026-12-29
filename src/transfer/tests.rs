@@ -434,6 +434,45 @@ fn apply_import_drops_a_jump_through_a_session_that_is_not_ssh() {
     );
 }
 
+/// A write that fails partway leaves the store as it was, with no
+/// transaction left open.
+#[test]
+fn a_failed_import_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wayterm.sqlite3");
+    let store = SessionStore::open(&path).unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON sessions WHEN NEW.name = 'refused' \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+    let folders = vec![FolderSpec {
+        name: "lab".into(),
+        parent: None,
+        icon: Some("star".into()),
+    }];
+    let sessions = ["first", "refused"]
+        .map(|name| SessionConfig {
+            name: name.into(),
+            folder_id: Some(0),
+            ..SessionConfig::default()
+        })
+        .to_vec();
+    let rows = |table: &str| {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        other.query_row(&sql, [], |row| row.get::<_, i64>(0))
+    };
+
+    assert!(apply_import(&store, folders, sessions, ImportReport::default()).is_err());
+    assert_eq!(rows("folders").unwrap(), 0);
+    assert_eq!(rows("sessions").unwrap(), 0);
+
+    store.insert_folder("after", None).unwrap();
+    assert_eq!(rows("folders").unwrap(), 1, "a later write is committed");
+}
+
 // ---- JSON ----
 
 /// A store with root/sub folders, nested sessions, a jump, and a root

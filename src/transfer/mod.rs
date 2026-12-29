@@ -163,8 +163,17 @@ pub fn read_source(path: &Path) -> Result<String, ImportError> {
 /// Write a parse result to `store`: folders parent-first, then sessions
 /// with their folder and jump-host positions remapped to store ids.
 /// `report` is the parse's; the returned one adds the import count and
-/// any warnings from writing.
+/// any warnings from writing. All of it is written, or on an error none.
 pub fn apply_import(
+    store: &SessionStore,
+    folders: Vec<FolderSpec>,
+    sessions: Vec<SessionConfig>,
+    report: ImportReport,
+) -> rusqlite::Result<ImportReport> {
+    store.atomically(|| write_import(store, folders, sessions, report))
+}
+
+fn write_import(
     store: &SessionStore,
     folders: Vec<FolderSpec>,
     sessions: Vec<SessionConfig>,
