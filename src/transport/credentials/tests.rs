@@ -1,5 +1,8 @@
 use std::sync::Mutex;
 
+use super::keyring::{
+    Attributes, KeyedBy, KeyringBackend, item_label, search_attributes, serves, store_attributes,
+};
 use super::*;
 
 pub(crate) struct MockSource {
