@@ -5,7 +5,9 @@ does not need them. A session row only records which auth method to use;
 at connect time a credential chain finds the secret. Import and export
 never include secrets.
 
-Code: `src/transport/credentials.rs` (sources, the chain),
+Code: `src/transport/credentials.rs` (the source trait, the prompt source,
+the chain), `src/transport/credentials/keyring.rs` (the keyring),
+`src/transport/credentials/bitwarden.rs` (Bitwarden),
 `src/transport/credentials/chain.rs` (chain order, prompt wording),
 `src/transport/credentials/saved.rs` (list, change and forget entries),
 `src/ui/tabs/credentials.rs` (the chain per tab), `src/ui/settings/credentials.rs`
