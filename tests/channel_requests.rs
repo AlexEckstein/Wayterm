@@ -1,5 +1,5 @@
-//! What the server answers to the requests that set a channel up (RFC 4254
-//! §6): a refused `sftp` subsystem or terminal is reported at once. Runs
+//! The requests that set a channel up (RFC 4254 §6): what they ask for, and
+//! that a refused `sftp` subsystem or terminal is reported at once. Runs
 //! against an in-process russh server; needs no sshd.
 
 mod common;
@@ -29,12 +29,20 @@ enum Answer {
     Silence,
 }
 
-/// Accepts any password and session channel, runs a "shell" that prints a
-/// prompt, and reports every channel the client closes.
+/// What the server saw the client do.
+#[derive(Debug)]
+enum Seen {
+    Closed(ChannelId),
+    /// The terminal modes of a PTY request.
+    Modes(Vec<(Pty, u32)>),
+}
+
+/// Accepts any password and session channel and runs a "shell" that prints a
+/// prompt.
 struct Server {
     answer: Answer,
     channels: Vec<Channel<Msg>>,
-    closed: mpsc::UnboundedSender<ChannelId>,
+    seen: mpsc::UnboundedSender<Seen>,
 }
 
 impl Server {
@@ -70,7 +78,7 @@ impl server::Handler for Server {
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let _ = self.closed.send(channel);
+        let _ = self.seen.send(Seen::Closed(channel));
         Ok(())
     }
 
@@ -91,9 +99,10 @@ impl server::Handler for Server {
         _row_height: u32,
         _pix_width: u32,
         _pix_height: u32,
-        _modes: &[(Pty, u32)],
+        modes: &[(Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        let _ = self.seen.send(Seen::Modes(modes.to_vec()));
         // Output may be on its way before the answer.
         session.data(channel, b"motd\r\n".as_slice())?;
         self.reply(channel, session)
@@ -108,21 +117,21 @@ impl server::Handler for Server {
     }
 }
 
-/// A connection to a server giving `answer`, and the channels closed on it.
-async fn connect(answer: Answer) -> (Arc<SshConnection>, mpsc::UnboundedReceiver<ChannelId>) {
+/// A connection to a server giving `answer`, and what it sees.
+async fn connect(answer: Answer) -> (Arc<SshConnection>, mpsc::UnboundedReceiver<Seen>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut config = server::Config::default();
     config.keys.push(common::host_key());
     let config = Arc::new(config);
-    let (closed, closes) = mpsc::unbounded_channel();
+    let (seen, sightings) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let config = Arc::clone(&config);
             let handler = Server {
                 answer,
                 channels: Vec::new(),
-                closed: closed.clone(),
+                seen: seen.clone(),
             };
             tokio::spawn(async move {
                 if let Ok(session) = server::run_stream(config, stream, handler).await {
@@ -140,24 +149,27 @@ async fn connect(answer: Answer) -> (Arc<SshConnection>, mpsc::UnboundedReceiver
         .get_or_connect(&params, &common::password_auth("any"))
         .await
         .expect("connect to the in-process server");
-    (conn, closes)
+    (conn, sightings)
 }
 
 #[tokio::test]
 async fn a_refused_sftp_subsystem_is_an_error() {
-    let (conn, mut closes) = connect(Answer::Refuse).await;
+    let (conn, mut seen) = connect(Answer::Refuse).await;
     let opened = timeout(LIMIT, conn.open_sftp_channel())
         .await
         .expect("an answer");
     assert!(opened.is_err(), "handed out a channel the server refused");
     // Which does not stay open, counting against the server's MaxSessions.
-    let closed = timeout(LIMIT, closes.recv()).await;
-    assert!(matches!(closed, Ok(Some(_))), "the channel was left open");
+    let closed = timeout(LIMIT, seen.recv()).await;
+    assert!(
+        matches!(closed, Ok(Some(Seen::Closed(_)))),
+        "the channel was left open"
+    );
 }
 
 #[tokio::test]
 async fn a_granted_sftp_subsystem_opens() {
-    let (conn, _closes) = connect(Answer::Grant).await;
+    let (conn, _seen) = connect(Answer::Grant).await;
     timeout(LIMIT, conn.open_sftp_channel())
         .await
         .expect("an answer")
@@ -168,7 +180,7 @@ async fn a_granted_sftp_subsystem_opens() {
 /// which has its own limit.
 #[tokio::test]
 async fn an_unanswered_subsystem_request_is_not_waited_for_forever() {
-    let (conn, _closes) = connect(Answer::Silence).await;
+    let (conn, _seen) = connect(Answer::Silence).await;
     // Nothing else is due, so paused time runs straight to the limit.
     tokio::time::pause();
     conn.open_sftp_channel().await.expect("the channel");
@@ -177,7 +189,7 @@ async fn an_unanswered_subsystem_request_is_not_waited_for_forever() {
 /// A terminal tab on a server giving `answer`: its output up to the shell's
 /// prompt.
 async fn terminal_output(answer: Answer) -> String {
-    let (conn, _closes) = connect(answer).await;
+    let (conn, _seen) = connect(answer).await;
     let (tx, mut rx) = mpsc::channel::<TransportEvent>(16);
     let mut transport = SSHTransport::new(conn, tx, 24, 80);
     timeout(LIMIT, transport.connect())
@@ -206,5 +218,21 @@ async fn a_refused_terminal_is_reported_in_the_output() {
 async fn a_granted_or_unanswered_terminal_adds_nothing_to_the_output() {
     for answer in [Answer::Grant, Answer::Silence] {
         assert_eq!(terminal_output(answer).await, "motd\r\n$ ");
+    }
+}
+
+/// Without IUTF8 (RFC 8160) a Backspace at a canonical-mode prompt, `cat`'s
+/// say, erases one byte of a character and leaves the rest.
+#[tokio::test]
+async fn the_terminal_is_asked_for_in_utf8_mode() {
+    let (conn, mut seen) = connect(Answer::Grant).await;
+    let (tx, _rx) = mpsc::channel::<TransportEvent>(16);
+    let mut transport = SSHTransport::new(conn, tx, 24, 80);
+    transport.connect().await.expect("connected");
+    match timeout(LIMIT, seen.recv()).await {
+        Ok(Some(Seen::Modes(modes))) => {
+            assert!(modes.contains(&(Pty::IUTF8, 1)), "{modes:?}");
+        }
+        other => panic!("no terminal was asked for: {other:?}"),
     }
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use russh::{Channel, ChannelMsg, ChannelWriteHalf, client::Msg};
+use russh::{Channel, ChannelMsg, ChannelWriteHalf, Pty, client::Msg};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -66,7 +66,9 @@ impl SSHTransport {
                 self.initial_rows,
                 0,
                 0,
-                &[],
+                // The terminal sends UTF-8: without this a Backspace in
+                // canonical mode erases one byte of a character (RFC 8160).
+                &[(Pty::IUTF8, 1)],
             )
             .await
             .map_err(TransportError::from_russh)?;

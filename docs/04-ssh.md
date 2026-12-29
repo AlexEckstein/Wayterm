@@ -97,10 +97,11 @@ thread, so its dial ends after the answer too.
 ## SSHTransport
 
 `connect` opens a session channel, requests an `xterm-256color` PTY with
-the terminal's measured grid, then starts either the login shell or tmux
-(§Tmux session persistence), and splits the channel: the reader task owns
-the read half, `write`/`resize` use the write half. stderr is shown inline
-with stdout.
+the terminal's measured grid and UTF-8 input (`IUTF8`, RFC 8160, so that a
+Backspace in canonical mode erases a whole character), then starts either
+the login shell or tmux (§Tmux session persistence), and splits the
+channel: the reader task owns the read half, `write`/`resize` use the write
+half. stderr is shown inline with stdout.
 
 The PTY request asks for a reply, which `connect` does not wait for, so a
 server that never sends one holds nothing up. A refusal (a `no-pty` key,
