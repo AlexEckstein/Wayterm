@@ -32,9 +32,11 @@ enum Answer {
 /// What the server saw the client do.
 #[derive(Debug)]
 enum Seen {
-    Closed(ChannelId),
+    /// A channel was closed.
+    Closed,
     /// The terminal modes of a PTY request.
     Modes(Vec<(Pty, u32)>),
+    Subsystem,
 }
 
 /// Accepts any password and session channel and runs a "shell" that prints a
@@ -75,10 +77,10 @@ impl server::Handler for Server {
 
     async fn channel_close(
         &mut self,
-        channel: ChannelId,
+        _channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let _ = self.seen.send(Seen::Closed(channel));
+        let _ = self.seen.send(Seen::Closed);
         Ok(())
     }
 
@@ -88,6 +90,7 @@ impl server::Handler for Server {
         _name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        let _ = self.seen.send(Seen::Subsystem);
         self.reply(channel, session)
     }
 
@@ -160,9 +163,10 @@ async fn a_refused_sftp_subsystem_is_an_error() {
         .expect("an answer");
     assert!(opened.is_err(), "handed out a channel the server refused");
     // Which does not stay open, counting against the server's MaxSessions.
+    assert!(matches!(seen.recv().await, Some(Seen::Subsystem)));
     let closed = timeout(LIMIT, seen.recv()).await;
     assert!(
-        matches!(closed, Ok(Some(Seen::Closed(_)))),
+        matches!(closed, Ok(Some(Seen::Closed))),
         "the channel was left open"
     );
 }
@@ -180,10 +184,13 @@ async fn a_granted_sftp_subsystem_opens() {
 /// which has its own limit.
 #[tokio::test]
 async fn an_unanswered_subsystem_request_is_not_waited_for_forever() {
-    let (conn, _seen) = connect(Answer::Silence).await;
-    // Nothing else is due, so paused time runs straight to the limit.
+    let (conn, mut seen) = connect(Answer::Silence).await;
+    let opening = tokio::spawn(async move { conn.open_sftp_channel().await });
+    assert!(matches!(seen.recv().await, Some(Seen::Subsystem)));
+    // Nothing else is due now, so paused time runs straight to the limit.
     tokio::time::pause();
-    conn.open_sftp_channel().await.expect("the channel");
+    let opened = opening.await.expect("its task");
+    opened.expect("the channel");
 }
 
 /// A terminal tab on a server giving `answer`: its output up to the shell's
