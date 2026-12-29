@@ -384,6 +384,33 @@ async fn transport_error_cancelled_stops_the_loop_immediately() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_rejected_host_key_ends_the_run() {
+    // Doc 03: a denied host key is a declined prompt. Another attempt
+    // would only raise the same warning again.
+    let mock = MockConnector::scripted(|n| match n {
+        1 => Err(TransportError::HostKeyRejected("db.example".into())),
+        _ => Ok(()),
+    });
+    let driver = ReconnectDriver::new(ReconnectPolicy::auto());
+    let (events, _rx) = event_channel();
+    let (state_tx, mut state_rx) = state_channel();
+
+    let outcome = driver
+        .run(mock.connect(), &events, None, Some(&state_tx))
+        .await;
+
+    assert_eq!(outcome, ReconnectOutcome::Declined { attempt: 1 });
+    assert_eq!(mock.calls(), 1, "a rejected key must not be retried");
+    assert_eq!(
+        drain_states(&mut state_rx),
+        vec![
+            TransportState::Reconnecting { attempt: 1 },
+            TransportState::Disconnected,
+        ]
+    );
+}
+
 // ── Cancellation ────────────────────────────────────────────────────────────
 
 #[tokio::test(start_paused = true)]

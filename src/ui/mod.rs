@@ -124,6 +124,7 @@ mod gtk_tests {
         super::tabs::gtk_tests::disconnect_ends_the_connection();
         super::tabs::gtk_tests::a_lost_connection_ends_it_without_auto_reconnect();
         super::tabs::gtk_tests::a_user_connect_ends_the_reconnect_run();
+        super::tabs::gtk_tests::a_refused_redial_reaches_its_run_as_a_refusal();
         super::tabs::gtk_tests::a_superseded_attempt_is_cancelled();
         super::tabs::gtk_tests::a_failed_transport_ends_the_connection();
         super::tabs::gtk_tests::closing_a_tab_ends_its_forwards_and_sftp();

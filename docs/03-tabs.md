@@ -178,8 +178,10 @@ through the supervisor, so a tmux session reattaches.
 - **Backoff:** 1 s, 2 s, 5 s, 10 s, then every 60 s, applied before every
   attempt, the first included. Attempts are unlimited while the tab is
   open; each publishes `Reconnecting { attempt }`.
-- A connect that fails with `Cancelled`, a declined prompt, or a cancelled
-  token ends the run; a declined or exhausted run leaves the tab
+- A connect that fails with `Cancelled` or `HostKeyRejected` (denied at
+  the prompt or refused by the host key policy, doc 04 §Host key
+  verification), a declined prompt, or a cancelled token ends the run. A
+  declined or exhausted run, or one a rejected key ended, leaves the tab
   `Disconnected`.
 - A connect the user starts (Retry, `r`) ends the run, even one waiting
   out its backoff, so the run's next attempt never replaces the

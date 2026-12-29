@@ -1,9 +1,12 @@
 //! Widget checks; they need a display and run from `ui::gtk_tests`.
 
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use gtk4::glib;
+use russh::keys::PrivateKey;
+use russh::keys::ssh_key::private::Ed25519Keypair;
 use tokio_util::sync::CancellationToken;
 
 use super::ssh::{arm_fake_forwards, follow_terminal_directory, mark_sidebar_attached};
@@ -15,11 +18,14 @@ use super::terminal_tab::TerminalTab;
 use super::*;
 use crate::hotkeys::engine::focus_within;
 use crate::sftp::SftpClient;
+use crate::store::model::{AuthMethod, HostKeyPolicy};
 use crate::terminal::color_scheme::{Brightness, DARK, LIGHT, Rgb};
 use crate::terminal::options::{DefaultColors, SelectionColors, VteBlink, VteCursor, VteOptions};
 use crate::terminal::{TerminalDefaults, create_terminal};
 use crate::transport::reconnect::{ConnectFn, ConnectFuture};
+use crate::transport::supervisor::ConnectionSupervisor;
 use crate::transport::types::TransportEvent;
+use crate::ui::main_window::SUPERVISOR_KEY;
 use crate::ui::translucency::gtk_tests::pixel_at;
 use vte4::prelude::*;
 
@@ -603,6 +609,91 @@ pub(in crate::ui) fn a_user_connect_ends_the_reconnect_run() {
     );
     assert!(!cancel.is_cancelled());
     resilience::teardown_tab(tab_id);
+}
+
+/// A server on loopback that turns every sign-in down.
+async fn refusing_server() -> u16 {
+    struct Refusing;
+    impl russh::server::Handler for Refusing {
+        type Error = russh::Error;
+    }
+    let mut seed = [0; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut seed))
+        .expect("a host key seed");
+    let mut config = russh::server::Config::default();
+    config
+        .keys
+        .push(PrivateKey::from(Ed25519Keypair::from_seed(&seed)));
+    config.auth_rejection_time = Duration::ZERO;
+    let config = Arc::new(config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let port = listener.local_addr().expect("its address").port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let config = config.clone();
+            tokio::spawn(async move {
+                if let Ok(session) = russh::server::run_stream(config, stream, Refusing).await {
+                    let _ = session.await;
+                }
+            });
+        }
+    });
+    port
+}
+
+/// A redial the server turns down reaches its reconnect run as a refused
+/// sign-in, not as a failed connection.
+pub(in crate::ui) fn a_refused_redial_reaches_its_run_as_a_refusal() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    let notebook = gtk4::Notebook::new();
+    let window = gtk4::ApplicationWindow::builder().build();
+    window.set_child(Some(&notebook));
+    set_data(
+        &window,
+        SUPERVISOR_KEY,
+        Arc::new(ConnectionSupervisor::<SshConnection>::new()),
+    );
+    let session = Rc::new(SessionConfig {
+        id: 1,
+        name: "db".into(),
+        session_type: SessionType::SSH,
+        host: Some("127.0.0.1".into()),
+        port: Some(runtime.block_on(refusing_server())),
+        username: Some("ops".into()),
+        auth_method: Some(AuthMethod::None),
+        host_key_policy: Some(HostKeyPolicy::Off),
+        ..Default::default()
+    });
+    let page = page_content(&session);
+    notebook.append_page(&page, None::<&gtk4::Widget>);
+
+    // As the run's redial does.
+    let (reply, mut verdict) = oneshot::channel();
+    let next = current_gen(&page).wrapping_add(1);
+    state(&page).redial.replace(Some((next, reply)));
+    start_connect(&notebook, &page, &session);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let verdict = loop {
+        if let Ok(verdict) = verdict.try_recv() {
+            break verdict;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the attempt never ended"
+        );
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(
+        matches!(verdict, Err(TransportError::AuthFailed(_))),
+        "the run was told {verdict:?}"
+    );
+    window.destroy();
 }
 
 /// Cancel, a new attempt and closing the tab each cancel the attempt in

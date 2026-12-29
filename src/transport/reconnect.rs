@@ -4,7 +4,8 @@
 //!
 //! The backoff delay applies before every attempt, the first included, so
 //! attempts land at 1s, 2s, 5s, 10s, then every 60s. Every connect error is
-//! retried except [`TransportError::Cancelled`], which ends the run.
+//! retried except [`TransportError::Cancelled`] and
+//! [`TransportError::HostKeyRejected`], which end the run.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -262,6 +263,14 @@ impl ReconnectDriver {
                 Err(TransportError::Cancelled) => {
                     set_state(TransportState::Disconnected);
                     return cancelled();
+                }
+                // A declined prompt: trying again would only raise the
+                // same warning (doc 03 §Reconnect).
+                Err(err @ TransportError::HostKeyRejected(_)) => {
+                    tracing::warn!(attempt, error = %err, "reconnect: host key rejected");
+                    emit(ReconnectEvent::Declined { attempt });
+                    set_state(TransportState::Disconnected);
+                    return ReconnectOutcome::Declined { attempt };
                 }
                 Err(err) => {
                     last_error = err.to_string();
