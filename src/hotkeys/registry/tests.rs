@@ -478,18 +478,41 @@ fn reset_to_default() {
     let mut registry = registry_with_defaults();
     registry.rebind("copy", "Ctrl+Y").unwrap();
     registry.set_enabled("copy", false).unwrap();
-    registry.reset_to_default("copy").unwrap();
+    registry
+        .reset_to_default("copy", ConflictPolicy::Reject)
+        .unwrap();
     let action = registry.action("copy").unwrap();
     assert_eq!(action.current_key, "Ctrl+Shift+C");
     assert!(action.enabled);
     assert!(action.is_default);
 }
 
+/// The default may have gone to another action since: a reset is checked
+/// like any rebind.
+#[test]
+fn reset_to_default_checks_the_default_for_conflicts() {
+    let mut registry = registry_with_defaults();
+    registry
+        .rebind_checked("copy", "Ctrl+Shift+V", ConflictPolicy::Override)
+        .unwrap();
+    assert!(matches!(
+        registry.reset_to_default("paste", ConflictPolicy::Reject),
+        Err(RebindError::Conflict { .. })
+    ));
+    assert_eq!(registry.current_key("paste"), Some(""));
+    assert_eq!(
+        registry.reset_to_default("paste", ConflictPolicy::Override),
+        Ok(vec!["copy".to_string()])
+    );
+    let copy = registry.action("copy").unwrap();
+    assert!(!copy.is_bound() && !copy.is_default);
+}
+
 #[test]
 fn reset_to_default_unknown_action_errors() {
     let mut registry = registry_with_defaults();
     assert_eq!(
-        registry.reset_to_default("nope"),
+        registry.reset_to_default("nope", ConflictPolicy::Reject),
         Err(RebindError::UnknownAction {
             id: "nope".to_string()
         })

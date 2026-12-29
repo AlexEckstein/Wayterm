@@ -367,7 +367,7 @@ fn reset_flips_is_default_back() {
     )
     .expect("rebind");
     assert!(!engine.action("copy").expect("copy").is_default);
-    SettingsView::reset_action(&mut engine, &store, "copy").expect("reset");
+    SettingsView::reset_action(&mut engine, &store, "copy", ConflictPolicy::Reject).expect("reset");
     let action = engine.action("copy").expect("copy");
     assert_eq!(action.current_key, action.default_key);
     assert!(action.is_default);
@@ -386,11 +386,30 @@ fn reset_restores_a_cleared_loser() {
         ConflictPolicy::Override,
     )
     .expect("override");
-    SettingsView::reset_action(&mut engine, &store, "paste").expect("reset loser");
+
+    // `copy` holds paste's default now: the reset asks first.
+    let err = SettingsView::reset_action(&mut engine, &store, "paste", ConflictPolicy::Reject)
+        .expect_err("conflict");
+    assert!(
+        matches!(err, SettingsError::Rebind(RebindError::Conflict { .. })),
+        "unexpected: {err:?}"
+    );
+    assert_eq!(engine.action("paste").expect("paste").current_key, "");
+
+    let displaced =
+        SettingsView::reset_action(&mut engine, &store, "paste", ConflictPolicy::Override)
+            .expect("reset loser");
+    assert_eq!(displaced, vec!["copy".to_string()]);
     let loser = engine.action("paste").expect("paste");
     assert_eq!(loser.current_key, "Ctrl+Shift+V");
     assert!(loser.is_default);
     assert!(loser.enabled);
+
+    let mut fresh = HotkeyEngine::new();
+    fresh.load_from_db(&store).expect("load");
+    for id in ["paste", "copy"] {
+        assert_eq!(fresh.action(id), engine.action(id), "{id}");
+    }
 }
 
 // --- Persistence round-trips -----------------------------------------------
@@ -428,7 +447,7 @@ fn reset_deletes_the_row_so_the_default_applies_again() {
         ConflictPolicy::Reject,
     )
     .expect("rebind");
-    SettingsView::reset_action(&mut engine, &store, "copy").expect("reset");
+    SettingsView::reset_action(&mut engine, &store, "copy", ConflictPolicy::Reject).expect("reset");
     let mut fresh = HotkeyEngine::new();
     fresh.load_from_db(&store).expect("load");
     let action = fresh.action("copy").expect("copy");
@@ -528,8 +547,13 @@ fn conflicting_rebind_under_reject_errors_and_saves_nothing() {
 fn reset_of_an_unknown_action_errors() {
     let mut engine = engine();
     let store = memory_store();
-    let err = SettingsView::reset_action(&mut engine, &store, "no_such_action")
-        .expect_err("unknown action");
+    let err = SettingsView::reset_action(
+        &mut engine,
+        &store,
+        "no_such_action",
+        ConflictPolicy::Reject,
+    )
+    .expect_err("unknown action");
     assert!(
         matches!(
             err,

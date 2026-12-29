@@ -158,15 +158,17 @@ impl SettingsView {
         Ok(displaced)
     }
 
-    /// Reset to the compiled-in binding and save.
+    /// Reset to the compiled-in binding under `policy` and save; returns
+    /// the displaced ids. Nothing is saved if the reset fails.
     pub fn reset_action(
         engine: &mut HotkeyEngine,
         store: &SessionStore,
         action_id: &str,
-    ) -> Result<(), SettingsError> {
-        engine.reset_to_default(action_id)?;
+        policy: ConflictPolicy,
+    ) -> Result<Vec<String>, SettingsError> {
+        let displaced = engine.reset_to_default_with(action_id, policy)?;
         engine.save_to_db(store)?;
-        Ok(())
+        Ok(displaced)
     }
 }
 
@@ -258,16 +260,20 @@ fn build_row(
     reset_button.set_tooltip_text(Some("Reset to default"));
     {
         let action_id = row.id.clone();
+        let default_key = row.default_key.clone();
         let list_box = list_box.clone();
         let state = Rc::clone(state);
         reset_button.connect_clicked(move |_| {
-            if let Err(err) =
-                SettingsView::reset_action(&mut state.engine.borrow_mut(), &state.store, &action_id)
-            {
-                tracing::warn!(action = %action_id, error = %err, "failed to reset hotkey");
-                return;
-            }
-            refresh_list(&list_box, &state);
+            let reset_id = action_id.clone();
+            apply_asking(
+                &action_id,
+                &default_key,
+                &list_box,
+                &state,
+                move |engine, store, policy| {
+                    SettingsView::reset_action(engine, store, &reset_id, policy)
+                },
+            );
         });
     }
 
@@ -348,57 +354,62 @@ fn handle_captured_key(
     list_box: &gtk4::ListBox,
     state: &Rc<SettingsState>,
 ) {
-    let losers = SettingsView::conflicts(&state.engine.borrow(), action_id, new_key);
-    if losers.is_empty() {
-        if let Err(err) = SettingsView::apply_rebind(
-            &mut state.engine.borrow_mut(),
-            &state.store,
-            action_id,
-            new_key,
-            ConflictPolicy::Reject,
-        ) {
-            tracing::warn!(
-                action = %action_id,
-                chord = %new_key,
-                error = %err,
-                "failed to rebind hotkey"
-            );
-            return;
-        }
-        refresh_list(list_box, state);
-        return;
-    }
+    let (id, key) = (action_id.to_string(), new_key.to_string());
+    apply_asking(
+        action_id,
+        new_key,
+        list_box,
+        state,
+        move |engine, store, policy| SettingsView::apply_rebind(engine, store, &id, &key, policy),
+    );
+}
 
-    let (action_id, new_key) = (action_id.to_string(), new_key.to_string());
-    let (list_box, state) = (list_box.clone(), Rc::clone(state));
+/// Give `action_id` the chord `new_key` through `apply` (a captured one, or
+/// its default on Reset), asking "Override?" first if it is taken.
+fn apply_asking(
+    action_id: &str,
+    new_key: &str,
+    list_box: &gtk4::ListBox,
+    state: &Rc<SettingsState>,
+    apply: impl FnOnce(
+        &mut HotkeyEngine,
+        &SessionStore,
+        ConflictPolicy,
+    ) -> Result<Vec<String>, SettingsError>
+    + 'static,
+) {
+    let losers = SettingsView::conflicts(&state.engine.borrow(), action_id, new_key);
     let parent = list_box
         .root()
         .and_then(|root| root.downcast::<gtk4::Window>().ok());
+    let prompt = SettingsView::override_prompt(new_key, &losers);
+
+    let (action_id, new_key) = (action_id.to_string(), new_key.to_string());
+    let (list_box, state) = (list_box.clone(), Rc::clone(state));
+    let run = move |policy| {
+        // Bound first: a `match` on the call would hold the engine
+        // borrowed through its arms, and the refresh reads it.
+        let result = apply(&mut state.engine.borrow_mut(), &state.store, policy);
+        match result {
+            Ok(_) => refresh_list(&list_box, &state),
+            Err(err) => tracing::warn!(
+                action = %action_id,
+                chord = %new_key,
+                error = %err,
+                "failed to change a hotkey"
+            ),
+        }
+    };
+    if losers.is_empty() {
+        run(ConflictPolicy::Reject);
+        return;
+    }
     confirm(
         parent.as_ref(),
-        &SettingsView::override_prompt(&new_key, &losers),
+        &prompt,
         "The other action will be left without a shortcut.",
         "Override",
-        move || {
-            // Bound first: a `match` on the call would hold the engine
-            // borrowed through its arms, and the refresh reads it.
-            let result = SettingsView::apply_rebind(
-                &mut state.engine.borrow_mut(),
-                &state.store,
-                &action_id,
-                &new_key,
-                ConflictPolicy::Override,
-            );
-            match result {
-                Ok(_) => refresh_list(&list_box, &state),
-                Err(err) => tracing::warn!(
-                    action = %action_id,
-                    chord = %new_key,
-                    error = %err,
-                    "failed to override hotkey"
-                ),
-            }
-        },
+        move || run(ConflictPolicy::Override),
     );
 }
 
@@ -518,6 +529,26 @@ pub(in crate::ui) mod gtk_tests {
         assert_eq!(shown.key_text("Copy Selection"), "Ctrl+Shift+V");
         assert!(!shown.engine.borrow().action("paste").unwrap().enabled);
         assert_eq!(shown.store.load_custom_hotkeys().unwrap().len(), 2);
+        shown.window.destroy();
+    }
+
+    /// Reset asks before it takes back a default another action holds.
+    pub(in crate::ui) fn reset_asks_before_taking_a_default_back() {
+        let _fatal = FatalWarnings::new();
+        let shown = Shown::new(SessionStore::in_memory().unwrap());
+        shown.capture("Copy Selection", gdk::Key::T, ctrl_shift());
+        click(shown.dialog().upcast_ref(), "Override");
+        wait_for(|| shown.key_text("New Tab") == "(unbound)");
+
+        shown.click("New Tab", "Reset");
+        let question = "Ctrl+Shift+T is already bound to 'Copy Selection'. Override?";
+        let dialog = shown.dialog();
+        assert!(labels(dialog.upcast_ref()).iter().any(|t| t == question));
+        assert_eq!(shown.key_text("New Tab"), "(unbound)", "not yet");
+
+        click(dialog.upcast_ref(), "Override");
+        wait_for(|| shown.key_text("New Tab") == "Ctrl+Shift+T");
+        assert_eq!(shown.key_text("Copy Selection"), "(unbound)");
         shown.window.destroy();
     }
 }

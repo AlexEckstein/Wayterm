@@ -113,6 +113,7 @@ mod gtk_tests {
         super::settings::credentials::saved::gtk_tests::the_table_changes_and_forgets();
         super::settings::credentials::saved::gtk_tests::a_change_needs_the_secret_typed_twice();
         super::settings::hotkeys::gtk_tests::override_moves_the_chord_to_the_captured_action();
+        super::settings::hotkeys::gtk_tests::reset_asks_before_taking_a_default_back();
         super::tabs::gtk_tests::terminal_notifications_reach_the_desktop_hook();
         super::tabs::gtk_tests::focusing_a_tab_moves_focus_to_its_terminal();
         super::tabs::gtk_tests::reconnect_does_not_steal_focus();

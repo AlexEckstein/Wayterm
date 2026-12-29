@@ -310,10 +310,20 @@ impl HotkeyEngine {
         Ok(displaced)
     }
 
-    pub fn reset_to_default(&mut self, action_id: &str) -> Result<(), RebindError> {
-        self.registry.reset_to_default(action_id)?;
-        self.rebuild([action_id]);
-        Ok(())
+    /// Reset, refusing a default chord a co-firing action now holds.
+    pub fn reset_to_default(&mut self, action_id: &str) -> Result<Vec<String>, RebindError> {
+        self.reset_to_default_with(action_id, ConflictPolicy::Reject)
+    }
+
+    /// Reset under `policy`; returns the ids an override displaced.
+    pub fn reset_to_default_with(
+        &mut self,
+        action_id: &str,
+        policy: ConflictPolicy,
+    ) -> Result<Vec<String>, RebindError> {
+        let displaced = self.registry.reset_to_default(action_id, policy)?;
+        self.rebuild(std::iter::once(action_id).chain(displaced.iter().map(String::as_str)));
+        Ok(displaced)
     }
 
     pub fn set_enabled(&mut self, action_id: &str, enabled: bool) -> Result<(), RebindError> {
