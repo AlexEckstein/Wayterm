@@ -3,6 +3,7 @@
 //! in temp directories, keyrings in memory.
 
 use std::collections::VecDeque;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -1174,6 +1175,87 @@ async fn an_agent_session_without_an_agent_says_so() {
         log.is_empty(),
         "key files are not the agent method: {log:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Key paths that are no key file
+// ---------------------------------------------------------------------------
+
+fn make_fifo(path: &Path) {
+    let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: `name` is a valid C string for the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+}
+
+/// `attempt` on a thread and runtime of its own, since opening a FIFO blocks
+/// the thread that does it. Past five seconds the write end of `fifo` is
+/// opened, which lets that thread go, and the test fails.
+fn sign_in_within_5s(attempt: Attempt, fifo: &Path) -> (Result<(), TransportError>, Vec<String>) {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        done.send(runtime.block_on(attempt.run()))
+    });
+    let waited = finished.recv_timeout(std::time::Duration::from_secs(5));
+    waited.unwrap_or_else(|err| {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo);
+        panic!("the sign-in did not end: {err}")
+    })
+}
+
+/// A key path can come from an imported file. A FIFO there would hold the dial
+/// in `open` for good, and a device such as /dev/zero would be read until
+/// memory runs out.
+#[test]
+fn a_key_path_that_is_no_key_file_fails_the_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fifo");
+    make_fifo(&fifo);
+    let large = dir.path().join("large");
+    let file = std::fs::File::create(&large).unwrap();
+    file.set_len(2 * 1024 * 1024).unwrap();
+    for (path, why) in [(&fifo, "not a regular file"), (&large, "too large")] {
+        let attempt = Attempt {
+            script: Script {
+                offers: vec![KEY],
+                ..Script::default()
+            },
+            key_path: Some(path.clone()),
+            ..Attempt::default()
+        };
+        let (result, log) = sign_in_within_5s(attempt, &fifo);
+        let reason = failure(result);
+        assert!(reason.starts_with("publickey: load key "), "{reason}");
+        assert!(reason.contains(why), "{reason}");
+        assert!(log.is_empty(), "{log:?}");
+    }
+}
+
+/// The same for the default key files, which a password session reads unasked.
+#[test]
+fn a_default_key_file_that_is_no_file_is_passed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let identities = identities(dir.path(), vec![], &[("id_ecdsa", &key)]);
+    let fifo = dir.path().join("ssh/id_ed25519");
+    make_fifo(&fifo);
+    let attempt = Attempt {
+        script: Script {
+            accepts_key: Some(key.public_key().clone()),
+            ..password_server()
+        },
+        identities,
+        ..Attempt::default()
+    };
+    let (result, log) = sign_in_within_5s(attempt, &fifo);
+    result.unwrap();
+    assert_eq!(log, ["key"]);
 }
 
 /// OpenSSL's container for an encrypted key, which russh does not report as

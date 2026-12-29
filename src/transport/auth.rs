@@ -8,13 +8,14 @@ use std::sync::Arc;
 
 use russh::client::{AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::{
-    Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, load_secret_key,
+    Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, decode_secret_key,
 };
 use russh::{MethodKind, MethodSet};
 use zeroize::Zeroizing;
 
 use crate::transport::connection::AppClientHandler;
 use crate::transport::credentials::CredentialManager;
+use crate::transport::keys::read_text;
 use crate::transport::types::TransportError;
 
 mod challenge;
@@ -270,6 +271,13 @@ async fn try_agent_auth(
     Err(format!("no identity accepted by server{}", offers.note))
 }
 
+/// Load a private key file. Only a regular file of a key's size is read: the
+/// path may name a FIFO, which would hold the dial, or a device that never
+/// ends.
+fn load_key(path: &Path, passphrase: Option<&str>) -> Result<PrivateKey, russh::keys::Error> {
+    decode_secret_key(&read_text(path)?, passphrase)
+}
+
 enum KeyAnswer {
     Accepted,
     /// With [`Offers::note`].
@@ -283,7 +291,7 @@ async fn try_key_auth(
     passphrase: Option<&Zeroizing<Vec<u8>>>,
 ) -> Result<KeyAnswer, String> {
     let passphrase = passphrase.map(|p| Zeroizing::new(String::from_utf8_lossy(p).into_owned()));
-    let key = load_secret_key(
+    let key = load_key(
         Path::new(key_path),
         passphrase.as_deref().map(String::as_str),
     )

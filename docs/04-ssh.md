@@ -410,6 +410,12 @@ A leading `~/` in `key_path` is resolved against the home directory at
 connect time, for a jump host's key too; the row keeps the path as entered,
 and `~user/` and `$VARS` are not expanded.
 
+A key file is read only when it is a regular file of at most 1 MiB, far
+above any key, since a path (an imported one, say) may name a FIFO, which
+would hold the dial, or a device that never ends. Such a `key_path` fails
+the key method before anything is sent, and such a default key file
+(§Keys and agents) is passed over.
+
 An RSA key never signs with SHA-1 (§RSA signatures).
 
 The result is `Success`, `Cancelled` (any prompt dismissed: the connect
