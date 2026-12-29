@@ -888,6 +888,26 @@ fn remmina_key_path_without_ssh_auth() {
     assert_eq!(method("ssh_auth=4\n"), None);
 }
 
+/// A size of zero is no size, and only a depth a session can use is taken.
+#[test]
+fn remmina_rdp_size_and_depth() {
+    let import = |width: &str, height: &str, depth: &str| {
+        let profile = format!(
+            "[remmina]\nprotocol=RDP\nserver=h\nusername=u\nresolution_width={width}\n\
+             resolution_height={height}\ncolordepth={depth}\n"
+        );
+        let (_, sessions, report) = parse_source(ImportSource::Remmina, &profile, None).unwrap();
+        let s = &sessions[0];
+        ((s.rdp_width, s.rdp_height, s.rdp_color_depth), report)
+    };
+    let (kept, report) = import("0", "0", "99");
+    assert_eq!(kept, (None, None, None));
+    assert!(has_warning(&report, "colordepth 99"));
+    let (kept, report) = import("1920", "1080", "32");
+    assert_eq!(kept, (Some(1920), Some(1080), Some(32)));
+    assert!(report.warnings.is_empty());
+}
+
 const MOBAXTERM: &str = "\
 [Bookmarks]
 SubRep=

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use super::{FolderSet, ImportReport, Parsed, split_server};
-use crate::store::model::{AuthMethod, SessionConfig, SessionType};
+use crate::store::model::{AuthMethod, RDP_COLOR_DEPTHS, SessionConfig, SessionType};
 
 /// Remmina keys that hold a secret (encrypted or not).
 const SECRET_KEYS: [&str; 6] = [
@@ -121,9 +121,21 @@ pub fn parse(text: &str) -> Parsed {
         }
         SessionType::RDP => {
             session.rdp_domain = get("domain").map(str::to_string);
-            session.rdp_width = get("resolution_width").and_then(|v| v.parse().ok());
-            session.rdp_height = get("resolution_height").and_then(|v| v.parse().ok());
-            session.rdp_color_depth = get("colordepth").and_then(|v| v.parse().ok());
+            // A size of zero is no size: the session keeps the default one.
+            let size = |key: &str| get(key).and_then(|v| v.parse().ok()).filter(|&n| n > 0);
+            session.rdp_width = size("resolution_width");
+            session.rdp_height = size("resolution_height");
+            if let Some(value) = get("colordepth") {
+                session.rdp_color_depth = value
+                    .parse()
+                    .ok()
+                    .filter(|depth| RDP_COLOR_DEPTHS.contains(depth));
+                if session.rdp_color_depth.is_none() {
+                    report.warn(format!(
+                        "{name}: colordepth {value} has no Wayterm equivalent, ignored"
+                    ));
+                }
+            }
         }
         _ => {
             session.vnc_color_depth = get("colordepth").and_then(|v| v.parse().ok());
