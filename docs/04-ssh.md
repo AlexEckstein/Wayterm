@@ -102,6 +102,15 @@ the terminal's measured grid, then starts either the login shell or tmux
 the read half, `write`/`resize` use the write half. stderr is shown inline
 with stdout.
 
+The PTY request asks for a reply, which `connect` does not wait for, so a
+server that never sends one holds nothing up. A refusal (a `no-pty` key,
+say) is noted in the terminal as it arrives, and the session goes on
+without a PTY, as OpenSSH's does.
+
+The `sftp` subsystem (doc 07) is asked for before its channel is handed
+out: a refusal is an error at once and closes the channel. A server that
+sends no reply within 10 s is left to the SFTP handshake.
+
 The reader tells an ending apart from a drop: an exit status or signal
 followed by the close is `SessionEnded`; a close without one is
 `ConnectionLost`. EOF alone ends nothing, since OpenSSH sends it before

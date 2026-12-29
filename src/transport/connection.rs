@@ -5,10 +5,11 @@
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use russh::client::{self, Handle, Msg};
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
-use russh::{Channel, ChannelId, Disconnect};
+use russh::{Channel, ChannelId, ChannelMsg, Disconnect};
 use tokio::sync::RwLock;
 use zeroize::Zeroizing;
 
@@ -19,6 +20,10 @@ use crate::transport::hostkey::{HostKeyDecision, HostKeyFacts, HostKeyVerifier};
 use crate::transport::keys::{KeyFile, inspect};
 use crate::transport::traffic::Traffic;
 use crate::transport::types::TransportError;
+
+/// How long the server gets to answer a subsystem request: what russh-sftp
+/// gives it for each request after that.
+const SUBSYSTEM_ANSWER: Duration = Duration::from_secs(10);
 
 /// The method a session uses, which decides what the chain tries
 /// (`auth_config`). Secrets are looked up through the
@@ -129,13 +134,37 @@ impl SshConnection {
     }
 
     /// A session channel with the `sftp` subsystem requested; the SFTP task
-    /// turns it into a session with `into_stream()` (doc 07).
+    /// turns it into a session with `into_stream()` (doc 07). A server that
+    /// refuses the subsystem is an error.
     pub async fn open_sftp_channel(&self) -> Result<Channel<Msg>, TransportError> {
-        let channel = self.open_session_channel().await?;
+        let mut channel = self.open_session_channel().await?;
         channel
             .request_subsystem(true, "sftp")
             .await
             .map_err(TransportError::from_russh)?;
+        // Read here, since the stream the channel becomes drops the answer.
+        // Nothing else is due before it: the client speaks SFTP first.
+        let answer = tokio::time::timeout(SUBSYSTEM_ANSWER, async {
+            loop {
+                match channel.wait().await {
+                    Some(ChannelMsg::Success) => return Ok(()),
+                    Some(ChannelMsg::Failure) => {
+                        return Err("the server refused the sftp subsystem");
+                    }
+                    Some(ChannelMsg::Close) | None => {
+                        return Err("the channel closed before the sftp subsystem started");
+                    }
+                    Some(_) => {}
+                }
+            }
+        })
+        .await;
+        // No answer at all is left to the SFTP handshake.
+        if let Ok(Err(why)) = answer {
+            // A channel dropped without a close stays open on the server.
+            let _ = channel.close().await;
+            return Err(TransportError::ChannelError(why.into()));
+        }
         Ok(channel)
     }
 
