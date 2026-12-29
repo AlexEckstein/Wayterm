@@ -206,7 +206,7 @@ pub fn page(store: Rc<SessionStore>, on_import: Rc<dyn Fn()>) -> gtk4::Widget {
     let ctx = Ctx {
         store,
         on_import,
-        anchor: anchor.clone().upcast(),
+        anchor: anchor.upcast_ref::<gtk4::Widget>().downgrade(),
         status: status.clone(),
     };
 
@@ -266,14 +266,16 @@ pub fn page(store: Rc<SessionStore>, on_import: Rc<dyn Fn()>) -> gtk4::Widget {
 struct Ctx {
     store: Rc<SessionStore>,
     on_import: Rc<dyn Fn()>,
-    anchor: gtk4::Widget,
+    /// Weak, because the column holds the buttons whose handlers hold this:
+    /// a strong one would keep the page alive after its window has closed.
+    anchor: gtk4::glib::WeakRef<gtk4::Widget>,
     status: gtk4::Label,
 }
 
 impl Ctx {
     /// The settings window the page is in, the dialogs' parent.
     fn window(&self) -> Option<gtk4::Window> {
-        self.anchor.root().and_downcast()
+        self.anchor.upgrade()?.root().and_downcast()
     }
 
     fn choose_and_import(&self, source: ImportSource, label: &str) {
@@ -582,5 +584,26 @@ pub(in crate::ui) mod gtk_tests {
         let (_, natural, _, _) = dialog.measure(gtk4::Orientation::Vertical, 560);
         assert!(natural < 500, "dialog wants {natural}px");
         dialog.close();
+    }
+
+    pub(in crate::ui) fn closing_the_window_frees_the_page() {
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        let page = page(store.clone(), Rc::new(|| {}));
+        // The column the page's buttons sit in, under the scrolled view and
+        // its margins.
+        let column = page
+            .downcast_ref::<gtk4::ScrolledWindow>()
+            .and_then(|scrolled| scrolled.child())
+            .and_then(|viewport| viewport.first_child())
+            .and_then(|margins| margins.first_child())
+            .unwrap()
+            .downgrade();
+        let window = gtk4::Window::builder().child(&page).build();
+        window.present();
+        window.close();
+        drop((page, window));
+        while gtk4::glib::MainContext::default().iteration(false) {}
+        assert!(column.upgrade().is_none(), "the page outlives its window");
+        assert_eq!(Rc::strong_count(&store), 1, "the store is still held");
     }
 }
