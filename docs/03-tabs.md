@@ -352,6 +352,11 @@ window quits.
 A dropped connection posts a desktop notification through
 `gio::Notification`: "Wayterm" / "`session` connection lost".
 
+Wayterm has one window. A notification has no action of its own, so
+clicking it activates the application, as launching Wayterm again does;
+both show the window of the running instance, out of the tray too, and
+build no other.
+
 A program's own notifications reach the tray too (doc 02:
 `TerminalEvent::Notification`): OSC 9 and OSC 777 (`notify`) from a
 remote shell arrive as `(title, body)`, raised as engine effects like

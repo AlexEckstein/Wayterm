@@ -150,5 +150,6 @@ mod gtk_tests {
         super::main_window::gtk_tests::items_reach_the_bar_before_any_switch();
         super::main_window::gtk_tests::the_unencrypted_mark_follows_the_tab();
         super::main_window::gtk_tests::every_shortcut_has_an_action();
+        crate::app::gtk_tests::a_second_activation_brings_back_the_window();
     }
 }

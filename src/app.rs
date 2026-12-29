@@ -23,7 +23,7 @@ pub fn run() -> glib::ExitCode {
     // files) do not outlive the run, nor a run that was killed.
     app.connect_startup(|_| crate::ui::panels::sftp_sidebar::discard_edit_copies());
     app.connect_shutdown(|_| crate::ui::panels::sftp_sidebar::discard_edit_copies());
-    app.connect_activate(build_ui);
+    app.connect_activate(|app| build_ui(app, &default_db_path()));
     let code = app.run();
     tracing::info!("Wayterm shutting down");
     // Last, so the shutdown line and anything still buffered reach the
@@ -70,15 +70,20 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     std::fs::set_permissions(dir, Permissions::from_mode(0o700))
 }
 
-fn build_ui(app: &gtk4::Application) {
+/// Build the main window over the store at `db`. A second launch, or a
+/// click on a notification, activates the running application again: that
+/// shows the window it has.
+fn build_ui(app: &gtk4::Application, db: &Path) {
+    if tray::present_main_window(app) {
+        return;
+    }
     if let Some(display) = gtk4::gdk::Display::default() {
         crate::ui::icons::register_icons(&display);
     }
     // Every window's title bar (and the compositor's, via the toplevel
     // icon) shows the app icon; `register_icons` embeds it.
     gtk4::Window::set_default_icon_name(APP_ID);
-    let store =
-        Rc::new(SessionStore::open(&default_db_path()).expect("failed to open session store"));
+    let store = Rc::new(SessionStore::open(db).expect("failed to open session store"));
 
     // Compiled-in defaults first, then the user's customized rows (doc 11).
     let mut hotkeys = HotkeyEngine::new();
@@ -131,5 +136,56 @@ mod tests {
         std::fs::set_permissions(&older, Permissions::from_mode(0o755)).unwrap();
         private_dir(&older).unwrap();
         assert_eq!(mode(&older), 0o700);
+    }
+}
+
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(crate) mod gtk_tests {
+    use gtk4::gio;
+
+    use super::*;
+    use crate::ui::settings::backup::IMPORT_OFFERED_KEY;
+
+    /// A second launch, or a click on a notification, activates the running
+    /// application. That brings back the one window, hidden in the tray with
+    /// a dialog still open or not, and builds no other.
+    pub(crate) fn a_second_activation_brings_back_the_window() {
+        let app = gtk4::Application::new(
+            Some("com.alex-eckstein.wayterm.activate-test"),
+            gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gio::Cancellable>).expect("register");
+        let data = tempfile::tempdir().expect("temp dir");
+        let db = data.path().join("wayterm.sqlite3");
+        // Or the first launch opens Settings with its offer to import.
+        SessionStore::open(&db)
+            .expect("store")
+            .set_setting(IMPORT_OFFERED_KEY, "1")
+            .unwrap();
+
+        build_ui(&app, &db);
+        let window = app.active_window().expect("the main window");
+        build_ui(&app, &db);
+        assert_eq!(
+            app.windows(),
+            std::slice::from_ref(&window),
+            "a second window"
+        );
+
+        // Closed to the tray, with a dialog still open.
+        let dialog = gtk4::Window::builder()
+            .modal(true)
+            .transient_for(&window)
+            .build();
+        dialog.present();
+        window.set_visible(false);
+        build_ui(&app, &db);
+        assert_eq!(app.windows(), std::slice::from_ref(&window));
+        assert!(window.is_visible(), "the window stayed hidden");
+        assert!(dialog.is_visible(), "the dialog went away");
+
+        dialog.destroy();
+        window.destroy();
     }
 }

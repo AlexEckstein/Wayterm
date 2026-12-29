@@ -242,13 +242,22 @@ pub fn init_tray(app: &gtk4::Application) -> Result<TrayHandle, TrayInitError> {
     })
 }
 
+/// Show the main window, out of the tray or from behind other windows;
+/// `false` when there is none yet. It is the application's only window, as
+/// dialogs are never added to the application.
+pub(crate) fn present_main_window(app: &gtk4::Application) -> bool {
+    let Some(window) = app.active_window() else {
+        return false;
+    };
+    window.set_visible(true);
+    window.present();
+    true
+}
+
 pub fn handle_app_action(app: &gtk4::Application, action: TrayAction) {
     match action {
         TrayAction::ShowWindow | TrayAction::NewSession => {
-            if let Some(window) = app.active_window() {
-                window.set_visible(true);
-                window.present();
-            }
+            present_main_window(app);
         }
         TrayAction::Quit => app.quit(),
     }
