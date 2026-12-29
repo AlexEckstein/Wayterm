@@ -21,7 +21,9 @@ order:
 An import asks for confirmation, naming what it found and every warning
 (§Warnings), then reports what it did in the page's status line —
 imported, skipped, templates, and the first three warnings that are not
-security warnings (the rest become "…") — and refreshes the session tree. **Export** writes
+security warnings (the rest become "…") — and refreshes the session tree.
+A file without a session to import is only reported as such, except a
+Wayterm document with folders, which creates them. **Export** writes
 the JSON document to a chosen file, readable by its owner only. The
 document is written to a new file beside that one and renamed over it, so
 a failed export leaves an earlier one as it was.

@@ -13,9 +13,10 @@ use gtk4::prelude::*;
 
 use super::{boxed_list, described, heading, row, scrolling_page};
 use crate::store::SessionStore;
+use crate::store::model::SessionConfig;
 use crate::transfer::{
-    ImportError, ImportReport, ImportSource, Parsed, WarningKind, apply_import, export_json,
-    parse_source, read_source,
+    FolderSpec, ImportError, ImportReport, ImportSource, Parsed, WarningKind, apply_import,
+    export_json, parse_source, read_source,
 };
 use crate::ui::widgets::{confirm, confirm_with, picked_path};
 
@@ -62,6 +63,17 @@ fn parse_file(source: ImportSource, path: &Path) -> Result<Parsed, ImportError> 
     parse_source(source, &text, base_dir.as_deref())
 }
 
+/// Whether a parse found nothing to write. A Wayterm export can hold folders
+/// alone; another source's folders without a session mean that none of its
+/// entries could be imported.
+fn nothing_to_import(
+    source: ImportSource,
+    folders: &[FolderSpec],
+    sessions: &[SessionConfig],
+) -> bool {
+    sessions.is_empty() && (source != ImportSource::Wayterm || folders.is_empty())
+}
+
 /// ` Warnings: a; b; c; …` for the status line, or nothing. Security
 /// warnings are left out: the user has just confirmed them.
 fn status_warnings(report: &ImportReport) -> String {
@@ -74,10 +86,20 @@ fn status_warnings(report: &ImportReport) -> String {
     format!(" Warnings: {}{more}", shown.join("; "))
 }
 
+/// What an import counts: its sessions, or its folders when they are all it
+/// has.
+fn counted(folders: usize, sessions: usize) -> String {
+    match sessions {
+        0 => format!("{folders} folder(s)"),
+        _ => format!("{sessions} session(s)"),
+    }
+}
+
 /// What a parse found, for the confirmation before writing.
-fn parsed_summary(sessions: usize, report: &ImportReport) -> String {
+fn parsed_summary(folders: usize, sessions: usize, report: &ImportReport) -> String {
     format!(
-        "{sessions} session(s) to import ({} template(s)), {} skipped, {} warning(s).",
+        "{} to import ({} template(s)), {} skipped, {} warning(s).",
+        counted(folders, sessions),
         report.templates,
         report.skipped,
         report.warnings.len()
@@ -132,11 +154,11 @@ fn warning_list(report: &ImportReport) -> gtk4::ScrolledWindow {
         .build()
 }
 
-/// The status line after an import.
-fn final_summary(report: &ImportReport) -> String {
+/// The status line after an import of `folders` folders.
+fn final_summary(folders: usize, report: &ImportReport) -> String {
     format!(
-        "Imported {} session(s) ({} template(s)), skipped {}.{}",
-        report.imported,
+        "Imported {} ({} template(s)), skipped {}.{}",
+        counted(folders, report.imported),
         report.templates,
         report.skipped,
         status_warnings(report)
@@ -282,7 +304,7 @@ impl Ctx {
             Ok(parsed) => parsed,
             Err(err) => return self.status.set_text(&err.to_string()),
         };
-        if sessions.is_empty() {
+        if nothing_to_import(source, &folders, &sessions) {
             return self.status.set_text(&format!(
                 "Nothing to import from {}.{}",
                 path.display(),
@@ -293,13 +315,14 @@ impl Ctx {
             return self.status.set_text(&format!("Import failed: {err}"));
         }
         let message = format!("Import from {}?", path.display());
-        let detail = parsed_summary(sessions.len(), &report);
+        let folder_count = folders.len();
+        let detail = parsed_summary(folder_count, sessions.len(), &report);
         let warnings = (!report.warnings.is_empty()).then(|| warning_list(&report));
         let ctx = self.clone();
         let on_accept = move || match apply_import(&ctx.store, folders, sessions, report) {
             Ok(report) => {
                 (ctx.on_import)();
-                ctx.status.set_text(&final_summary(&report));
+                ctx.status.set_text(&final_summary(folder_count, &report));
             }
             Err(err) => ctx.status.set_text(&format!("Import failed: {err}")),
         };
@@ -407,6 +430,31 @@ mod tests {
         list[sessions - 1]["local_shell"] = "/tmp/evil".into();
         let doc = serde_json::json!({"version": 1, "sessions": list}).to_string();
         parse_source(ImportSource::Wayterm, &doc, None).unwrap().2
+    }
+
+    /// A Wayterm export holds folders and sessions, so one with folders
+    /// alone still imports; a foreign file without a session does not.
+    #[test]
+    fn folders_alone_are_imported_from_a_wayterm_export() {
+        let doc = r#"{"version": 1, "folders": [{"name": "empty"}]}"#;
+        let (folders, sessions, report) = parse_source(ImportSource::Wayterm, doc, None).unwrap();
+        assert!(!nothing_to_import(
+            ImportSource::Wayterm,
+            &folders,
+            &sessions
+        ));
+        assert!(parsed_summary(1, 0, &report).starts_with("1 folder(s) to import"));
+        assert!(nothing_to_import(ImportSource::Wayterm, &[], &[]));
+
+        let bookmarks = "[Bookmarks]\nSubRep=Sites\nold=#98#1%legacy%23%%\n";
+        let (folders, sessions, _) =
+            parse_source(ImportSource::MobaXterm, bookmarks, None).unwrap();
+        assert_eq!(folders.len(), 1);
+        assert!(nothing_to_import(
+            ImportSource::MobaXterm,
+            &folders,
+            &sessions
+        ));
     }
 
     #[test]
