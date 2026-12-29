@@ -212,7 +212,9 @@ impl ReconnectDriver {
 
         let mut attempt = 1;
         let mut refusals = 0;
-        let mut last_error = String::from("attempt budget exhausted");
+        // Replaced by the first failure; a run shows it only if its limit
+        // is zero.
+        let mut last_error = String::from("no sign-in allowed");
         loop {
             if self.is_cancelled() {
                 return cancelled();
