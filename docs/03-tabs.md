@@ -176,13 +176,23 @@ retries on its own; off, it asks before each attempt ("Reconnect to
 through the supervisor, so a tmux session reattaches.
 
 - **Backoff:** 1 s, 2 s, 5 s, 10 s, then every 60 s, applied before every
-  attempt, the first included. Attempts are unlimited while the tab is
-  open; each publishes `Reconnecting { attempt }`.
+  attempt, the first included. Attempts go on while the tab is open, up
+  to the limit below; each publishes `Reconnecting { attempt }`.
 - A connect that fails with `Cancelled` or `HostKeyRejected` (denied at
   the prompt or refused by the host key policy, doc 04 §Host key
   verification), a declined prompt, or a cancelled token ends the run. A
-  declined or exhausted run, or one a rejected key ended, leaves the tab
+  declined run, or one a rejected key ended, leaves the tab
   `Disconnected`.
+- **Refused sign-ins:** with `reconnect_on_drop` on, a run gives up at its
+  third attempt that fails with `AuthFailed`, since one more sign-in a
+  minute could lock the account. Other failures neither count nor start
+  the count over, so a machine without a network keeps trying; each run
+  counts from zero. The tab keeps its error view with Retry, which says
+  that Wayterm has stopped trying because the server refused the sign-in.
+  `AuthFailed` is every sign-in that did not succeed, so one that failed
+  on this machine (an unreadable key file, no agent) counts too; the view
+  shows the reason. With the setting off every attempt is asked for, and
+  there is no limit.
 - A connect the user starts (Retry, `r`) ends the run, even one waiting
   out its backoff, so the run's next attempt never replaces the
   connection the user made. Only the run stops: the tab's token stays.

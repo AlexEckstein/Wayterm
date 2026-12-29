@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::transport::reconnect::{ConnectFn, ConnectFuture};
-use crate::transport::types::TransportState;
+use crate::transport::types::{TransportError, TransportState};
 
 const SESSION: i64 = 42;
 
@@ -423,6 +423,53 @@ async fn prompt_mode_reconnect_defers_to_the_confirm_responder() {
     assert_eq!(*declined.lock().unwrap(), vec![1]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_run_that_gives_up_says_the_server_refused_the_sign_in() {
+    let _guard = fresh_async().await;
+    let refused: ConnectFn = Arc::new(|| {
+        Box::pin(async {
+            Err(TransportError::AuthFailed(
+                "publickey: server rejected key".into(),
+            ))
+        }) as ConnectFuture
+    });
+    register_live_tab(
+        SESSION,
+        LiveTab::new(
+            refused,
+            CancellationToken::new(),
+            TransportState::Disconnected,
+        ),
+    );
+    let (state_tx, mut state_rx) = mpsc::unbounded_channel();
+
+    activate_reconnect(Some(SESSION), Some(state_tx), None);
+    tokio::time::sleep(Duration::from_secs(600)).await;
+
+    let events: Vec<_> = std::iter::from_fn(|| state_rx.try_recv().ok()).collect();
+    let attempts = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                TransportEvent::StateChanged(TransportState::Reconnecting { .. })
+            )
+        })
+        .count();
+    let Some(TransportEvent::Error(message)) = events.last() else {
+        panic!(
+            "after {attempts} attempts the tab was told nothing: {:?}",
+            events.last()
+        );
+    };
+    assert_eq!(attempts, 3);
+    assert_eq!(
+        message,
+        "Wayterm has stopped trying because the server refused the sign-in: \
+         authentication failed: publickey: server rejected key"
+    );
+}
+
 // ── disconnect action ───────────────────────────────────────────────────────
 
 #[test]
@@ -532,8 +579,8 @@ fn teardown_forgets_the_transport() {
 
 #[test]
 fn teardown_stops_an_in_flight_reconnect_loop() {
-    // Doc 03 allows unlimited attempts "while the tab is open" — so a
-    // closed tab must not keep a driver looping.
+    // Doc 03 sets no limit on attempts "while the tab is open" for a lost
+    // network, so a closed tab must not keep a driver looping.
     let _guard = fresh();
     let token = CancellationToken::new();
     register_live_tab(

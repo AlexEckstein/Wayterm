@@ -143,7 +143,7 @@ once, inside a transaction, when the table is empty.
 | `scrollback_limit` | `10000` | lines each terminal keeps, 0 for none |
 | `vte.*`, `ghostty.*` | — | one backend's options (§Customize); missing or unusable = that option's default |
 | `confirm_close` | `1` | ask before closing a live tab |
-| `reconnect_on_drop` | `1` | reconnect automatically vs ask each attempt |
+| `reconnect_on_drop` | `1` | reconnect automatically, giving up at the third refused sign-in, vs ask each attempt (doc 03 §Reconnect) |
 | `tmux_default` | `0` | not read |
 | `host_key_policy` | `strict` | global host-key policy (doc 04 §Host key verification) |
 | `minimize_to_tray` | — | missing = on |

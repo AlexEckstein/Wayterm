@@ -19,7 +19,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::store::SessionStore;
-use crate::transport::reconnect::{ConfirmFn, ConnectFn, ReconnectDriver, ReconnectPolicy};
+use crate::transport::reconnect::{
+    ConfirmFn, ConnectFn, ReconnectDriver, ReconnectOutcome, ReconnectPolicy,
+};
 use crate::transport::types::{TransportEvent, TransportState};
 use crate::ui::widgets::confirm_with_opt_out;
 
@@ -35,6 +37,9 @@ pub const RECONNECT_ON_DROP_SETTING: &str = "reconnect_on_drop";
 pub const CONFIRM_CLOSE_NOTICE_SETTING: &str = "confirm_close_notice";
 
 pub const CONFIRM_CLOSE_DETAIL: &str = "Processes may be running — close anyway?";
+
+/// Heads the error of a run that gave up.
+const GAVE_UP: &str = "Wayterm has stopped trying because the server refused the sign-in";
 
 /// What a connected tab registers.
 #[derive(Clone)]
@@ -206,10 +211,16 @@ pub fn activate_reconnect(
         tab.connect,
         events,
         confirm,
-        state_tx,
+        state_tx.clone(),
     );
     tokio::spawn(async move {
-        let _ = run.await;
+        // Only refused sign-ins exhaust a run, and the tab's error view
+        // then says why nothing retries any more (doc 03 §Reconnect).
+        if let (Ok(ReconnectOutcome::Exhausted { error, .. }), Some(state_tx)) =
+            (run.await, state_tx)
+        {
+            let _ = state_tx.send(TransportEvent::Error(format!("{GAVE_UP}: {error}")));
+        }
         let mut running = lock(&RUNNING);
         // A later run may hold the tab's entry by now.
         if running.get(&id).is_some_and(|(run, _)| *run == run_id) {
