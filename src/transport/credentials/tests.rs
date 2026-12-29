@@ -478,7 +478,7 @@ fn an_unreachable_keyring_is_logged_with_its_reason() {
     let output = buffer.contents();
     let line = logged_line(&output, "credential lookup failed");
     assert!(line.contains("WARN"), "{line}");
-    assert!(line.contains("keyring"), "{line}");
+    assert!(line.contains(r#"provider="keyring""#), "{line}");
     assert!(line.contains("session=42"), "{line}");
     assert!(line.contains("no Secret Service on the bus"), "{line}");
     assert!(!output.contains("prod-db"), "{output}");
@@ -1120,7 +1120,7 @@ fn a_failed_bitwarden_lookup_is_logged_without_the_item_name() {
     let output = buffer.contents();
     let line = logged_line(&output, "credential lookup failed");
     assert!(line.contains("WARN"), "{line}");
-    assert!(line.contains("bitwarden"), "{line}");
+    assert!(line.contains(r#"provider="bitwarden""#), "{line}");
     assert!(line.contains("session=7"), "{line}");
     assert!(!output.contains("wayterm/"), "{output}");
     assert!(!output.contains("prod-db"), "{output}");
