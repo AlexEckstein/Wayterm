@@ -60,9 +60,24 @@ pub(super) struct TerminalPageState {
     /// The connected terminal and the tap on its input (doc 12).
     pub(super) terminal: RefCell<Option<Arc<dyn TerminalBackend>>>,
     pub(super) input_tap: RefCell<Option<InputTap>>,
+    /// The terminal taken off the page ([`Self::retire_terminal`]), until the
+    /// next one is stored.
+    retired: RefCell<Option<Arc<dyn TerminalBackend>>>,
     /// What the connected terminal's shell reports; replaced with the
     /// terminal ([`keep_shell_directory`]).
     shell_directory: RefCell<Rc<ShellDirectory>>,
+}
+
+impl TerminalPageState {
+    /// The terminal is leaving the page: take it and its tap out of reach.
+    /// The backend itself outlives this, because dropping it while its widget
+    /// is being removed raises a Gtk-CRITICAL.
+    pub(super) fn retire_terminal(&self) {
+        self.input_tap.replace(None);
+        if let Some(terminal) = self.terminal.take() {
+            self.retired.replace(Some(terminal));
+        }
+    }
 }
 
 /// The directory one terminal's shell last reported over OSC 7 (doc 02
@@ -167,6 +182,7 @@ pub(super) async fn finish_connect(
         .terminal_tab
         .replace(Some(terminal_tab));
     SessionTab::set_terminal_for_page(page, backend, input_tap);
+    terminal_state(page).retired.replace(None);
     let tab_id = state(page).tab_id.get();
     let cancel = resilience::register_connected_tab(tab_id, redial_fn(notebook, page, tab_id));
     let prompt = resilience::reconnect_prompt(host.clone(), window_of(page).as_ref());

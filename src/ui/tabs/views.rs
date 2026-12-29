@@ -5,15 +5,21 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 
-use super::terminal::close_terminal;
+use super::terminal::{close_terminal, existing_terminal_state};
 use super::{bump_gen, close_tab, publish_status, settle_redial, start_connect};
 use crate::store::model::SessionConfig;
 use crate::transport::types::{TransportError, TransportState};
 use crate::ui::widgets::{centered_label, set_margins};
 
-/// Make `child` the page's only child, filling it.
+/// Make `child` the page's only child, filling it. A terminal it replaces is
+/// no longer the page's: the terminal shortcuts and the macro recorder must
+/// not reach a widget that is gone (doc 11 §Handlers). A connect stores its
+/// new terminal afterwards.
 // used by ui::tabs::vnc and ui::tabs::rdp
 pub(crate) fn set_terminal_area(page: &gtk4::Widget, child: &impl IsA<gtk4::Widget>) {
+    if let Some(state) = existing_terminal_state(page) {
+        state.retire_terminal();
+    }
     let Some(page) = page.downcast_ref::<gtk4::Box>() else {
         return;
     };

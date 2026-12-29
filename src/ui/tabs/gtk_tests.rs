@@ -841,6 +841,45 @@ pub(in crate::ui) fn a_failed_transport_ends_the_connection() {
     );
 }
 
+/// A page whose terminal gave way to a status view has none for the terminal
+/// shortcuts or the macro recorder to act on. Scrollback that is still on
+/// screen stays in reach.
+pub(in crate::ui) fn a_status_view_leaves_no_terminal_to_act_on() {
+    let ssh = connected_ssh_page();
+    let wire = || {
+        let handle = create_terminal();
+        let backend = handle.backend.clone();
+        let (_, tap) = InputTap::wrap(handle, &glib::MainContext::default());
+        set_terminal_area(&ssh.page, &backend.widget());
+        SessionTab::set_terminal_for_page(&ssh.page, backend, tap);
+    };
+    let in_reach = || {
+        (
+            SessionTab::active_terminal(&ssh.notebook).is_some(),
+            SessionTab::active_input_tap(&ssh.notebook).is_some(),
+        )
+    };
+
+    wire();
+    ssh.receive(TransportEvent::ConnectionLost);
+    assert_eq!(
+        in_reach(),
+        (true, true),
+        "a dropped connection's scrollback"
+    );
+
+    ssh.receive(TransportEvent::Error("channel refused".into()));
+    assert_eq!(in_reach(), (false, false), "under the error view");
+
+    wire();
+    views::show_connecting_view(&ssh.page, "box", 22);
+    assert_eq!(in_reach(), (false, false), "under the connecting view");
+
+    wire();
+    views::show_disconnected(&ssh.page, "box", 22);
+    assert_eq!(in_reach(), (false, false), "under the disconnected view");
+}
+
 /// Closing the tab ends its forwards and its SFTP task at once: neither
 /// waits for the page to be freed, which a running transfer would delay.
 pub(in crate::ui) fn closing_a_tab_ends_its_forwards_and_sftp() {

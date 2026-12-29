@@ -128,6 +128,7 @@ mod gtk_tests {
         super::tabs::gtk_tests::a_refused_redial_reaches_its_run_as_a_refusal();
         super::tabs::gtk_tests::a_superseded_attempt_is_cancelled();
         super::tabs::gtk_tests::a_failed_transport_ends_the_connection();
+        super::tabs::gtk_tests::a_status_view_leaves_no_terminal_to_act_on();
         super::tabs::gtk_tests::closing_a_tab_ends_its_forwards_and_sftp();
         super::tabs::gtk_tests::a_local_shell_tab_connects_and_closes();
         super::tabs::gtk_tests::a_local_shell_tabs_sidebar_follows_its_shell();

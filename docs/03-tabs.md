@@ -139,7 +139,9 @@ tab bar.
 
 Every page shows one of the shared status views (`src/ui/tabs/views.rs`):
 connecting (with Cancel), disconnected, or an error with Retry and Close
-Tab.
+Tab. A view that replaces a terminal takes it off the page, so the
+terminal shortcuts and the macro recorder leave it alone (doc 11
+§Handlers).
 
 ## Lifecycle
 
