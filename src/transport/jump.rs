@@ -246,9 +246,15 @@ where
 /// not own (doc 04). The destination follows `--`, so a user name starting
 /// with `-` — the row may come from an import — is never read as an option.
 pub(crate) fn ssh_w_argv(jump: &ConnectParams, target_host: &str, target_port: u16) -> Vec<String> {
+    // An IPv6 address goes in brackets, else `ssh` cannot tell the port off.
+    let forward = if target_host.contains(':') && !target_host.starts_with('[') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
     let mut argv = vec![
         "-W".to_string(),
-        format!("{target_host}:{target_port}"),
+        forward,
         "-o".to_string(),
         "BatchMode=yes".to_string(),
     ];

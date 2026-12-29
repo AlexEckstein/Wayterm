@@ -426,7 +426,7 @@ pub fn unlock(path: &Path, passphrase: Option<&str>) -> Result<PublicKey, KeyErr
 
 /// Read a regular file as text. A FIFO or device is opened non-blocking
 /// and refused; `InvalidData` means too large or not text.
-fn read_text(path: &Path) -> io::Result<Zeroizing<String>> {
+pub(crate) fn read_text(path: &Path) -> io::Result<Zeroizing<String>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)

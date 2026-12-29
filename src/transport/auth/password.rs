@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use russh::client::{AuthResult, Handle, Prompt};
 use russh::keys::ssh_key::public::KeyData;
-use russh::keys::{Algorithm, PrivateKey, PublicKey, load_secret_key};
+use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::{MethodKind, MethodSet};
 use zeroize::Zeroizing;
 
 use super::{
-    AuthConfig, AuthMethodKind, Challenge, ChallengeResponder, Step, offer_key, plan_offers,
+    AuthConfig, AuthMethodKind, Challenge, ChallengeResponder, Step, load_key, offer_key,
+    plan_offers,
 };
 use crate::transport::connection::AppClientHandler;
 use crate::transport::credentials::{CredentialError, CredentialManager, SavedSecret};
@@ -183,7 +184,7 @@ impl<'a> SessionPassword<'a> {
         }
         for path in identities.key_files() {
             // Missing, unreadable or encrypted: not a key to try unasked.
-            if let Ok(key) = load_secret_key(path, None)
+            if let Ok(key) = load_key(path, None)
                 && is_new(key.public_key())
             {
                 keys.push(Candidate::File(Arc::new(key)));

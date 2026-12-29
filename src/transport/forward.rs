@@ -8,13 +8,15 @@
 //! connections.
 //!
 //! Per enabled [`ForwardKind::Local`](crate::store::model::ForwardKind)
-//! rule the engine binds one `TcpListener`; each accepted connection opens
-//! one direct-tcpip channel to the rule's remote and pipes both directions
-//! with `copy_bidirectional`. A refused remote closes only the accepted
-//! socket (reported as [`ForwardState::LastFailed`]); the listener keeps
-//! serving. `Remote`/`Dynamic` rules are not supported (doc 04
-//! §Limitations): each is skipped with one log line and a
-//! [`ForwardState::Stopped`] event, so the status snapshot stays honest.
+//! rule the engine binds one `TcpListener` per address the bind address
+//! resolves to; each accepted connection opens one direct-tcpip channel to
+//! the rule's remote and pipes both directions until both have ended or the
+//! server closes the channel. A refused remote closes only the accepted
+//! socket (reported as
+//! [`ForwardState::LastFailed`]); the listeners keep serving.
+//! `Remote`/`Dynamic` rules are not supported (doc 04 §Limitations): each is
+//! skipped with one log line and a [`ForwardState::Stopped`] event, so the
+//! status snapshot stays honest.
 //!
 //! The accept/copy/shutdown core runs against a `ChannelOpener` closure:
 //! unit tests inject an in-process fake, [`ForwardEngine::new`] the real
@@ -31,9 +33,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use russh::{Channel, ChannelMsg, ChannelWriteHalf, client};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, lookup_host};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::store::model::{ForwardKind, ForwardRule};
@@ -66,17 +69,14 @@ pub struct ForwardEvent {
     pub state: ForwardState,
 }
 
-/// The far end of a forwarded connection: anything byte-duplex. The
-/// production opener boxes a russh channel stream; tests box a duplex to
-/// an in-process fake. (One trait because a `dyn` object can only name one
-/// non-auto trait.)
-pub(crate) trait DuplexStream: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> DuplexStream for T {}
-/// Pinned so the object is `Unpin` and `copy_bidirectional`-compatible.
-pub(crate) type BoxStream = Pin<Box<dyn DuplexStream>>;
-pub(crate) type OpenerFuture =
-    Pin<Box<dyn Future<Output = Result<BoxStream, TransportError>> + Send>>;
-/// `(remote_host, remote_port) -> channel stream`. `Send + Sync` so one
+/// One connection on its way through, until it has ended.
+pub(crate) type PipeFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// The opened far end of a forwarded connection: takes the accepted socket
+/// and pipes the two. The production opener's runs over a russh channel;
+/// tests' over an in-process fake.
+pub(crate) type Pipe = Box<dyn FnOnce(TcpStream) -> PipeFuture + Send>;
+pub(crate) type OpenerFuture = Pin<Box<dyn Future<Output = Result<Pipe, TransportError>> + Send>>;
+/// `(remote_host, remote_port) -> open channel`. `Send + Sync` so one
 /// opener serves every listener and connection task.
 pub(crate) type ChannelOpener = Arc<dyn Fn(String, u16) -> OpenerFuture + Send + Sync>;
 
@@ -117,46 +117,80 @@ impl EngineInner {
     }
 }
 
-/// A rule's listening socket, shared by its task and the engine. An aborted
-/// task drops what it owns only once the runtime gets to it; closing the
-/// socket here frees the port at once, for the next engine to bind.
+/// A rule's listening sockets, one per address, shared by its task and the
+/// engine. An aborted task drops what it owns only once the runtime gets to
+/// it; closing the sockets here frees the port at once, for the next engine
+/// to bind.
 enum Socket {
     Binding,
-    Open(TcpListener),
+    Open(Vec<TcpListener>),
     Closed,
 }
 
 impl Socket {
-    /// Bind the first of `addrs` that works; `false` if the rule was stopped
-    /// first. Nothing awaits between that check and `Open`, so a stop never
-    /// misses a bound socket.
+    /// Listen on every one of `addrs` that can be bound, as `ssh -L` does;
+    /// `false` if the rule was stopped first. Fails only when none can be.
+    /// Nothing awaits between that check and `Open`, so a stop never misses a
+    /// bound socket.
     fn open(&mut self, addrs: &[SocketAddr]) -> io::Result<bool> {
         if matches!(self, Socket::Closed) {
             return Ok(false);
         }
-        let listener = std::net::TcpListener::bind(addrs)?;
-        listener.set_nonblocking(true)?;
-        *self = Socket::Open(TcpListener::from_std(listener)?);
+        let (mut listeners, mut missed) = (Vec::new(), Vec::new());
+        for (index, addr) in addrs.iter().enumerate() {
+            // A resolver may list an address twice.
+            if addrs[..index].contains(addr) {
+                continue;
+            }
+            match listen(*addr) {
+                Ok(listener) => listeners.push(listener),
+                Err(err) => missed.push((addr, err)),
+            }
+        }
+        if listeners.is_empty() {
+            let last = missed.pop().map(|(_, err)| err);
+            return Err(last.unwrap_or_else(|| io::Error::other("no address to bind")));
+        }
+        for (addr, err) in missed {
+            tracing::warn!(address = %addr, error = %err, "forward skips an address");
+        }
+        *self = Socket::Open(listeners);
         Ok(true)
     }
 
-    /// Stop listening. Dropping the listener is not enough: a child forked
-    /// for a shell or a helper holds a copy of it until it execs, and the
-    /// port stays open that long. A shutdown reaches every copy.
+    /// Stop listening. Dropping a listener is not enough: a child forked for a
+    /// shell or a helper holds a copy of it until it execs, and the port stays
+    /// open that long. A shutdown reaches every copy.
     fn close(&mut self) {
-        if let Socket::Open(listener) = std::mem::replace(self, Socket::Closed) {
-            // SAFETY: a plain call on a descriptor `listener` keeps open.
-            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+        if let Socket::Open(listeners) = std::mem::replace(self, Socket::Closed) {
+            for listener in &listeners {
+                // SAFETY: a plain call on a descriptor `listener` keeps open.
+                unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+            }
         }
     }
 }
 
-/// The next connection, or `None` once the rule was stopped.
-async fn accept(socket: &Mutex<Socket>) -> Option<io::Result<TcpStream>> {
+fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    TcpListener::from_std(listener)
+}
+
+/// The next connection on any of the rule's sockets, or `None` once the rule
+/// was stopped. `turn` picks the one asked first, so that a busy one does not
+/// starve the others.
+async fn accept(socket: &Mutex<Socket>, turn: usize) -> Option<io::Result<TcpStream>> {
     poll_fn(|cx| match &*lock(socket) {
-        Socket::Open(listener) => listener
-            .poll_accept(cx)
-            .map(|accepted| Some(accepted.map(|(stream, _)| stream))),
+        Socket::Open(listeners) => {
+            let count = listeners.len();
+            for listener in listeners.iter().cycle().skip(turn % count).take(count) {
+                if let Poll::Ready(accepted) = listener.poll_accept(cx) {
+                    return Poll::Ready(Some(accepted.map(|(stream, _)| stream)));
+                }
+            }
+            Poll::Pending
+        }
         Socket::Binding | Socket::Closed => Poll::Ready(None),
     })
     .await
@@ -191,7 +225,8 @@ impl ForwardEngine {
             let conn = Arc::clone(&connection);
             Box::pin(async move {
                 let channel = conn.open_direct_tcpip(&host, port).await?;
-                Ok(Box::pin(channel.into_stream()) as BoxStream)
+                let pipe = move |local| Box::pin(relay(channel, local)) as PipeFuture;
+                Ok(Box::new(pipe) as Pipe)
             }) as OpenerFuture
         });
         Self::with_opener(opener, events)
@@ -359,7 +394,9 @@ async fn serve_rule(
         "forward listening"
     );
     let active = Arc::new(AtomicU32::new(0));
-    while let Some(accepted) = accept(&socket).await {
+    let mut turn = 0_usize;
+    while let Some(accepted) = accept(&socket, turn).await {
+        turn = turn.wrapping_add(1);
         let Ok(stream) = accepted else {
             // Out of descriptors, most likely, and the error repeats at
             // once: wait, so a flood of local connections cannot spin a
@@ -386,11 +423,11 @@ async fn handle_one(
     id: RuleId,
     rule: ForwardRule,
     active: Arc<AtomicU32>,
-    mut socket: TcpStream,
+    socket: TcpStream,
 ) {
     let opened = (inner.opener)(rule.remote_host.clone(), rule.remote_port).await;
-    let mut remote = match opened {
-        Ok(stream) => stream,
+    let pipe = match opened {
+        Ok(pipe) => pipe,
         Err(err) => {
             tracing::warn!(
                 rule = id,
@@ -409,10 +446,65 @@ async fn handle_one(
     let conns = active.fetch_add(1, Ordering::SeqCst) + 1;
     tracing::debug!(rule = id, conns, "forward connection opened");
     inner.emit(id, ForwardState::Active { conns });
-    let _ = tokio::io::copy_bidirectional(&mut socket, &mut remote).await;
+    pipe(socket).await;
     let conns = active.fetch_sub(1, Ordering::SeqCst) - 1;
     tracing::debug!(rule = id, conns, "forward connection closed");
     inner.emit(id, ForwardState::Active { conns });
+}
+
+/// Sends the channel's close when dropped: russh's halves send none, and a
+/// stop aborts a connection wherever it is.
+struct CloseOnDrop(Option<ChannelWriteHalf<client::Msg>>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(channel) = self.0.take() {
+            tokio::spawn(async move { channel.close().await });
+        }
+    }
+}
+
+/// Pipe `local` over `channel` until both directions have ended, the server
+/// has closed the channel, or one of them failed.
+///
+/// The close has to be watched for: a writer that used up the server's window
+/// waits for more, which a closed channel never gets. Neither russh's channel
+/// stream nor its writer reports the close, so the messages are read here.
+async fn relay(channel: Channel<client::Msg>, mut local: TcpStream) {
+    let (mut incoming, outgoing) = channel.split();
+    let mut remote = outgoing.make_writer();
+    let _outgoing = CloseOnDrop(Some(outgoing));
+    let (mut from_local, mut to_local) = local.split();
+    // Its sender is dropped once the server has no more to send.
+    let (server_sending, server_done) = oneshot::channel::<()>();
+
+    let download = async move {
+        let mut server_sending = Some(server_sending);
+        loop {
+            match incoming.wait().await {
+                Some(ChannelMsg::Data { data }) => to_local.write_all(&data).await?,
+                Some(ChannelMsg::Eof) => {
+                    to_local.shutdown().await?;
+                    drop(server_sending.take());
+                }
+                Some(ChannelMsg::Close) | None => return to_local.shutdown().await,
+                Some(_) => {}
+            }
+        }
+    };
+    let upload = async {
+        tokio::io::copy(&mut from_local, &mut remote).await?;
+        remote.shutdown().await?;
+        // The server may still be sending.
+        let _ = server_done.await;
+        Ok::<(), io::Error>(())
+    };
+    // The first to return ends the connection, and drops the other where it
+    // waits.
+    let _ = tokio::select! {
+        result = download => result,
+        result = upload => result,
+    };
 }
 
 #[cfg(test)]

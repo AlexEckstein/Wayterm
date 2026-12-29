@@ -433,6 +433,12 @@ A leading `~/` in `key_path` is resolved against the home directory at
 connect time, for a jump host's key too; the row keeps the path as entered,
 and `~user/` and `$VARS` are not expanded.
 
+A key file is read only when it is a regular file of at most 1 MiB, far
+above any key, since a path (an imported one, say) may name a FIFO, which
+would hold the dial, or a device that never ends. Such a `key_path` fails
+the key method before anything is sent, and such a default key file
+(§Keys and agents) is passed over.
+
 An RSA key never signs with SHA-1 (§RSA signatures).
 
 The result is `Success`, `Cancelled` (any prompt dismissed: the connect
@@ -539,6 +545,12 @@ lists at least one key within 5 s:
 Only sockets owned by the current user are used. Without an agent, an
 `agent` session fails with "no SSH agent found", or with "the SSH agent
 holds no keys" when one answered empty.
+
+An `agent` session offers the keys one by one until the server signs it in
+or stops listing `publickey`. A server that wants two keys lists it again
+after the first, and so gets the next one. When the server accepted a key
+and the sign-in still fails, the reason is that it wants another factor
+too, as for a `key` session.
 
 The default key files are `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa`. A
 key the agent holds as well is offered once. Only password sessions use
@@ -759,31 +771,38 @@ and run the target's SSH session over that stream.
 **`ssh -W` fallback.** With `ssh_options.ssh_w_fallback` set, a target
 whose direct-tcpip channel the jump hop refuses (not one it leaves
 unanswered, which times out) is reached through
-`ssh -W target:port -o BatchMode=yes -- user@jump` as the stream (OpenSSH
-never prompts on a tty Wayterm does not own; after `--` a stored user name
-is never read as an option). The child carries no secrets, `BW_SESSION`
-included (doc 05), and is killed when the connection drops. The stream does not use the jump
-hop's connection, so the target does not hold it. Trust note: on that hop
-OpenSSH — not Wayterm — verifies the host key and authenticates (its
-`known_hosts`, agent and config); the target hop is still verified and
-authenticated by Wayterm.
+`ssh -W target:port -o BatchMode=yes -- user@jump` as the stream. An IPv6
+target goes as `[address]:port`, which `ssh` needs to tell the port off.
+OpenSSH never prompts on a tty Wayterm does not own; after `--` a stored
+user name is never read as an option. The child carries no secrets,
+`BW_SESSION` included (doc 05), and is killed when the connection drops.
+The stream does not use the jump hop's connection, so the target does not
+hold it. Trust note: on that hop OpenSSH — not Wayterm — verifies the host
+key and authenticates (its `known_hosts`, agent and config); the target hop
+is still verified and authenticated by Wayterm.
 
 ## Port forwarding
 
 Rules live in `sessions.forward_rules` (doc 09 §Schema): kind, bind
 address and port, remote host and port, enabled. An empty bind address
-means loopback, never `0.0.0.0`.
+means 127.0.0.1, never `0.0.0.0`.
 
 The SSH tab's connect flow owns one `ForwardEngine` per live connection
 (`src/transport/forward.rs`):
 
-- `start(rules)` serves every enabled Local rule: one `TcpListener` each;
-  every accepted connection opens one direct-tcpip channel to the rule's
-  remote and pipes both directions with `copy_bidirectional`. A refused
-  remote closes only that socket; the listener keeps serving.
+- `start(rules)` serves every enabled Local rule: one `TcpListener` for
+  each address the bind address resolves to, as `ssh -L` does, so
+  `localhost` is served on 127.0.0.1 and ::1 alike. A rule is listening
+  once one of them is bound, and fails only when none can be. Every
+  accepted connection opens one direct-tcpip channel to the rule's remote
+  and pipes both directions until both have ended. A server that closes
+  the channel ends the connection as soon as what it had sent is written
+  to the local socket, so an upload still in progress fails there. A
+  refused remote closes only that socket; the listeners keep serving.
 - `set_enabled` toggles one rule live; `stop` closes listeners and aborts
-  the per-connection tasks. Both close the listening socket before they
-  return and report `Stopped`, so the next engine can bind the same port.
+  the per-connection tasks. Both close the rule's listening sockets before
+  they return and report `Stopped`, so the next engine can bind the same
+  port.
 - Status flows as `ForwardEvent`s — `Listening`, `Active { conns }`,
   `LastFailed { error }`, `Stopped` — one per transition.
 - Listeners close when their tab closes or lets go of its connection
@@ -859,6 +878,8 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   connect time.
 - A password session that has a saved password offers no key, so a server
   that wants a key **and** a password refuses it.
+- An `agent` or `key` session signs in with keys alone, so a server that
+  wants a password or a code as well refuses it.
 - After a rejected password, a server's own prompt replaces Wayterm's
   re-prompt whatever it asks for: where it wants only a code, a wrong saved
   password cannot be corrected during the connect, only in Settings. Nor
@@ -909,6 +930,9 @@ Re-verify these when bumping a dependency; these APIs have moved before.
 - Only Local forwards: Remote (`ssh -R`) and Dynamic (SOCKS, `ssh -D`)
   rules can be stored and are shown marked, but never start. No agent or
   X11 forwarding.
+- A forward that could bind only some of its bind address's addresses
+  shows as listening, like one that bound them all; only the log names the
+  address it skipped.
 - Jump depth is one hop. Jumped connections are not deduplicated (two tabs
   to the same target through the same bastion open two target
   connections), and have no SFTP sidebar.
