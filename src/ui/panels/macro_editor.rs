@@ -12,7 +12,7 @@ use gtk4::prelude::*;
 use crate::macros::Macro;
 use crate::macros::model::{self, MacroStep};
 use crate::macros::notation::{self, NotationError};
-use crate::ui::widgets::{Modal, button_row, set_margins, wrapped_label};
+use crate::ui::widgets::{Modal, button_row, release_wheel, set_margins, wrapped_label};
 
 /// One step being edited: the pause, and the keys as notation text.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -313,6 +313,7 @@ impl EditorInner {
         pause.set_width_chars(7);
         pause.set_value(f64::from(step.delay_ms));
         pause.set_tooltip_text(Some("Pause before this step, in milliseconds"));
+        release_wheel(&pause);
         let ms = gtk4::Label::new(Some("ms"));
         ms.add_css_class("dim-label");
 
@@ -547,6 +548,35 @@ pub(in crate::ui) mod gtk_tests {
             .iter()
             .map(|row| row.keys.text().to_string())
             .collect()
+    }
+
+    /// The wheel over a pause moves the list of steps, not the value.
+    pub(in crate::ui) fn pauses_ignore_the_wheel() {
+        let step = MacroStep {
+            delay_ms: 100,
+            keys: b"a".to_vec(),
+        };
+        let m = Macro {
+            id: 0,
+            name: "long".into(),
+            steps: vec![step; 2],
+        };
+        let editor = MacroEditor::new(None, "Edit Macro", &m);
+        // A row added later is built the same way.
+        editor.inner.apply(StepOp::Insert(2));
+        let rows = editor.inner.rows.borrow();
+        assert_eq!(rows.len(), 3);
+        for row in rows.iter() {
+            let wheels = row
+                .pause
+                .observe_controllers()
+                .iter::<gtk4::glib::Object>()
+                .flatten()
+                .filter(|c| c.is::<gtk4::EventControllerScroll>())
+                .count();
+            assert_eq!(wheels, 0);
+        }
+        editor.inner.modal.window.destroy();
     }
 
     /// Rows mirror the steps; a bad key disables Save until fixed; the

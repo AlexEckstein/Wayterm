@@ -106,11 +106,12 @@ error, never literal text, so a typo cannot reach the remote shell.
 A modal window: the name, then one row per step — its number, the pause
 in milliseconds, the keys in the notation, and buttons to insert a step
 below, move up, move down, and delete — with Add Step, a summary
-(`9 steps · 2.1 s`), and a notation reminder. A row whose keys do not
-parse is marked, the first error is shown, and Save stays disabled until
-it parses and the name is not blank. It opens after every recording
-(titled New Macro, named `Macro N`, the lowest free number) and from the
-panel's Edit. `Draft` is its display-free model.
+(`9 steps · 2.1 s`), and a notation reminder. The pause spins ignore the
+mouse wheel, so scrolling over one moves the list rather than the value.
+A row whose keys do not parse is marked, the first error is shown, and
+Save stays disabled until it parses and the name is not blank. It opens
+after every recording (titled New Macro, named `Macro N`, the lowest free
+number) and from the panel's Edit. `Draft` is its display-free model.
 
 ## Panel
 

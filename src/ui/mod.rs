@@ -104,6 +104,7 @@ mod gtk_tests {
         super::panels::side_dock::gtk_tests::sftp_panel_follows_the_current_tab();
         super::dialogs::host_picker::gtk_tests::picker_opens_the_selected_host();
         super::panels::macro_editor::gtk_tests::editor_rows_follow_the_draft();
+        super::panels::macro_editor::gtk_tests::pauses_ignore_the_wheel();
         super::panels::macros_panel::gtk_tests::panel_lists_macros_and_needs_a_terminal();
         super::panels::macros_panel::gtk_tests::panel_records_and_plays_through_the_terminal();
         super::panels::macros_panel::gtk_tests::recording_leaves_out_terminal_replies();
