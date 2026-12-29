@@ -29,7 +29,10 @@ A transport owns one channel, never the SSH session. The session is an
 `SshConnection`: one authenticated russh handle that opens session
 channels (`SSHTransport`), SFTP subsystem and exec channels (doc 07), and
 direct-tcpip channels for jump hosts and local forwards. It is a module
-boundary (AGENTS.md).
+boundary (AGENTS.md). Channels open independently of one another: one the
+server is slow to answer (a forward to a target that drops packets is
+answered only when the server gives up on it) holds up no other use of the
+connection.
 
 `ConnectionSupervisor` (one per window) shares one connection per
 (host, port, username), kept apart by whether its host key was checked,

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use russh::client::{self, Handle, Msg};
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
 use russh::{Channel, ChannelId, Disconnect};
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use zeroize::Zeroizing;
 
 use crate::transport::auth::{AuthConfig, AuthOutcome, ChallengeResponder, authenticate_chain};
@@ -42,7 +42,10 @@ pub enum AuthMethod {
 /// One authenticated SSH session. Consumers hold an `Arc`; the supervisor
 /// disconnects it after the last one lets go.
 pub struct SshConnection {
-    handle: Mutex<Handle<AppClientHandler>>,
+    /// Written only to authenticate, which needs it exclusively. Everything
+    /// else reads: a channel open waits for the server's answer, and must
+    /// not make the other consumers wait with it.
+    handle: RwLock<Handle<AppClientHandler>>,
     host: String,
     port: u16,
     username: String,
@@ -60,7 +63,7 @@ impl SshConnection {
         username: String,
     ) -> Self {
         Self {
-            handle: Mutex::new(handle),
+            handle: RwLock::new(handle),
             host,
             port,
             username,
@@ -101,7 +104,7 @@ impl SshConnection {
     /// probes).
     pub async fn open_session_channel(&self) -> Result<Channel<Msg>, TransportError> {
         self.handle
-            .lock()
+            .read()
             .await
             .channel_open_session()
             .await
@@ -118,7 +121,7 @@ impl SshConnection {
         port: u16,
     ) -> Result<Channel<Msg>, TransportError> {
         self.handle
-            .lock()
+            .read()
             .await
             .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
             .await
@@ -137,18 +140,18 @@ impl SshConnection {
     }
 
     /// Whether the session has ended: a server disconnect, or a dead link
-    /// caught by keepalives (doc 04 §Keepalives). A handle busy in another
-    /// call counts as open.
+    /// caught by keepalives (doc 04 §Keepalives). A session still
+    /// authenticating counts as open.
     pub fn is_closed(&self) -> bool {
         self.handle
-            .try_lock()
+            .try_read()
             .is_ok_and(|handle| handle.is_closed())
     }
 
     pub async fn disconnect(&self) -> Result<(), TransportError> {
         tracing::info!(host = %self.host, port = self.port, "disconnecting");
         self.handle
-            .lock()
+            .read()
             .await
             .disconnect(Disconnect::ByApplication, "", "English")
             .await
@@ -180,7 +183,7 @@ impl SshConnection {
                 "authentication cancelled at a credential prompt"
             );
         })?;
-        let mut handle = self.handle.lock().await;
+        let mut handle = self.handle.write().await;
         let outcome = authenticate_chain(&mut handle, &self.username, &config)
             .await
             .inspect_err(|err| {
