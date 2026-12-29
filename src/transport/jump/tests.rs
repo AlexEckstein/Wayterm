@@ -182,6 +182,26 @@ fn ssh_w_argv_carries_no_secrets() {
     }
 }
 
+/// `-W 2001:db8::10:22` is a "Bad stdio forwarding specification" to `ssh`:
+/// an IPv6 target goes in brackets, once.
+#[test]
+fn ssh_w_argv_brackets_an_ipv6_target() {
+    let jump = ConnectParams {
+        host: "bastion.test".to_string(),
+        port: 22,
+        username: "jumpuser".to_string(),
+    };
+    for (host, destination) in [
+        ("2001:db8::10", "[2001:db8::10]:22"),
+        ("[2001:db8::10]", "[2001:db8::10]:22"),
+        ("::1", "[::1]:22"),
+        ("192.0.2.7", "192.0.2.7:22"),
+    ] {
+        let argv = ssh_w_argv(&jump, host, 22);
+        assert_eq!(argv[..2], ["-W", destination], "{host}");
+    }
+}
+
 /// A stored user name is data: one shaped like an option must reach `ssh`
 /// as part of the destination, after the `--` that ends its options.
 #[test]
