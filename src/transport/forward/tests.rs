@@ -1,4 +1,5 @@
 use super::*;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::AsFd;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -70,7 +71,11 @@ async fn free_port() -> u16 {
 }
 
 async fn write_and_echo(port: u16, payload: &[u8]) -> Vec<u8> {
-    let mut sock = timeout(IO_WAIT, TcpStream::connect(("127.0.0.1", port)))
+    echo_at(SocketAddr::from(([127, 0, 0, 1], port)), payload).await
+}
+
+async fn echo_at(addr: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut sock = timeout(IO_WAIT, TcpStream::connect(addr))
         .await
         .expect("connect timed out")
         .expect("listener refused the connection");
@@ -246,22 +251,36 @@ async fn stopping_a_rule_frees_its_port_before_returning() {
         |engine| engine.stop(),
         |engine| engine.set_enabled(0, false),
     ];
-    for stop in stops {
+    // A name may resolve to several addresses, and a stop frees all of them.
+    for (stop, bind_addr) in stops
+        .into_iter()
+        .flat_map(|stop| [(stop, "127.0.0.1"), (stop, "localhost")])
+    {
         let (engine, mut rx) = engine_with(echo_opener(Arc::new(AtomicU32::new(0))));
         let port = free_port().await;
-        engine.start(vec![local_rule(port, "remote.test", 80, true)]);
+        engine.start(vec![ForwardRule {
+            bind_addr: bind_addr.to_string(),
+            ..local_rule(port, "remote.test", 80, true)
+        }]);
         assert_eq!(next_event(&mut rx).await.state, ForwardState::Listening);
 
-        let copy = match &*lock(&lock(&engine.inner.tasks)[&0].socket) {
-            Socket::Open(listener) => listener.as_fd().try_clone_to_owned().unwrap(),
+        let bound: Vec<_> = match &*lock(&lock(&engine.inner.tasks)[&0].socket) {
+            Socket::Open(listeners) => listeners
+                .iter()
+                .map(|listener| {
+                    let copy = listener.as_fd().try_clone_to_owned().unwrap();
+                    (listener.local_addr().unwrap(), copy)
+                })
+                .collect(),
             _ => panic!("a listening rule has an open socket"),
         };
         stop(&engine);
-        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
-        let rebound = std::net::TcpListener::bind(("127.0.0.1", port));
-        assert!(rebound.is_ok(), "{:?}", rebound.err());
+        for (addr, _copy) in &bound {
+            assert!(std::net::TcpStream::connect(addr).is_err(), "{addr}");
+            let rebound = std::net::TcpListener::bind(addr);
+            assert!(rebound.is_ok(), "{addr}: {:?}", rebound.err());
+        }
         assert_eq!(next_event(&mut rx).await.state, ForwardState::Stopped);
-        drop(copy);
     }
 }
 
@@ -369,6 +388,72 @@ async fn a_bind_failure_is_logged() {
     assert!(line.contains(&format!("bind_port={port}")), "{line}");
     assert!(!output.contains("forward listening"), "{output}");
     engine.stop();
+}
+
+/// Whether `localhost` is 127.0.0.1 and ::1 here, and both can be bound.
+async fn localhost_is_dual_stack() -> bool {
+    let resolved: Vec<SocketAddr> = lookup_host(("localhost", 0)).await.unwrap().collect();
+    let dual = resolved.iter().any(SocketAddr::is_ipv4)
+        && resolved.iter().any(SocketAddr::is_ipv6)
+        && TcpListener::bind("[::1]:0").await.is_ok();
+    if !dual {
+        println!("Skipping: localhost is not both 127.0.0.1 and ::1 here");
+    }
+    dual
+}
+
+fn both_loopbacks(port: u16) -> [SocketAddr; 2] {
+    [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+    ]
+}
+
+fn localhost_rule(port: u16) -> ForwardRule {
+    ForwardRule {
+        bind_addr: "localhost".to_string(),
+        ..local_rule(port, "remote.test", 80, true)
+    }
+}
+
+/// A client told `localhost` may take either address, as with `ssh -L`.
+#[tokio::test]
+async fn a_name_is_served_on_every_address_it_resolves_to() {
+    if !localhost_is_dual_stack().await {
+        return;
+    }
+    let (engine, mut rx) = engine_with(echo_opener(Arc::new(AtomicU32::new(0))));
+    let port = free_port().await;
+    engine.start(vec![localhost_rule(port)]);
+    assert_eq!(next_event(&mut rx).await.state, ForwardState::Listening);
+
+    for addr in both_loopbacks(port) {
+        assert_eq!(echo_at(addr, b"either-way").await, b"either-way", "{addr}");
+    }
+    engine.stop();
+    for addr in both_loopbacks(port) {
+        assert!(TcpStream::connect(addr).await.is_err(), "{addr}");
+    }
+}
+
+/// One address taken by someone else does not fail the rule.
+#[tokio::test]
+async fn a_rule_listens_on_the_addresses_it_can_bind() {
+    if !localhost_is_dual_stack().await {
+        return;
+    }
+    for taken in 0..2 {
+        let (engine, mut rx) = engine_with(echo_opener(Arc::new(AtomicU32::new(0))));
+        let port = free_port().await;
+        let _squat = TcpListener::bind(both_loopbacks(port)[taken])
+            .await
+            .unwrap();
+        engine.start(vec![localhost_rule(port)]);
+        assert_eq!(next_event(&mut rx).await.state, ForwardState::Listening);
+        let free = both_loopbacks(port)[1 - taken];
+        assert_eq!(echo_at(free, b"the-other").await, b"the-other");
+        engine.stop();
+    }
 }
 
 #[tokio::test]

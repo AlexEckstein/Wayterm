@@ -760,18 +760,22 @@ is still verified and authenticated by Wayterm.
 
 Rules live in `sessions.forward_rules` (doc 09 §Schema): kind, bind
 address and port, remote host and port, enabled. An empty bind address
-means loopback, never `0.0.0.0`.
+means 127.0.0.1, never `0.0.0.0`.
 
 The SSH tab's connect flow owns one `ForwardEngine` per live connection
 (`src/transport/forward.rs`):
 
-- `start(rules)` serves every enabled Local rule: one `TcpListener` each;
-  every accepted connection opens one direct-tcpip channel to the rule's
-  remote and pipes both directions with `copy_bidirectional`. A refused
-  remote closes only that socket; the listener keeps serving.
+- `start(rules)` serves every enabled Local rule: one `TcpListener` for
+  each address the bind address resolves to, as `ssh -L` does, so
+  `localhost` is served on 127.0.0.1 and ::1 alike. A rule is listening
+  once one of them is bound, and fails only when none can be. Every
+  accepted connection opens one direct-tcpip channel to the rule's remote
+  and pipes both directions with `copy_bidirectional`. A refused remote
+  closes only that socket; the listeners keep serving.
 - `set_enabled` toggles one rule live; `stop` closes listeners and aborts
-  the per-connection tasks. Both close the listening socket before they
-  return and report `Stopped`, so the next engine can bind the same port.
+  the per-connection tasks. Both close the rule's listening sockets before
+  they return and report `Stopped`, so the next engine can bind the same
+  port.
 - Status flows as `ForwardEvent`s — `Listening`, `Active { conns }`,
   `LastFailed { error }`, `Stopped` — one per transition.
 - Listeners close when their tab closes or lets go of its connection
@@ -897,6 +901,9 @@ Re-verify these when bumping a dependency; these APIs have moved before.
 - Only Local forwards: Remote (`ssh -R`) and Dynamic (SOCKS, `ssh -D`)
   rules can be stored and are shown marked, but never start. No agent or
   X11 forwarding.
+- A forward that could bind only some of its bind address's addresses
+  shows as listening, like one that bound them all; only the log names the
+  address it skipped.
 - Jump depth is one hop. Jumped connections are not deduplicated (two tabs
   to the same target through the same bastion open two target
   connections), and have no SFTP sidebar.

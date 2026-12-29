@@ -8,13 +8,14 @@
 //! connections.
 //!
 //! Per enabled [`ForwardKind::Local`](crate::store::model::ForwardKind)
-//! rule the engine binds one `TcpListener`; each accepted connection opens
-//! one direct-tcpip channel to the rule's remote and pipes both directions
-//! with `copy_bidirectional`. A refused remote closes only the accepted
-//! socket (reported as [`ForwardState::LastFailed`]); the listener keeps
-//! serving. `Remote`/`Dynamic` rules are not supported (doc 04
-//! §Limitations): each is skipped with one log line and a
-//! [`ForwardState::Stopped`] event, so the status snapshot stays honest.
+//! rule the engine binds one `TcpListener` per address the bind address
+//! resolves to; each accepted connection opens one direct-tcpip channel to
+//! the rule's remote and pipes both directions with `copy_bidirectional`.
+//! A refused remote closes only the accepted socket (reported as
+//! [`ForwardState::LastFailed`]); the listeners keep serving.
+//! `Remote`/`Dynamic` rules are not supported (doc 04 §Limitations): each is
+//! skipped with one log line and a [`ForwardState::Stopped`] event, so the
+//! status snapshot stays honest.
 //!
 //! The accept/copy/shutdown core runs against a `ChannelOpener` closure:
 //! unit tests inject an in-process fake, [`ForwardEngine::new`] the real
@@ -117,46 +118,80 @@ impl EngineInner {
     }
 }
 
-/// A rule's listening socket, shared by its task and the engine. An aborted
-/// task drops what it owns only once the runtime gets to it; closing the
-/// socket here frees the port at once, for the next engine to bind.
+/// A rule's listening sockets, one per address, shared by its task and the
+/// engine. An aborted task drops what it owns only once the runtime gets to
+/// it; closing the sockets here frees the port at once, for the next engine
+/// to bind.
 enum Socket {
     Binding,
-    Open(TcpListener),
+    Open(Vec<TcpListener>),
     Closed,
 }
 
 impl Socket {
-    /// Bind the first of `addrs` that works; `false` if the rule was stopped
-    /// first. Nothing awaits between that check and `Open`, so a stop never
-    /// misses a bound socket.
+    /// Listen on every one of `addrs` that can be bound, as `ssh -L` does;
+    /// `false` if the rule was stopped first. Fails only when none can be.
+    /// Nothing awaits between that check and `Open`, so a stop never misses a
+    /// bound socket.
     fn open(&mut self, addrs: &[SocketAddr]) -> io::Result<bool> {
         if matches!(self, Socket::Closed) {
             return Ok(false);
         }
-        let listener = std::net::TcpListener::bind(addrs)?;
-        listener.set_nonblocking(true)?;
-        *self = Socket::Open(TcpListener::from_std(listener)?);
+        let (mut listeners, mut missed) = (Vec::new(), Vec::new());
+        for (index, addr) in addrs.iter().enumerate() {
+            // A resolver may list an address twice.
+            if addrs[..index].contains(addr) {
+                continue;
+            }
+            match listen(*addr) {
+                Ok(listener) => listeners.push(listener),
+                Err(err) => missed.push((addr, err)),
+            }
+        }
+        if listeners.is_empty() {
+            let last = missed.pop().map(|(_, err)| err);
+            return Err(last.unwrap_or_else(|| io::Error::other("no address to bind")));
+        }
+        for (addr, err) in missed {
+            tracing::warn!(address = %addr, error = %err, "forward skips an address");
+        }
+        *self = Socket::Open(listeners);
         Ok(true)
     }
 
-    /// Stop listening. Dropping the listener is not enough: a child forked
-    /// for a shell or a helper holds a copy of it until it execs, and the
-    /// port stays open that long. A shutdown reaches every copy.
+    /// Stop listening. Dropping a listener is not enough: a child forked for a
+    /// shell or a helper holds a copy of it until it execs, and the port stays
+    /// open that long. A shutdown reaches every copy.
     fn close(&mut self) {
-        if let Socket::Open(listener) = std::mem::replace(self, Socket::Closed) {
-            // SAFETY: a plain call on a descriptor `listener` keeps open.
-            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+        if let Socket::Open(listeners) = std::mem::replace(self, Socket::Closed) {
+            for listener in &listeners {
+                // SAFETY: a plain call on a descriptor `listener` keeps open.
+                unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+            }
         }
     }
 }
 
-/// The next connection, or `None` once the rule was stopped.
-async fn accept(socket: &Mutex<Socket>) -> Option<io::Result<TcpStream>> {
+fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    TcpListener::from_std(listener)
+}
+
+/// The next connection on any of the rule's sockets, or `None` once the rule
+/// was stopped. `turn` picks the one asked first, so that a busy one does not
+/// starve the others.
+async fn accept(socket: &Mutex<Socket>, turn: usize) -> Option<io::Result<TcpStream>> {
     poll_fn(|cx| match &*lock(socket) {
-        Socket::Open(listener) => listener
-            .poll_accept(cx)
-            .map(|accepted| Some(accepted.map(|(stream, _)| stream))),
+        Socket::Open(listeners) => {
+            let count = listeners.len();
+            for listener in listeners.iter().cycle().skip(turn % count).take(count) {
+                if let Poll::Ready(accepted) = listener.poll_accept(cx) {
+                    return Poll::Ready(Some(accepted.map(|(stream, _)| stream)));
+                }
+            }
+            Poll::Pending
+        }
         Socket::Binding | Socket::Closed => Poll::Ready(None),
     })
     .await
@@ -359,7 +394,9 @@ async fn serve_rule(
         "forward listening"
     );
     let active = Arc::new(AtomicU32::new(0));
-    while let Some(accepted) = accept(&socket).await {
+    let mut turn = 0_usize;
+    while let Some(accepted) = accept(&socket, turn).await {
+        turn = turn.wrapping_add(1);
         let Ok(stream) = accepted else {
             // Out of descriptors, most likely, and the error repeats at
             // once: wait, so a flood of local connections cannot spin a
