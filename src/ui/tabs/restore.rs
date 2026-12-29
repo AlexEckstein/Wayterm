@@ -29,8 +29,8 @@ const TAB_CREATED_AT_KEY: &str = "wayterm-tab-created-at";
 /// single write.
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 
-/// Mirrors a notebook's tabs into the store. Owned by the window's close
-/// handler; the notebook's handlers only hold weak references.
+/// Mirrors a notebook's tabs into the store. Owned by the window; the
+/// notebook's handlers only hold weak references.
 pub struct TabPersistence {
     notebook: gtk4::Notebook,
     /// The welcome tab, rebuilt every launch and never saved. Found by

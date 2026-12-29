@@ -248,7 +248,9 @@ or connection detail. Missing fields default and unknown ones are
 ignored, so lists from older and newer builds both restore.
 
 `TabPersistence` (`src/ui/tabs/restore.rs`) saves on tab open, close and
-rename, debounced by 2 s so a rename is one write, and once more on exit.
+rename, debounced by 2 s so a rename is one write, and once more on exit:
+as the window closes and, since the tray's Quit and the relaunch under X11
+close no window, as the application shuts down.
 At launch it reopens the saved tabs in order (by position, then age, then
 session id) and focuses the last one. Restored session tabs connect as
 they open, like new ones but without the duplicate-tmux notice and the key
@@ -377,6 +379,9 @@ alert's, so repeated alerts replace each other.
   shortcut context for them (doc 11 §Dispatch). A focused RDP desktop
   takes those too (doc 08 §Keyboard focus).
 - Reconnect is never automatic after `SessionEnded`, by design.
+- A process that ends without shutting the application down, as on a
+  signal or a lost display server, makes no final save: tab changes from its
+  last 2 s are lost.
 - The tray answers `ProvideXdgActivationToken` but does not use the
   token, so on Wayland a restored window may not take focus.
 - A host that registers after the item was registered does not make the
