@@ -17,7 +17,7 @@ use crate::transport::auth::{AuthConfig, AuthOutcome, ChallengeResponder, authen
 use crate::transport::credentials::CredentialManager;
 use crate::transport::handshake::{HandshakeTimeout, ServerClock};
 use crate::transport::hostkey::{HostKeyDecision, HostKeyFacts, HostKeyVerifier};
-use crate::transport::keys::{KeyFile, inspect};
+use crate::transport::keys::{KeyError, KeyFile, inspect, unlock};
 use crate::transport::traffic::Traffic;
 use crate::transport::types::TransportError;
 
@@ -258,9 +258,10 @@ impl fmt::Debug for SshConnection {
 }
 
 /// Turn the preferred method into the chain's inputs. A key passphrase is
-/// looked up here; a prompt for it the user cancels aborts the connect with
-/// [`TransportError::Cancelled`] instead of falling through to a failure
-/// screen. The chain looks the password up itself, when it needs one.
+/// looked up here ([`key_passphrase`]); a prompt for it the user cancels
+/// aborts the connect with [`TransportError::Cancelled`] instead of falling
+/// through to a failure screen. The chain looks the password up itself, when
+/// it needs one.
 pub(crate) fn auth_config<'a>(
     method: &AuthMethod,
     creds: &'a CredentialManager,
@@ -283,11 +284,7 @@ pub(crate) fn auth_config<'a>(
                 Some(pw) => Some(Zeroizing::new(pw.as_bytes().to_vec())),
                 // Only an encrypted key prompts; nothing can rescue a
                 // missing or corrupt one.
-                None if key_needs_passphrase(path) => Some(
-                    creds
-                        .lookup(creds.session_id(), "key_passphrase")
-                        .ok_or(TransportError::Cancelled)?,
-                ),
+                None if key_needs_passphrase(path) => Some(key_passphrase(path, creds)?),
                 None => None,
             };
         }
@@ -309,6 +306,30 @@ fn key_needs_passphrase(path: &str) -> bool {
             ..
         }
     )
+}
+
+/// The passphrase of the encrypted key at `path`: a saved one that opens it,
+/// else what the user types, asked once. That is neither checked here nor
+/// saved.
+fn key_passphrase(
+    path: &str,
+    creds: &CredentialManager,
+) -> Result<Zeroizing<Vec<u8>>, TransportError> {
+    creds
+        .lookup_saved("key_passphrase")
+        .map(|saved| saved.secret)
+        .filter(|saved| !is_wrong_passphrase(path, saved))
+        .or_else(|| creds.ask("key_passphrase"))
+        .ok_or(TransportError::Cancelled)
+}
+
+/// Whether `passphrase` fails to open the key at `path`. A file that cannot
+/// be read or holds no usable key is not the passphrase's fault: the chain
+/// reports it.
+fn is_wrong_passphrase(path: &str, passphrase: &[u8]) -> bool {
+    // As the chain reads it.
+    let text = Zeroizing::new(String::from_utf8_lossy(passphrase).into_owned());
+    matches!(unlock(Path::new(path), Some(&text)), Err(KeyError::Locked))
 }
 
 /// Why a dial ended during key exchange, as the handler saw it.
@@ -455,9 +476,12 @@ impl client::Handler for AppClientHandler {
 mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use russh::keys::load_secret_key;
 
     use super::*;
-    use crate::transport::credentials::PromptSource;
+    use crate::transport::credentials::{CredentialSource, PromptSource};
 
     const SESSION: &str = "42";
 
@@ -553,6 +577,70 @@ mod tests {
 
         let config = auth_config(&key("/nonexistent-wayterm-key"), &creds, None).unwrap();
         assert!(config.key_passphrase.is_none(), "unreadable key: no prompt");
+    }
+
+    /// A source that answers without asking, as the keyring does.
+    struct Saved(&'static [u8]);
+
+    impl CredentialSource for Saved {
+        fn lookup(&self, _: &str, _: &str) -> Option<Zeroizing<Vec<u8>>> {
+            Some(Zeroizing::new(self.0.to_vec()))
+        }
+
+        fn source_name(&self) -> &str {
+            "saved"
+        }
+    }
+
+    /// `saved` in a saved source, then a prompt answering `typed`, and how
+    /// often it was asked.
+    fn saved_then_prompt(
+        saved: &'static [u8],
+        typed: Option<&'static [u8]>,
+    ) -> (CredentialManager, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let prompt = PromptSource::new(Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            typed.map(|typed| Zeroizing::new(typed.to_vec()))
+        }));
+        let sources: Vec<Box<dyn CredentialSource>> =
+            vec![Box::new(Saved(saved)), Box::new(prompt)];
+        (CredentialManager::for_session(SESSION, sources), asked)
+    }
+
+    /// The key's passphrase was changed, with `ssh-keygen -p` say, since it
+    /// was saved.
+    #[test]
+    fn a_saved_passphrase_that_does_not_open_the_key_is_asked_for_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = generate_test_key(dir.path(), "new-secret") else {
+            eprintln!("ssh-keygen unavailable; skipping");
+            return;
+        };
+        let method = key(path.to_string_lossy());
+        let passphrase = |creds: &CredentialManager| {
+            let config = auth_config(&method, creds, None)?;
+            let secret = config.key_passphrase.expect("an encrypted key");
+            Ok::<_, TransportError>(String::from_utf8(secret.to_vec()).unwrap())
+        };
+
+        let (creds, asked) = saved_then_prompt(b"old-secret", Some(b"new-secret"));
+        let typed = passphrase(&creds).unwrap();
+        load_secret_key(&path, Some(&typed)).expect("the key loads");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        let (creds, asked) = saved_then_prompt(b"new-secret", None);
+        assert_eq!(passphrase(&creds).unwrap(), "new-secret");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "it opens the key");
+
+        // One question: a wrong answer is the chain's to report.
+        let (creds, asked) = saved_then_prompt(b"old-secret", Some(b"wrong-too"));
+        assert_eq!(passphrase(&creds).unwrap(), "wrong-too");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        let (creds, _) = saved_then_prompt(b"old-secret", None);
+        assert!(matches!(passphrase(&creds), Err(TransportError::Cancelled)));
     }
 
     #[test]
