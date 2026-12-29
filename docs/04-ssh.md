@@ -58,7 +58,9 @@ included.
 - dialing runs host-key verification and the auth chain. Because prompts
   block until answered, the UI runs the dial on tokio's blocking pool and
   each prompt hops to the GTK main thread; a gone main loop means reject
-  or cancel.
+  or cancel. russh asks about the host key from a task of its own, on a
+  runtime worker, so the verifier runs on the blocking pool too: an open
+  question holds up no other I/O.
 
 So two tabs to the same user@host share one connection, and the SFTP
 sidebar never logs in a second time.

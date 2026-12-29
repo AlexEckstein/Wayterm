@@ -137,6 +137,14 @@ impl SessionKeySet {
         drop(self.deciding.lock().await);
     }
 
+    /// Mark a key as being decided on until the guard drops, for a decision
+    /// handed to another thread: [`Self::decided`] waits for it from now on,
+    /// not only once that thread gets to it. `None` while another decision
+    /// holds the mark.
+    pub(crate) fn deciding(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.deciding).try_lock_owned().ok()
+    }
+
     fn is_empty(&self) -> bool {
         self.lock().keys.is_empty()
     }

@@ -20,7 +20,10 @@ async fn a_paused_clock_goes_on_where_it_stopped() {
 
     let (answer, answered) = mpsc::channel();
     let asking = Arc::clone(&clock);
-    let prompt = tokio::task::spawn_blocking(move || asking.paused(|| answered.recv()));
+    let prompt = tokio::task::spawn_blocking(move || {
+        let _paused = asking.pause();
+        answered.recv()
+    });
     while clock.waited().is_some() {
         tokio::task::yield_now().await;
     }

@@ -358,7 +358,23 @@ impl client::Handler for AppClientHandler {
             key_type: key.algorithm().to_string(),
             fingerprint_sha256: key.fingerprint(HashAlg::Sha256).to_string(),
         };
-        match self.clock.paused(|| self.verifier.verify(&facts, key)) {
+        // The verifier may wait on the user for as long as they take, and
+        // this task shares its worker thread with every other session's I/O,
+        // so it runs on the blocking pool. The clock stops for all of it.
+        let decision = {
+            let _paused = self.clock.pause();
+            let verifier = self.verifier.clone();
+            let deciding = verifier.session_keys().deciding();
+            let (asked, key) = (facts.clone(), key.clone());
+            tokio::task::spawn_blocking(move || {
+                let _deciding = deciding;
+                verifier.verify(&asked, &key)
+            })
+            .await
+            // A prompt that panicked gave no answer to trust.
+            .unwrap_or(HostKeyDecision::Reject)
+        };
+        match decision {
             HostKeyDecision::Accept
             | HostKeyDecision::AcceptAndSave
             | HostKeyDecision::AcceptAndSaveSession => Ok(true),

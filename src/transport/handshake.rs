@@ -121,18 +121,10 @@ impl Default for ServerClock {
 }
 
 impl ServerClock {
-    /// Run `work`, which may block on the user, with the clock stopped.
-    pub(crate) fn paused<T>(&self, work: impl FnOnce() -> T) -> T {
-        let since = Instant::now();
-        self.pauses().since = Some(since);
-        let done = work();
-        {
-            let mut pauses = self.pauses();
-            pauses.since = None;
-            pauses.total += since.elapsed();
-        }
-        self.resumed.notify_one();
-        done
+    /// Stop the clock until the guard drops, for a wait on the user.
+    pub(crate) fn pause(&self) -> Paused<'_> {
+        self.pauses().since = Some(Instant::now());
+        Paused(self)
     }
 
     /// `None` while the clock is stopped.
@@ -157,6 +149,21 @@ impl ServerClock {
 
     fn pauses(&self) -> MutexGuard<'_, Pauses> {
         self.pauses.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Keeps a [`ServerClock`] stopped while it lives.
+pub(crate) struct Paused<'a>(&'a ServerClock);
+
+impl Drop for Paused<'_> {
+    fn drop(&mut self) {
+        {
+            let mut pauses = self.0.pauses();
+            if let Some(since) = pauses.since.take() {
+                pauses.total += since.elapsed();
+            }
+        }
+        self.0.resumed.notify_one();
     }
 }
 
