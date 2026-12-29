@@ -409,6 +409,31 @@ fn apply_import_remaps_folders_and_drops_second_hops() {
     }
 }
 
+#[test]
+fn apply_import_drops_a_jump_through_a_session_that_is_not_ssh() {
+    let sessions = vec![
+        SessionConfig {
+            name: "screen".into(),
+            session_type: SessionType::VNC,
+            ..SessionConfig::default()
+        },
+        SessionConfig {
+            name: "app".into(),
+            jump_session_id: Some(0),
+            ..SessionConfig::default()
+        },
+    ];
+    let store = SessionStore::in_memory().unwrap();
+    let report = apply_import(&store, Vec::new(), sessions, ImportReport::default()).unwrap();
+    let stored = store.list_sessions(None).unwrap();
+    assert_eq!(find(&stored, "app").jump_session_id, None);
+    assert!(
+        has_warning(&report, "\"screen\" is not an SSH session"),
+        "{:?}",
+        report.warnings
+    );
+}
+
 // ---- JSON ----
 
 /// A store with root/sub folders, nested sessions, a jump, and a root
@@ -508,6 +533,81 @@ fn json_roundtrip_keeps_nesting_and_jumps() {
     let web = &target.list_folders(Some(prod.id)).unwrap()[0];
     let web1 = &target.list_sessions(Some(web.id)).unwrap()[0];
     assert_eq!(web1.jump_session_id, Some(bastion.id));
+}
+
+/// Sessions may share a name, so a jump host is told apart by more than
+/// that: two folders each hold a `bastion` and an `app` that jumps through
+/// it.
+#[test]
+fn json_roundtrip_keeps_jumps_through_same_named_hosts_apart() {
+    let source = SessionStore::in_memory().unwrap();
+    for folder in ["prod", "staging"] {
+        let folder = source.insert_folder(folder, None).unwrap();
+        let session = |name: &str, jump_session_id| {
+            let config = SessionConfig {
+                name: name.into(),
+                folder_id: Some(folder),
+                jump_session_id,
+                ..SessionConfig::default()
+            };
+            source.insert_session(&config).unwrap()
+        };
+        let bastion = session("bastion", None);
+        session("app", Some(bastion));
+    }
+
+    let text = export_json(&source).unwrap();
+    let (folders, sessions, report) = parse_source(ImportSource::Wayterm, &text, None).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let target = SessionStore::in_memory().unwrap();
+    apply_import(&target, folders, sessions, report).unwrap();
+    for folder in target.list_folders(None).unwrap() {
+        let sessions = target.list_sessions(Some(folder.id)).unwrap();
+        assert_eq!(
+            find(&sessions, "app").jump_session_id,
+            Some(find(&sessions, "bastion").id),
+            "{}",
+            folder.name
+        );
+    }
+}
+
+/// A jump host is taken only when the document leaves no doubt which SSH
+/// session it means; otherwise the jump is dropped with a warning.
+#[test]
+fn json_import_drops_a_jump_it_cannot_place() {
+    let text = r#"{"version": 1, "sessions": [
+        {"name": "gate", "session_type": "rdp"},
+        {"name": "gate"},
+        {"name": "twin"},
+        {"name": "twin"},
+        {"name": "screen", "session_type": "vnc"},
+        {"name": "one", "jump_session": "gate"},
+        {"name": "two", "jump_session": "twin"},
+        {"name": "three", "jump_session": "screen"},
+        {"name": "four", "jump_session": "twin", "jump_session_nth": 1},
+        {"name": "five", "jump_session": "twin", "jump_session_nth": 2},
+        {"name": "six", "jump_session": "gate", "jump_session_nth": 0}
+    ]}"#;
+    let (_, sessions, report) = parse_source(ImportSource::Wayterm, text, None).unwrap();
+    let jump = |name| find(&sessions, name).jump_session_id;
+    assert_eq!(jump("one"), Some(1), "the only SSH session of that name");
+    assert_eq!(jump("four"), Some(3), "the second of the two");
+    for name in ["two", "three", "five", "six"] {
+        assert_eq!(jump(name), None, "{name}");
+    }
+    for needle in [
+        "two: jump session \"twin\" names 2 SSH sessions",
+        "three: jump session \"screen\" is not an SSH session",
+        "five: jump session \"twin\" has no jump_session_nth 2",
+        "six: jump session \"gate\" is not an SSH session",
+    ] {
+        assert!(
+            has_warning(&report, needle),
+            "{needle}: {:?}",
+            report.warnings
+        );
+    }
 }
 
 #[test]

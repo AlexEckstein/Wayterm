@@ -38,7 +38,7 @@ did next, so it never nags.
   folders parent-first, then sessions. Parsed sessions refer to their
   folder and jump host by position in the parse result; `apply_import`
   remaps both to the ids the store assigns, inserting jump targets first
-  (one hop, doc 04 §Jump hosts).
+  (one hop, through an SSH session only, doc 04 §Jump hosts).
 - **Nothing is dropped silently.** Secret fields in a source are skipped
   with a warning; unmappable entries (unsupported protocols, missing
   hosts) are warnings and count as skipped.
@@ -134,7 +134,13 @@ passphrase is never copied.
 - Folders nest, each holding its `children` and `sessions`; a top-level
   `sessions` array appears only when sessions live outside any folder.
 - Sessions are full `SessionConfig` rows without ids; a jump host is named
-  by `jump_session`, not numbered.
+  by `jump_session`, not numbered. Sessions may share a name, so when more
+  than one has it, `jump_session_nth` says which is meant, counting from 0
+  in the order an import reads the document: the top-level `sessions`, then
+  each folder's `sessions` before its `children`. An import takes a jump
+  host only if that leaves one SSH session: the one `jump_session_nth`
+  picks, or without it the only SSH session of the name. Any other jump is
+  dropped with a warning.
 - The host keys a session trusts (`host_keys`, doc 09 §Wire formats;
   doc 04 §Host key verification) travel with it, exactly as stored: they
   are public keys, not secrets. A session without any has no `host_keys`
@@ -163,6 +169,8 @@ The JSON import is also how fields the session dialog does not edit
 - A document's `host_keys` are trusted as imported: whoever wrote it
   vouches for those keys, as for the host names. The warning counts them
   but does not show their fingerprints.
+- `jump_session_nth` counts places, so adding, removing or moving a session
+  of that name in a document by hand can change which one it means.
 - An imported name is compared with the sessions in Wayterm, not with the
   items in Bitwarden or the keyring, so one that matches only an item there
   is not warned about.

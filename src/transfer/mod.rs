@@ -194,8 +194,8 @@ pub fn apply_import(
         folder_ids.push(id);
     }
 
-    // Jump targets go in first so their ids exist; one hop only (doc 04),
-    // so a target that itself jumps is never a target.
+    // Jump targets go in first so their ids exist. Only an SSH session is
+    // one, and one hop only (doc 04): a session that itself jumps is not.
     let mut session_ids: Vec<Option<i64>> = vec![None; sessions.len()];
     let (direct, jumping): (Vec<usize>, Vec<usize>) =
         (0..sessions.len()).partition(|&i| sessions[i].jump_session_id.is_none());
@@ -217,10 +217,17 @@ pub fn apply_import(
         config.jump_session_id = config.jump_session_id.and_then(|j| {
             let target = usize::try_from(j).ok();
             let id = target
-                .filter(|&t| sessions.get(t).is_some_and(|s| s.jump_session_id.is_none()))
+                .filter(|&t| {
+                    sessions.get(t).is_some_and(|s| {
+                        s.session_type.can_be_jump_host() && s.jump_session_id.is_none()
+                    })
+                })
                 .and_then(|t| session_ids.get(t).copied().flatten());
             if id.is_none() {
                 let reason = match target.and_then(|t| sessions.get(t)) {
+                    Some(peer) if !peer.session_type.can_be_jump_host() => {
+                        format!("\"{}\" is not an SSH session", peer.name)
+                    }
                     Some(peer) => format!("\"{}\" itself jumps (one hop only)", peer.name),
                     None => "target not found".to_string(),
                 };

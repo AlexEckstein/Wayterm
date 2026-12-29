@@ -1,8 +1,9 @@
 //! Wayterm's own JSON export (doc 10):
 //! `{"version":1,"folders":[{"name","icon","children":[…],"sessions":[…]}]}`.
 //! Folders own their sessions by nesting; sessions never carry ids. A
-//! jump host is named by `jump_session`. Root sessions, which have no
-//! folder, go in a top-level `sessions` array. No secret is ever in it:
+//! jump host is named by `jump_session`, with `jump_session_nth` when more
+//! than one session has that name. Root sessions, which have no folder, go
+//! in a top-level `sessions` array. No secret is ever in it:
 //! `SessionConfig` holds none. The host keys a session trusts
 //! (`host_keys`) travel with it: they are public keys.
 
@@ -39,17 +40,35 @@ struct ExportFolder {
 
 /// Every folder and session in `store`, as an export document.
 pub fn export_json(store: &SessionStore) -> serde_json::Result<String> {
+    let mut all = Vec::new();
+    reading_order(store, None, &mut all).map_err(store_error)?;
     let doc = ExportDoc {
         version: EXPORT_VERSION,
-        folders: export_folders(store, None)?,
-        sessions: export_sessions(store, None)?,
+        folders: export_folders(store, None, &all)?,
+        sessions: export_sessions(None, &all)?,
     };
     serde_json::to_string_pretty(&doc)
+}
+
+/// Add the sessions under `parent` to `out` in the order an import reads a
+/// document ([`Collector`]): a folder's own before its sub-folders'. That
+/// order is what `jump_session_nth` counts in.
+fn reading_order(
+    store: &SessionStore,
+    parent: Option<i64>,
+    out: &mut Vec<SessionConfig>,
+) -> rusqlite::Result<()> {
+    out.extend(store.list_sessions(parent)?);
+    for folder in store.list_folders(parent)? {
+        reading_order(store, Some(folder.id), out)?;
+    }
+    Ok(())
 }
 
 fn export_folders(
     store: &SessionStore,
     parent: Option<i64>,
+    all: &[SessionConfig],
 ) -> serde_json::Result<Vec<ExportFolder>> {
     store
         .list_folders(parent)
@@ -57,8 +76,8 @@ fn export_folders(
         .into_iter()
         .map(|folder| {
             Ok(ExportFolder {
-                children: export_folders(store, Some(folder.id))?,
-                sessions: export_sessions(store, Some(folder.id))?,
+                children: export_folders(store, Some(folder.id), all)?,
+                sessions: export_sessions(Some(folder.id), all)?,
                 name: folder.name,
                 icon: folder.icon,
             })
@@ -66,30 +85,41 @@ fn export_folders(
         .collect()
 }
 
+/// The sessions directly in `folder`, out of `all` of them.
 fn export_sessions(
-    store: &SessionStore,
     folder: Option<i64>,
+    all: &[SessionConfig],
 ) -> serde_json::Result<Vec<Map<String, Value>>> {
-    let sessions = store.list_sessions(folder).map_err(store_error)?;
-    sessions
-        .into_iter()
+    all.iter()
+        .filter(|session| session.folder_id == folder)
         .map(|session| {
-            let jump = session
-                .jump_session_id
-                .and_then(|id| store.get_session(id).ok())
-                .map(|peer| peer.name);
-            let Value::Object(mut fields) = serde_json::to_value(&session)? else {
+            let Value::Object(mut fields) = serde_json::to_value(session)? else {
                 unreachable!("SessionConfig serializes to an object");
             };
             for key in LOCAL_FIELDS {
                 fields.remove(key);
             }
-            if let Some(jump) = jump {
-                fields.insert("jump_session".to_string(), Value::String(jump));
+            if let Some(jump) = session.jump_session_id {
+                name_jump(&mut fields, jump, all);
             }
             Ok(fields)
         })
         .collect()
+}
+
+/// Name jump host `id` in `fields`; when other sessions share its name,
+/// `jump_session_nth` counts which of them it is, from 0.
+fn name_jump(fields: &mut Map<String, Value>, id: i64, all: &[SessionConfig]) {
+    let Some(peer) = all.iter().find(|s| s.id == id) else {
+        return;
+    };
+    fields.insert("jump_session".to_string(), peer.name.clone().into());
+    let namesakes: Vec<_> = all.iter().filter(|s| s.name == peer.name).collect();
+    if namesakes.len() > 1
+        && let Some(nth) = namesakes.iter().position(|s| s.id == id)
+    {
+        fields.insert("jump_session_nth".to_string(), nth.into());
+    }
 }
 
 /// A store read failing mid-export surfaces as a serialization error.
@@ -120,6 +150,8 @@ struct ImportSession {
     config: SessionConfig,
     #[serde(default)]
     jump_session: Option<String>,
+    #[serde(default)]
+    jump_session_nth: Option<usize>,
 }
 
 /// Parse an export document. A version above [`EXPORT_VERSION`] is an
@@ -142,7 +174,8 @@ pub fn parse(text: &str) -> Result<Parsed, ImportError> {
 struct Collector {
     folders: Vec<FolderSpec>,
     sessions: Vec<SessionConfig>,
-    jumps: Vec<Option<String>>,
+    /// Each session's `jump_session` and `jump_session_nth`.
+    jumps: Vec<Option<(String, Option<usize>)>>,
 }
 
 impl Collector {
@@ -164,34 +197,69 @@ impl Collector {
         for ImportSession {
             mut config,
             jump_session,
+            jump_session_nth,
         } in sessions
         {
             config.id = 0;
             config.folder_id = super::folder_ref(folder);
             config.jump_session_id = None;
             self.sessions.push(config);
-            self.jumps.push(jump_session);
+            self.jumps
+                .push(jump_session.map(|name| (name, jump_session_nth)));
         }
     }
 
-    /// Resolve `jump_session` names to positions (first session of that
-    /// name wins).
+    /// Resolve each `jump_session` to a position ([`jump_target`]); one it
+    /// cannot place is dropped with a warning.
     fn finish(mut self) -> Parsed {
         let mut report = ImportReport::default();
-        let mut by_name = HashMap::new();
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, session) in self.sessions.iter().enumerate() {
-            by_name.entry(session.name.clone()).or_insert(index);
+            by_name.entry(session.name.clone()).or_default().push(index);
         }
         for (index, jump) in self.jumps.into_iter().enumerate() {
-            let Some(jump) = jump else { continue };
-            match by_name.get(&jump) {
-                Some(&peer) => self.sessions[index].jump_session_id = Some(peer as i64),
-                None => report.warn(format!(
-                    "{}: jump session \"{jump}\" is not in this import, dropped",
+            let Some((jump, nth)) = jump else { continue };
+            let namesakes = by_name.get(&jump).map_or(&[][..], Vec::as_slice);
+            match jump_target(&self.sessions, namesakes, nth) {
+                Ok(peer) => self.sessions[index].jump_session_id = Some(peer as i64),
+                Err(why) => report.warn(format!(
+                    "{}: jump session \"{jump}\" {why}, dropped",
                     self.sessions[index].name
                 )),
             }
         }
         (self.folders, self.sessions, report)
+    }
+}
+
+/// The SSH session a `jump_session` means, among `namesakes` (the positions
+/// of the sessions with that name, in reading order): the one
+/// `jump_session_nth` picks, or else the only SSH session among them. `Err`
+/// says why there is none.
+fn jump_target(
+    sessions: &[SessionConfig],
+    namesakes: &[usize],
+    nth: Option<usize>,
+) -> Result<usize, String> {
+    if namesakes.is_empty() {
+        return Err("is not in this import".to_string());
+    }
+    let is_ssh = |&at: &usize| sessions[at].session_type.can_be_jump_host();
+    let not_ssh = || "is not an SSH session".to_string();
+    match nth {
+        Some(nth) => {
+            let at = namesakes
+                .get(nth)
+                .ok_or_else(|| format!("has no jump_session_nth {nth}"))?;
+            Some(*at).filter(is_ssh).ok_or_else(not_ssh)
+        }
+        None => {
+            let ssh: Vec<usize> = namesakes.iter().copied().filter(is_ssh).collect();
+            match ssh[..] {
+                [only] => Ok(only),
+                [] => Err(not_ssh()),
+                _ => Err(format!("names {} SSH sessions", ssh.len())),
+            }
+        }
     }
 }
