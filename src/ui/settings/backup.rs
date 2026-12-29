@@ -351,17 +351,28 @@ impl Ctx {
     }
 }
 
-/// Write `bytes` to `path` readable by its owner only (0o600, also when
-/// overwriting a file that had wider permissions).
+/// Write `bytes` to `path` readable by its owner only (0o600, also when it
+/// replaces a file that had wider permissions). The bytes go to a new file
+/// beside `path` that is then renamed over it, so a failure leaves what was
+/// there.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // A symlink keeps pointing where it did: its target is replaced.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let temp = target.with_file_name(format!(".wayterm-export-{:016x}", rand::random::<u64>()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.write_all(bytes)
+        .open(&temp)?;
+    let written = file
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temp, &target));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 #[cfg(test)]
@@ -442,6 +453,42 @@ mod tests {
         let meta = std::fs::metadata(&path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    /// The new export takes the old one's place rather than being written
+    /// into it, so a write that fails partway cannot damage it.
+    #[test]
+    fn export_replaces_the_old_file_instead_of_writing_into_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.json");
+        let old = dir.path().join("old.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::hard_link(&path, &old).unwrap();
+        write_private(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn export_through_a_symlink_replaces_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.json");
+        let link = dir.path().join("link.json");
+        std::fs::write(&real, "old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_private(&link, b"{}").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_failed_export_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_private(&path, b"{}").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
 

@@ -22,7 +22,9 @@ An import asks for confirmation, naming what it found and every warning
 (§Warnings), then reports what it did in the page's status line —
 imported, skipped, templates, and the first three warnings that are not
 security warnings (the rest become "…") — and refreshes the session tree. **Export** writes
-the JSON document to a chosen file.
+the JSON document to a chosen file, readable by its owner only. The
+document is written to a new file beside that one and renamed over it, so
+a failed export leaves an earlier one as it was.
 
 When the store is empty on first start, Wayterm opens this page once; the
 `import_offered` settings row records that it was shown, whatever the user
@@ -179,3 +181,5 @@ The JSON import is also how fields the session dialog does not edit
   directory bring no warning.
 - Macros (doc 12) and hotkey layouts (doc 11 §Persistence, exported
   separately) are not part of the session export.
+- An export needs a directory it can create files in, even to replace a
+  file that is itself writable.
