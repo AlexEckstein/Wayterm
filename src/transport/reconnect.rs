@@ -188,6 +188,7 @@ impl ReconnectDriver {
     /// declines rather than hanging. `state_tx`, when given, receives the
     /// status-bar transitions: `Reconnecting { attempt }` before each
     /// attempt, then `Connected`, or `Disconnected` when the run gives up.
+    /// One declined before its first attempt sends nothing.
     pub async fn run(
         &self,
         connect: ConnectFn,
@@ -255,7 +256,11 @@ impl ReconnectDriver {
                 if !confirmed {
                     tracing::info!(attempt, "reconnect: declined at the prompt");
                     emit(ReconnectEvent::Declined { attempt });
-                    set_state(TransportState::Disconnected);
+                    // Before its first attempt a run has touched nothing,
+                    // and a tab asked by hand may still be connected.
+                    if attempt > 1 {
+                        set_state(TransportState::Disconnected);
+                    }
                     return ReconnectOutcome::Declined { attempt };
                 }
             }

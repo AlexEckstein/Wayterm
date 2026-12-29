@@ -701,6 +701,51 @@ async fn run_emits_reconnecting_attempt_then_connected() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn declining_before_the_first_attempt_leaves_the_tabs_state_alone() {
+    // A run asked for by hand may find the tab still connected.
+    let mock = MockConnector::always_ok();
+    let driver = ReconnectDriver::new(ReconnectPolicy::prompt());
+    let (events, _rx) = event_channel();
+    let (state_tx, mut state_rx) = state_channel();
+
+    driver
+        .run(
+            mock.connect(),
+            &events,
+            Some(MockConfirmer::always(false).confirm()),
+            Some(&state_tx),
+        )
+        .await;
+
+    assert_eq!(drain_states(&mut state_rx), Vec::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn declining_after_a_failed_attempt_leaves_the_tab_disconnected() {
+    let mock = MockConnector::always_err();
+    let driver = ReconnectDriver::new(ReconnectPolicy::prompt());
+    let (events, _rx) = event_channel();
+    let (state_tx, mut state_rx) = state_channel();
+
+    driver
+        .run(
+            mock.connect(),
+            &events,
+            Some(MockConfirmer::yes_then_no(1).confirm()),
+            Some(&state_tx),
+        )
+        .await;
+
+    assert_eq!(
+        drain_states(&mut state_rx),
+        vec![
+            TransportState::Reconnecting { attempt: 1 },
+            TransportState::Disconnected,
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn exhausted_run_returns_the_tab_to_disconnected() {
     let mock = MockConnector::scripted(|_| Err(refusal()));
     let driver = ReconnectDriver::new(ReconnectPolicy::auto().with_max_refusals(1));

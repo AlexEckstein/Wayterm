@@ -306,6 +306,34 @@ async fn reconnect_emits_reconnecting_on_the_tabs_state_channel() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_reconnect_action_publishes_on_the_tabs_state_channel() {
+    let _guard = fresh_async().await;
+    register_connected_tab(SESSION, always_ok_connect());
+    set_tab_state(SESSION, TransportState::Connected);
+    let (events, mut states) = mpsc::unbounded_channel();
+    set_state_channel(SESSION, &events);
+    let actions = gio::SimpleActionGroup::new();
+    install_connection_actions(&actions, || Some(SESSION));
+
+    actions.activate_action(RECONNECT_ACTION, None);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let published: Vec<_> = std::iter::from_fn(|| states.try_recv().ok())
+        .filter_map(|event| match event {
+            TransportEvent::StateChanged(state) => Some(state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        published,
+        vec![
+            TransportState::Reconnecting { attempt: 1 },
+            TransportState::Connected,
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn disconnect_cancels_a_running_reconnect_loop() {
     let _guard = fresh_async().await;
     let calls = Arc::new(AtomicU32::new(0));

@@ -172,6 +172,7 @@ pub(super) async fn finish_connect(
     let prompt = resilience::reconnect_prompt(host.clone(), window_of(page).as_ref());
     resilience::set_reconnect_prompt(tab_id, prompt);
     let events = page_events(notebook, page, session, host, port);
+    resilience::set_state_channel(tab_id, &events);
     spawn_state_forward(notebook, page, generation, cancel, state_rx, events);
     let app = window_of(page).and_then(|window| window.application());
     spawn_notification_drain(notebook, page, session, notify_rx, move |alert| {

@@ -53,6 +53,9 @@ pub struct LiveTab {
     /// Asks "Reconnect?" about this tab, for a run with `reconnect_on_drop`
     /// off.
     pub prompt: Option<ConfirmFn>,
+    /// The tab's state channel, for a run its caller gives none. Weak: the
+    /// page holds the only lasting sender.
+    pub events: Option<mpsc::WeakUnboundedSender<TransportEvent>>,
 }
 
 impl LiveTab {
@@ -62,6 +65,7 @@ impl LiveTab {
             cancel,
             state,
             prompt: None,
+            events: None,
         }
     }
 }
@@ -128,6 +132,14 @@ pub fn set_reconnect_prompt(tab_id: i64, prompt: ConfirmFn) {
     }
 }
 
+/// Give a registered tab its state channel, as [`set_reconnect_prompt`]
+/// does its prompt.
+pub fn set_state_channel(tab_id: i64, events: &mpsc::UnboundedSender<TransportEvent>) {
+    if let Some(tab) = lock(&LIVE_TABS).get_mut(&tab_id) {
+        tab.events = Some(events.downgrade());
+    }
+}
+
 pub fn unregister_live_tab(tab_id: i64) {
     lock(&LIVE_TABS).remove(&tab_id);
 }
@@ -185,8 +197,9 @@ impl DisconnectAction {
 }
 
 /// `reconnect`: run a [`ReconnectDriver`] for the tab on its own token.
-/// `state_tx` (the tab's state channel) sees `Reconnecting { attempt }`;
-/// `confirm` answers prompt mode, and without one the tab's own prompt does.
+/// `state_tx` (the tab's state channel) sees `Reconnecting { attempt }`, and
+/// `confirm` answers prompt mode; without them the tab's own channel and
+/// prompt do.
 pub fn activate_reconnect(
     tab_id: Option<i64>,
     state_tx: Option<mpsc::UnboundedSender<TransportEvent>>,
@@ -199,6 +212,7 @@ pub fn activate_reconnect(
         return ReconnectAction::NoLiveTab { tab_id: Some(id) };
     };
     let confirm = confirm.or_else(|| tab.prompt.clone());
+    let state_tx = state_tx.or_else(|| tab.events.as_ref()?.upgrade());
     let run_id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
     let run_cancel = {
         let mut running = lock(&RUNNING);
@@ -365,7 +379,7 @@ pub fn reconnect_prompt(host: String, parent: Option<&gtk4::Window>) -> ConfirmF
 /// Add `win.reconnect` and `win.disconnect`, acting on the tab that
 /// `current_tab_id` names. They are added to the window itself: a
 /// separate "win" action group would hide every other `win.*` action.
-pub fn install_connection_actions<F>(window: &gtk4::ApplicationWindow, current_tab_id: F)
+pub fn install_connection_actions<F>(window: &impl IsA<gio::ActionMap>, current_tab_id: F)
 where
     F: Fn() -> Option<i64> + Clone + 'static,
 {

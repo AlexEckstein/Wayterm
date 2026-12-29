@@ -184,8 +184,9 @@ session reattaches.
 - A connect that fails with `Cancelled` or `HostKeyRejected` (denied at
   the prompt or refused by the host key policy, doc 04 §Host key
   verification), a declined prompt, or a cancelled token ends the run. A
-  declined run, or one a rejected key ended, leaves the tab
-  `Disconnected`.
+  run declined after an attempt, or one a rejected key ended, leaves the
+  tab `Disconnected`; one declined before its first attempt leaves it as
+  it was.
 - **Refused sign-ins:** with `reconnect_on_drop` on, a run gives up at its
   third attempt that fails with `AuthFailed`, since one more sign-in a
   minute could lock the account. Other failures neither count nor start
@@ -200,7 +201,8 @@ session reattaches.
   out its backoff, so the run's next attempt never replaces the
   connection the user made. Only the run stops: the tab's token stays.
 - The `reconnect` action starts a run on the current tab (a second press
-  while one runs does nothing); `disconnect` cancels its token.
+  while one runs does nothing), which publishes the same states as a run
+  a drop started. `disconnect` cancels the tab's token.
 
 Disconnect, a lost connection (at once, whatever its run does next), the
 shell's exit (§Session end) and a transport that fails to connect
