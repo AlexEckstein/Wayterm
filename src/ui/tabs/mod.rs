@@ -180,9 +180,9 @@ impl SessionTab {
     /// Open a new tab for `session`, even when one is already open, and
     /// start connecting. While another tab of the session runs tmux, the new
     /// one drops it (doc 04 §Tmux session persistence) and tells the user so,
-    /// unless they opted out. Returns
-    /// the page widget. `store` is kept on the page so the connect flow can
-    /// resolve the session's jump host at dial time (doc 04 §Jump hosts).
+    /// unless they opted out. Returns the page widget. `store` is kept on the
+    /// page so the connect flow can resolve the session's jump host at dial
+    /// time (doc 04 §Jump hosts).
     pub fn open(
         notebook: &gtk4::Notebook,
         session: &SessionConfig,
