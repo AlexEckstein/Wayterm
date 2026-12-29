@@ -111,7 +111,9 @@ mouse wheel, so scrolling over one moves the list rather than the value.
 A row whose keys do not parse is marked, the first error is shown, and
 Save stays disabled until it parses and the name is not blank. It opens
 after every recording (titled New Macro, named `Macro N`, the lowest free
-number) and from the panel's Edit. `Draft` is its display-free model.
+number) and from the panel's Edit. When the store cannot save the macro,
+the editor opens on it again with the reason, so only Cancel discards it.
+`Draft` is its display-free model.
 
 ## Panel
 

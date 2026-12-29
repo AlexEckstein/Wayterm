@@ -308,14 +308,7 @@ impl PanelInner {
             name: default_name(&self.macros.borrow()),
             steps,
         };
-        let parent = window_of(&self.root);
-        let Some(m) = MacroEditor::new(parent.as_ref(), "New Macro", &recorded).run() else {
-            return;
-        };
-        match self.store.insert_macro(&m) {
-            Ok(id) => self.refresh(Some(id)),
-            Err(err) => self.set_status(&format!("Could not save the macro: {err}")),
-        }
+        self.edit_and_store("New Macro", recorded, |m| self.store.insert_macro(m));
     }
 
     fn toggle_play(self: &Rc<Self>) {
@@ -361,13 +354,41 @@ impl PanelInner {
         let Some(current) = self.selected() else {
             return;
         };
+        self.edit_and_store("Edit Macro", current, |m| {
+            self.store.update_macro(m).map(|()| m.id)
+        });
+    }
+
+    /// Edit `m`, and `store` what the editor saves. A failed save opens
+    /// the editor on the unsaved macro again: only Cancel gives it up.
+    fn edit_and_store(
+        &self,
+        title: &str,
+        mut m: Macro,
+        store: impl Fn(&Macro) -> rusqlite::Result<i64>,
+    ) {
         let parent = window_of(&self.root);
-        let Some(edited) = MacroEditor::new(parent.as_ref(), "Edit Macro", &current).run() else {
-            return;
-        };
-        match self.store.update_macro(&edited) {
-            Ok(()) => self.refresh(Some(edited.id)),
-            Err(err) => self.set_status(&format!("Could not save the macro: {err}")),
+        let mut failure: Option<String> = None;
+        loop {
+            let editor = MacroEditor::new(parent.as_ref(), title, &m);
+            if let Some(failure) = &failure {
+                editor.show_error(failure);
+            }
+            let Some(edited) = editor.run() else {
+                return;
+            };
+            match store(&edited) {
+                Ok(id) => {
+                    self.set_status("");
+                    return self.refresh(Some(id));
+                }
+                Err(err) => {
+                    let message = format!("Could not save the macro: {err}");
+                    self.set_status(&message);
+                    failure = Some(message);
+                    m = edited;
+                }
+            }
         }
     }
 
@@ -521,6 +542,140 @@ pub(in crate::ui) mod gtk_tests {
         panel.toggle_play();
         assert_eq!(inner.status.text(), NEEDS_TERMINAL);
         assert!(inner.playing.borrow().is_none());
+    }
+
+    /// Every widget of type `W` under `widget`, in tree order.
+    fn all<W: IsA<gtk4::Widget>>(widget: &impl IsA<gtk4::Widget>) -> Vec<W> {
+        let widget = widget.upcast_ref::<gtk4::Widget>();
+        let mut found: Vec<W> = widget.downcast_ref::<W>().cloned().into_iter().collect();
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            found.extend(all::<W>(&widget));
+            child = widget.next_sibling();
+        }
+        found
+    }
+
+    /// What one editor showed: its name and key fields, and its error.
+    type Shown = (Vec<String>, String);
+
+    /// Answer every editor that opens over `window`, in order: note what
+    /// it shows, then let `answer` act on it. The editor is modal, so this
+    /// runs from the loop it spins.
+    fn on_each_editor(
+        window: &gtk4::Window,
+        seen: &Rc<RefCell<Vec<Shown>>>,
+        answer: impl Fn(usize, &gtk4::Window) + 'static,
+    ) -> glib::SourceId {
+        let (window, seen) = (window.clone(), seen.clone());
+        let mut last = None;
+        glib::timeout_add_local(Duration::from_millis(5), move || {
+            let open = gtk4::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|toplevel| toplevel.downcast::<gtk4::Window>().ok())
+                .find(|w| w.is_visible() && w.transient_for().as_ref() == Some(&window));
+            if let Some(editor) = open
+                && last.as_ref() != Some(&editor)
+            {
+                let entries = all::<gtk4::Entry>(&editor);
+                let error = all::<gtk4::Label>(&editor)
+                    .into_iter()
+                    .find(|label| label.has_css_class("error") && label.get_visible())
+                    .map(|label| label.text().to_string());
+                seen.borrow_mut().push((
+                    entries.iter().map(|e| e.text().to_string()).collect(),
+                    error.unwrap_or_default(),
+                ));
+                answer(seen.borrow().len() - 1, &editor);
+                last = Some(editor);
+            }
+            glib::ControlFlow::Continue
+        })
+    }
+
+    fn click(editor: &gtk4::Window, label: &str) {
+        let buttons = all::<gtk4::Button>(editor);
+        let button = buttons.iter().find(|b| b.label().as_deref() == Some(label));
+        button.expect("an editor button").emit_clicked();
+    }
+
+    /// A macro the store refuses is not lost: the editor opens on it again,
+    /// with the reason, until it is saved or cancelled.
+    pub(in crate::ui) fn a_macro_that_cannot_be_saved_stays_in_the_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let store = Rc::new(SessionStore::open(&path).unwrap());
+        let sql = {
+            let path = path.clone();
+            move |statement: &str| {
+                let db = rusqlite::Connection::open(&path).unwrap();
+                db.execute_batch(statement).unwrap();
+            }
+        };
+        let refuse = |what| {
+            sql(&format!(
+                "CREATE TRIGGER refuse BEFORE {what} ON macros \
+                 BEGIN SELECT RAISE(ABORT, 'no room left'); END;"
+            ));
+        };
+        let notebook = gtk4::Notebook::new();
+        let page = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        notebook.append_page(&page, None::<&gtk4::Widget>);
+        let terminal = create_terminal();
+        let backend: Arc<dyn TerminalBackend> = terminal.backend.clone();
+        let (mut pump_end, tap) = InputTap::wrap(terminal, &glib::MainContext::default());
+        SessionTab::set_terminal_for_page(page.upcast_ref(), backend.clone(), tap);
+        let panel = MacrosPanel::new(store.clone(), &notebook);
+        let window = gtk4::Window::new();
+        window.set_child(Some(panel.widget()));
+        window.present();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+
+        // A recording: the first save fails, the second goes through.
+        refuse("INSERT");
+        assert!(panel.start_recording());
+        backend.send_input(b"ls\r");
+        let mut forwarded = Vec::new();
+        spin_until(|| {
+            forwarded.extend(drain(&mut pump_end));
+            forwarded == b"ls\r"
+        });
+        let driver = on_each_editor(&window, &seen, {
+            let sql = sql.clone();
+            move |nth, editor| {
+                if nth == 1 {
+                    sql("DROP TRIGGER refuse");
+                }
+                click(editor, if nth < 2 { "Save" } else { "Cancel" });
+            }
+        });
+        panel.inner.finish_recording();
+        driver.remove();
+        let keys = vec!["Macro 1".to_string(), "ls<Enter>".to_string()];
+        assert_eq!(seen.borrow().len(), 2, "the editor opens again");
+        assert_eq!(seen.borrow()[1].0, keys);
+        assert!(seen.borrow()[1].1.ends_with("no room left"));
+        let saved = store.list_macros().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].steps, [step(0, b"ls\r")]);
+
+        // An edit: what was changed is still there, and Cancel drops it.
+        refuse("UPDATE");
+        panel.refresh(Some(saved[0].id));
+        seen.borrow_mut().clear();
+        let driver = on_each_editor(&window, &seen, |nth, editor| {
+            if nth == 0 {
+                all::<gtk4::Entry>(editor)[0].set_text("renamed");
+            }
+            click(editor, if nth == 0 { "Save" } else { "Cancel" });
+        });
+        panel.inner.edit_selected();
+        driver.remove();
+        assert_eq!(seen.borrow().len(), 2, "the editor opens again");
+        assert_eq!(seen.borrow()[1].0[0], "renamed");
+        assert!(seen.borrow()[1].1.ends_with("no room left"));
+        assert_eq!(store.list_macros().unwrap()[0].name, "Macro 1");
+        window.destroy();
     }
 
     /// Playing moves the keyboard to the terminal, so that Enter or Space

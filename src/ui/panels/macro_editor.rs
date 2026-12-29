@@ -252,6 +252,12 @@ impl MacroEditor {
         Self { inner }
     }
 
+    /// Say why the macro was not saved, until the next edit.
+    pub fn show_error(&self, message: &str) {
+        self.inner.error.set_text(message);
+        self.inner.error.set_visible(true);
+    }
+
     /// Run modally: the edited macro on Save, `None` on Cancel or close.
     /// The editor's state lives until the window closes: Save reads it.
     pub fn run(self) -> Option<Macro> {
