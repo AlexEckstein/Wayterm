@@ -34,7 +34,14 @@ chunk is also timestamped into a `Recorder`:
 - mouse and focus reports are skipped — VTE and Ghostty send them through
   the same channel once an application enables them (tmux, vim, htop),
   each as a chunk of its own: `CSI I`/`CSI O`, and X10, SGR and urxvt
-  mouse encodings.
+  mouse encodings;
+- replies to queries are skipped too: a program that asks the terminal
+  about itself (vim, fzf and tmux do) is answered through the same
+  channel, one chunk per answer. These are the `CSI` reports (device
+  attributes, status and cursor position, modes, window sizes, keyboard
+  flags and the like) and complete DCS, OSC and APC strings. Only a chunk
+  that is one such reply and nothing else is skipped, so typed or pasted
+  text that contains one is recorded.
 
 The relay sees whatever the backend sends, so recording needs nothing
 from the backend: pastes are recorded as one step, and a macro played
@@ -148,6 +155,8 @@ logged, and the database is readable by its owner only (doc 09
   and macros are not part of the session import/export (doc 10).
 - Steps are bytes, so a macro replays the bytes as recorded even if the
   terminal's keyboard mode has changed since (§Bytes, not keys).
+- A cursor position reply from row 1, columns 2 to 8, is recorded: it
+  reads like F3 with Shift, Alt or Ctrl.
 - Dragged narrower than the panel needs, the Macros panel
   is cut off on the left (doc 01 §Side dock).
 

@@ -427,7 +427,10 @@ pub(in crate::ui) mod gtk_tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::terminal::{TerminalBackend, TerminalEvent, TerminalHandle, create_terminal};
+    use crate::terminal::{
+        BackendKind, TerminalBackend, TerminalEvent, TerminalHandle, create_terminal,
+        create_terminal_for,
+    };
 
     fn spin_until(mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -497,6 +500,41 @@ pub(in crate::ui) mod gtk_tests {
         panel.toggle_play();
         assert_eq!(inner.status.text(), NEEDS_TERMINAL);
         assert!(inner.playing.borrow().is_none());
+    }
+
+    /// What a terminal answers when a program asks it something (vim, fzf
+    /// and tmux do) goes out like typed input; recording leaves it out,
+    /// from either backend.
+    pub(in crate::ui) fn recording_leaves_out_terminal_replies() {
+        // Attributes, status, mode, keyboard, version, setting, colour and
+        // size queries; the cursor position last, to wait for.
+        const QUERIES: &[u8] = b"\x1b[c\x1b[>c\x1b[=c\x1b[5n\x1b[?6n\x1b[?2004$p\
+            \x1b[?u\x1b[>q\x1bP$qm\x1b\\\x1b]4;1;?\x07\x1b[18t\x1b[6n";
+        let has = |sent: &[u8], part: &[u8]| sent.windows(part.len()).any(|w| w == part);
+        for kind in [BackendKind::Vte, BackendKind::Ghostty] {
+            let terminal = create_terminal_for(kind);
+            let backend = terminal.backend.clone();
+            let (mut pump_end, tap) = InputTap::wrap(terminal, &glib::MainContext::default());
+            tap.start_recording();
+            backend.write(QUERIES);
+            let mut sent = Vec::new();
+            spin_until(|| {
+                sent.extend(drain(&mut pump_end));
+                has(&sent, b"\x1b[1;1R")
+            });
+            for reply in [&b"\x1b[0n"[..], b"rgb:", b"\x1bP"] {
+                assert!(has(&sent, reply), "{kind:?}: {}", sent.escape_ascii());
+            }
+            backend.send_input(b"ls");
+            spin_until(|| {
+                sent.extend(drain(&mut pump_end));
+                sent.ends_with(b"ls")
+            });
+
+            let steps = tap.stop_recording().expect("was recording");
+            let keys: Vec<u8> = steps.iter().flat_map(|s| s.keys.clone()).collect();
+            assert_eq!(keys.escape_ascii().to_string(), "ls", "{kind:?}");
+        }
     }
 
     /// Record from a real VTE terminal (its input arrives through
