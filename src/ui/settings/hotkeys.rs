@@ -379,20 +379,145 @@ fn handle_captured_key(
         &SettingsView::override_prompt(&new_key, &losers),
         "The other action will be left without a shortcut.",
         "Override",
-        move || match SettingsView::apply_rebind(
-            &mut state.engine.borrow_mut(),
-            &state.store,
-            &action_id,
-            &new_key,
-            ConflictPolicy::Override,
-        ) {
-            Ok(_) => refresh_list(&list_box, &state),
-            Err(err) => tracing::warn!(
-                action = %action_id,
-                chord = %new_key,
-                error = %err,
-                "failed to override hotkey"
-            ),
+        move || {
+            // Bound first: a `match` on the call would hold the engine
+            // borrowed through its arms, and the refresh reads it.
+            let result = SettingsView::apply_rebind(
+                &mut state.engine.borrow_mut(),
+                &state.store,
+                &action_id,
+                &new_key,
+                ConflictPolicy::Override,
+            );
+            match result {
+                Ok(_) => refresh_list(&list_box, &state),
+                Err(err) => tracing::warn!(
+                    action = %action_id,
+                    chord = %new_key,
+                    error = %err,
+                    "failed to override hotkey"
+                ),
+            }
         },
     );
+}
+
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(in crate::ui) mod gtk_tests {
+    use gtk4::glib::translate::IntoGlib;
+
+    use super::*;
+    use crate::ui::gtk_tests::FatalWarnings;
+    use crate::ui::settings::gtk_tests::{descendants, wait_for};
+
+    /// The page in a window, over a fresh engine.
+    struct Shown {
+        window: gtk4::Window,
+        engine: Rc<RefCell<HotkeyEngine>>,
+        store: Rc<SessionStore>,
+    }
+
+    impl Shown {
+        fn new(store: SessionStore) -> Self {
+            let engine = Rc::new(RefCell::new(HotkeyEngine::new()));
+            let store = Rc::new(store);
+            let window = gtk4::Window::new();
+            window.set_child(Some(&page(engine.clone(), store.clone())));
+            window.present();
+            Self {
+                window,
+                engine,
+                store,
+            }
+        }
+
+        /// The row of the action called `name`.
+        fn row(&self, name: &str) -> gtk4::ListBoxRow {
+            let mut rows: Vec<gtk4::ListBoxRow> = Vec::new();
+            descendants(self.window.upcast_ref(), &mut rows);
+            rows.into_iter()
+                .find(|row| labels(row.upcast_ref()).first().map(String::as_str) == Some(name))
+                .unwrap_or_else(|| panic!("no row for {name}"))
+        }
+
+        /// The key column of `name`'s row.
+        fn key_text(&self, name: &str) -> String {
+            labels(self.row(name).upcast_ref())[1].clone()
+        }
+
+        fn click(&self, name: &str, button: &str) {
+            click(self.row(name).upcast_ref(), button);
+        }
+
+        /// The dialog open over the window.
+        fn dialog(&self) -> gtk4::Window {
+            let find = || {
+                gtk4::Window::list_toplevels()
+                    .into_iter()
+                    .filter_map(|toplevel| toplevel.downcast::<gtk4::Window>().ok())
+                    .find(|toplevel| {
+                        toplevel.is_visible()
+                            && toplevel.transient_for().as_ref() == Some(&self.window)
+                    })
+            };
+            wait_for(|| find().is_some());
+            find().unwrap()
+        }
+
+        /// Press "Capture" on `name`'s row, then the chord.
+        fn capture(&self, name: &str, key: gdk::Key, modifiers: gdk::ModifierType) {
+            self.click(name, "Capture");
+            press(&self.dialog(), key, modifiers);
+        }
+    }
+
+    fn labels(widget: &gtk4::Widget) -> Vec<String> {
+        let mut found: Vec<gtk4::Label> = Vec::new();
+        descendants(widget, &mut found);
+        found.iter().map(|label| label.text().to_string()).collect()
+    }
+
+    fn click(widget: &gtk4::Widget, label: &str) {
+        let mut buttons: Vec<gtk4::Button> = Vec::new();
+        descendants(widget, &mut buttons);
+        buttons
+            .iter()
+            .find(|button| button.label().as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("no button {label}"))
+            .emit_clicked();
+    }
+
+    /// Give a key press to the handlers on `window` until one takes it.
+    fn press(window: &gtk4::Window, key: gdk::Key, modifiers: gdk::ModifierType) {
+        let taken = window
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .flatten()
+            .filter_map(|c| c.downcast::<gtk4::EventControllerKey>().ok())
+            .any(|handler| {
+                handler.emit_by_name("key-pressed", &[&key.into_glib(), &0_u32, &modifiers])
+            });
+        assert!(taken, "nothing took {key:?}");
+    }
+
+    fn ctrl_shift() -> gdk::ModifierType {
+        gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK
+    }
+
+    /// Answering "Override" moves the chord and leaves the loser without
+    /// one, in the list and in the store.
+    pub(in crate::ui) fn override_moves_the_chord_to_the_captured_action() {
+        let _fatal = FatalWarnings::new();
+        let shown = Shown::new(SessionStore::in_memory().unwrap());
+
+        shown.capture("Copy Selection", gdk::Key::V, ctrl_shift());
+        click(shown.dialog().upcast_ref(), "Override");
+
+        wait_for(|| shown.key_text("Paste") == "(unbound)");
+        assert_eq!(shown.key_text("Copy Selection"), "Ctrl+Shift+V");
+        assert!(!shown.engine.borrow().action("paste").unwrap().enabled);
+        assert_eq!(shown.store.load_custom_hotkeys().unwrap().len(), 2);
+        shown.window.destroy();
+    }
 }
