@@ -239,8 +239,9 @@ row for an action at its default.
 Layouts export as JSON (`{"version": 1, "bindings": [...]}`,
 `src/hotkeys/transfer.rs`), deviations only, so an import onto a newer
 build keeps that build's defaults. Imported chords override what holds
-them; unknown actions, changed contexts, and keys that no longer bind are
-skipped and reported.
+them, but a disabled binding holds no chord and takes none; unknown
+actions, changed contexts, and keys that no longer bind are skipped and
+reported.
 
 ## Limitations
 

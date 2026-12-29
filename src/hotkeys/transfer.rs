@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::hotkeys::registry::{ActionContext, ActionRegistry, ConflictPolicy};
+use crate::hotkeys::trigger::ui_key_is_bindable;
 
 /// Export document schema version.
 pub const HOTKEY_EXPORT_VERSION: u32 = 1;
@@ -62,9 +63,9 @@ pub fn export_json(registry: &ActionRegistry) -> serde_json::Result<String> {
     })
 }
 
-/// Apply an export document. Its chords override whatever holds them now
-/// (the losers are unbound). Any `version` is accepted: unknown fields and
-/// actions degrade to a partial import.
+/// Apply an export document. Its enabled chords override whatever holds
+/// them now (the losers are unbound). Any `version` is accepted: unknown
+/// fields and actions degrade to a partial import.
 pub fn import_json(
     registry: &mut ActionRegistry,
     json: &str,
@@ -85,25 +86,26 @@ pub fn import_json(
             report.skipped.push(binding.action);
             continue;
         }
-        if binding.key.is_empty() {
-            // An unbind has no chord to check.
-            if let Some(action) = registry.action_mut(&binding.action) {
-                action.current_key.clear();
-                action.enabled = binding.enabled;
-                action.is_default = false;
-            }
-            report.applied.push(binding.action);
-            continue;
-        }
-        match registry.rebind_checked(&binding.action, &binding.key, ConflictPolicy::Override) {
-            Ok(displaced) => {
-                report.displaced.extend(displaced);
-                if !binding.enabled {
-                    let _ = registry.set_enabled(&binding.action, false);
+        // As with a stored row: an empty or disabled binding holds no chord
+        // and applies as it is; only a live one overrides the holder.
+        let applied = if binding.key.is_empty() || !binding.enabled {
+            (binding.key.is_empty() || ui_key_is_bindable(&binding.key))
+                && registry
+                    .apply_loaded_binding(&binding.action, &binding.key, binding.enabled)
+                    .is_ok()
+        } else {
+            match registry.rebind_checked(&binding.action, &binding.key, ConflictPolicy::Override) {
+                Ok(displaced) => {
+                    report.displaced.extend(displaced);
+                    true
                 }
-                report.applied.push(binding.action);
+                Err(_) => false,
             }
-            Err(_) => report.skipped.push(binding.action),
+        };
+        if applied {
+            report.applied.push(binding.action);
+        } else {
+            report.skipped.push(binding.action);
         }
     }
     Ok(report)
