@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use data_encoding::BASE64;
 use russh::Preferred;
-use russh::keys::known_hosts::learn_known_hosts_path;
 use russh::keys::{Algorithm, PublicKey};
 
 use crate::store::model::{HostKeyPolicy, SessionHostKey};
@@ -387,7 +386,8 @@ impl HostKeyVerifier {
                 .mode(0o700)
                 .create(dir)?;
         }
-        learn_known_hosts_path(&facts.host, facts.port, key, &path).map_err(io::Error::other)
+        let key = key.to_openssh().map_err(io::Error::other)?;
+        known_hosts::append(&path, &facts.host, facts.port, &key)
     }
 
     /// Without a home directory there is no file to trust: never one

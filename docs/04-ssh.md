@@ -372,7 +372,10 @@ the type.
   offer names only `rsa-sha2-512` and `rsa-sha2-256`: SHA-1 signatures are
   not accepted.
 - **Recording.** A new known_hosts entry (an unknown host only) goes in as
-  `host` or `[host]:port` and the key, the name as the session spells it.
+  `host` or `[host]:port` and the key, the name as the session spells it,
+  on a line of its own. Wayterm writes it itself, unbuffered and synced, so
+  that a write that fails (a full disk, a quota) is reported; what part of
+  the entry went in is cut off again.
   A name that would read in the file as anything but one plain name is
   never recorded and so never accepted, whatever the session trusts:
   blanks, control characters and any of `,*?!|#@[]`, which would make it a
@@ -799,13 +802,12 @@ same rule editor, so both accept exactly the same input.
   Channels a server opens are refused by default; Wayterm accepts none.
   The receive window refills as a channel is read, so every channel opened
   must be read or dropped.
-- **russh 0.65:** `known_hosts::learn_known_hosts_path` appends an entry
-  (lookups are Wayterm's own, §Host key verification), and
-  `Preferred::DEFAULT.key` is the host-key algorithm list that
-  `key_preference` reorders. `Preferred::compression` is the offer, from
-  `russh::compression::{ZLIB_LEGACY, NONE}`; the `flate2` default
-  feature provides zlib, and `zlib@openssh.com` waits for authentication
-  (`Compression::is_deferred`).
+- **russh 0.65:** `Preferred::DEFAULT.key` is the host-key algorithm list
+  that `key_preference` reorders (known_hosts is read and written by
+  Wayterm's own code, §Host key verification). `Preferred::compression` is
+  the offer, from `russh::compression::{ZLIB_LEGACY, NONE}`; the `flate2`
+  default feature provides zlib, and `zlib@openssh.com` waits for
+  authentication (`Compression::is_deferred`).
 - **russh-sftp 4.0:** doc 07.
 
 Re-verify these when bumping a dependency; these APIs have moved before.
