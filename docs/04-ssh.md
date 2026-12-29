@@ -523,6 +523,12 @@ Only sockets owned by the current user are used. Without an agent, an
 `agent` session fails with "no SSH agent found", or with "the SSH agent
 holds no keys" when one answered empty.
 
+An `agent` session offers the keys one by one until the server signs it in
+or stops listing `publickey`. A server that wants two keys lists it again
+after the first, and so gets the next one. When the server accepted a key
+and the sign-in still fails, the reason is that it wants another factor
+too, as for a `key` session.
+
 The default key files are `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa`. A
 key the agent holds as well is offered once. Only password sessions use
 them: a `key` session tries its own key alone, an `agent` session the
@@ -842,6 +848,8 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   connect time.
 - A password session that has a saved password offers no key, so a server
   that wants a key **and** a password refuses it.
+- An `agent` or `key` session signs in with keys alone, so a server that
+  wants a password or a code as well refuses it.
 - After a rejected password, a server's own prompt replaces Wayterm's
   re-prompt whatever it asks for: where it wants only a code, a wrong saved
   password cannot be corrected during the connect, only in Settings. Nor

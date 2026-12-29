@@ -82,6 +82,10 @@ struct Script {
     /// Stop offering a method once it has rejected something.
     drops_rejected: bool,
     accepts_key: Option<PublicKey>,
+    /// Methods still required after the accepted key.
+    then_after_key: Option<MethodKind>,
+    /// The key accepted next, when a key is what is still required.
+    second_key: Option<PublicKey>,
     /// The hash an accepted RSA key must be offered with.
     rsa_hash: Option<HashAlg>,
     /// What `server-sig-algs` says of RSA; by default it is not sent.
@@ -177,7 +181,15 @@ impl server::Handler for Server {
         _: &str,
         _: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        Ok(Auth::Accept)
+        let Some(method) = self.script.then_after_key.take() else {
+            return Ok(Auth::Accept);
+        };
+        self.script.accepts_key = self.script.second_key.take();
+        self.offers = MethodSet::from(&[method][..]);
+        Ok(Auth::Reject {
+            proceed_with_methods: Some(self.offers.clone()),
+            partial_success: true,
+        })
     }
 
     async fn auth_keyboard_interactive<'a>(
@@ -1255,6 +1267,90 @@ fn a_default_key_file_that_is_no_file_is_passed_over() {
     };
     let (result, log) = sign_in_within_5s(attempt, &fifo);
     result.unwrap();
+    assert_eq!(log, ["key"]);
+}
+
+/// `AuthenticationMethods publickey,password`: the server takes the key, and
+/// no further key is what it wants.
+#[tokio::test]
+async fn an_agent_session_names_the_second_factor_the_server_wants() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys: Vec<PrivateKey> = (0..3).map(|_| random_key()).collect();
+    let (result, log) = Attempt {
+        script: Script {
+            offers: vec![KEY],
+            accepts_key: Some(keys[0].public_key().clone()),
+            then_after_key: Some(PASSWORD),
+            ..Script::default()
+        },
+        identities: identities(dir.path(), keys, &[]),
+        agent_session: true,
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    assert_eq!(
+        failure(result),
+        "agent: the server takes the key but wants another factor too"
+    );
+    assert_eq!(log, ["key"]);
+}
+
+/// `AuthenticationMethods publickey,publickey`: the server lists `publickey`
+/// again, so the next key is its second factor, if the agent has it.
+#[tokio::test]
+async fn an_agent_session_gives_a_second_key_to_a_server_that_wants_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (random_key(), random_key());
+    for has_second in [true, false] {
+        let other = if has_second {
+            second.clone()
+        } else {
+            random_key()
+        };
+        let (result, log) = Attempt {
+            script: Script {
+                offers: vec![KEY],
+                accepts_key: Some(first.public_key().clone()),
+                then_after_key: Some(KEY),
+                second_key: Some(second.public_key().clone()),
+                ..Script::default()
+            },
+            identities: identities(
+                &dir.path().join(has_second.to_string()),
+                vec![first.clone(), other],
+                &[],
+            ),
+            agent_session: true,
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        if has_second {
+            result.unwrap();
+        } else {
+            let reason = failure(result);
+            assert!(reason.contains("wants another factor"), "{reason}");
+        }
+        assert_eq!(log, ["key", "key"]);
+    }
+}
+
+#[tokio::test]
+async fn an_agent_session_stops_when_the_server_takes_no_more_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let (result, log) = Attempt {
+        script: Script {
+            drops_rejected: true,
+            ..password_server()
+        },
+        identities: identities(dir.path(), vec![random_key(), random_key()], &[]),
+        agent_session: true,
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    assert_eq!(failure(result), "agent: no identity accepted by server");
     assert_eq!(log, ["key"]);
 }
 

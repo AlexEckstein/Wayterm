@@ -248,7 +248,11 @@ async fn plan_offers<K: Clone>(
     Ok(Offers { attempts, note })
 }
 
-/// Try each key the agent holds; `Ok(false)` if all are rejected.
+/// Why a key sign-in failed although the server accepted the key.
+const WANTS_ANOTHER_FACTOR: &str = "the server takes the key but wants another factor too";
+
+/// Try each key the agent holds while the server takes keys; `Ok(false)` if
+/// all are rejected.
 async fn try_agent_auth(
     handle: &mut Handle<AppClientHandler>,
     username: &str,
@@ -256,14 +260,29 @@ async fn try_agent_auth(
 ) -> Result<bool, String> {
     let mut agent = identities.open_agent().await?;
     let offers = plan_offers(handle, agent.keys, PublicKey::algorithm).await?;
+    let mut key_taken = false;
     for (key, hash_alg) in offers.attempts {
-        if let Ok(result) = handle
+        let signed = handle
             .authenticate_publickey_with(username, key, hash_alg, &mut agent.client)
-            .await
-            && result.success()
-        {
-            return Ok(true);
+            .await;
+        match signed {
+            Ok(AuthResult::Success) => return Ok(true),
+            Ok(AuthResult::Failure {
+                remaining_methods,
+                partial_success,
+            }) => {
+                key_taken |= partial_success;
+                // A server that wants a second key lists publickey again.
+                if !remaining_methods.contains(&MethodKind::PublicKey) {
+                    break;
+                }
+            }
+            // The agent declined to sign.
+            Err(_) => {}
         }
+    }
+    if key_taken {
+        return Err(WANTS_ANOTHER_FACTOR.into());
     }
     if offers.note.is_empty() {
         return Ok(false);
@@ -306,7 +325,7 @@ async fn try_key_auth(
             AuthResult::Failure {
                 partial_success: true,
                 ..
-            } => return Err("the server takes the key but wants another factor too".into()),
+            } => return Err(WANTS_ANOTHER_FACTOR.into()),
             AuthResult::Failure {
                 remaining_methods, ..
             } if !remaining_methods.contains(&MethodKind::PublicKey) => break,
