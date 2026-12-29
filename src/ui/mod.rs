@@ -147,8 +147,13 @@ mod gtk_tests {
         super::tabs::key_offer::gtk_tests::a_long_name_leaves_the_buttons_in_a_narrow_tab();
         super::tabs::key_offer::gtk_tests::switching_to_the_tab_never_focuses_the_bar();
         super::tabs::bar::gtk_tests::plus_follows_the_tabs_then_pins_when_they_scroll();
+        super::tabs::duplicate::gtk_tests::a_new_tab_takes_tmux_when_no_tab_holds_it();
+        super::tabs::restore::gtk_tests::a_restored_tab_keeps_its_name();
+        super::tabs::restore::gtk_tests::a_tab_outlasts_an_unreadable_session_row();
         super::main_window::gtk_tests::items_reach_the_bar_before_any_switch();
         super::main_window::gtk_tests::the_unencrypted_mark_follows_the_tab();
         super::main_window::gtk_tests::every_shortcut_has_an_action();
+        super::main_window::gtk_tests::the_tabs_are_saved_however_the_app_ends();
+        crate::app::gtk_tests::a_second_activation_brings_back_the_window();
     }
 }

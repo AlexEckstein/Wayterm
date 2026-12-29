@@ -45,6 +45,14 @@ pub fn build_tab_label(
     (label_widget, name_label)
 }
 
+/// Show `name` on `label_widget` (one built by [`build_tab_label`]); no-op
+/// for any other label.
+pub fn set_name(label_widget: &gtk4::Widget, name: &str) {
+    if let Some(label) = data::<gtk4::Label>(label_widget, NAME_LABEL_KEY) {
+        label.set_text(name);
+    }
+}
+
 /// Ask for a new name for the tab whose label is `label_widget` (one
 /// built by [`build_tab_label`]): a double-click on the name, or the
 /// `rename_tab` action. No-op for any other label.

@@ -34,8 +34,9 @@ it.
 
 Opening a session that already has a tab adds a second, independent tab.
 Each page gets a unique tab id, so the resilience registry, reconnects and
-disconnects work per tab, not per session. A duplicate SSH tab connects
-without tmux (doc 04 §Tmux session persistence).
+disconnects work per tab, not per session. An SSH tab opened while another
+of its session uses tmux connects without it (doc 04 §Tmux session
+persistence).
 
 ## The Transport trait
 
@@ -248,13 +249,20 @@ or connection detail. Missing fields default and unknown ones are
 ignored, so lists from older and newer builds both restore.
 
 `TabPersistence` (`src/ui/tabs/restore.rs`) saves on tab open, close and
-rename, debounced by 2 s so a rename is one write, and once more on exit.
+rename, debounced by 2 s so a rename is one write, and once more on exit:
+as the window closes and, since the tray's Quit and the relaunch under X11
+close no window, as the application shuts down.
 At launch it reopens the saved tabs in order (by position, then age, then
-session id) and focuses the last one. Restored session tabs connect as
-they open, like new ones but without the duplicate-tmux notice and the key
-login offer (doc 04 §The offer after a password sign-in); a tab whose
-session no longer exists reopens detached (label and close button only). A
-corrupt list costs one launch's layout, never the launch.
+session id) and focuses the last one. Each comes back under its saved
+label, so a name the user gave a tab survives the restart (a blank one
+falls back to the session's name). Restored session tabs connect as they
+open, like new ones but without the duplicate-tmux notice and the key login
+offer (doc 04 §The offer after a password sign-in); a tab whose session no
+longer exists reopens detached (label and close button only). One whose
+session is there but cannot be read, as after a downgrade from a version
+that wrote a new kind of value, reopens detached too, but keeps its session
+id, and connects again at a launch that can read the row. A corrupt list
+costs one launch's layout, never the launch.
 
 ## Status bar
 
@@ -352,6 +360,11 @@ window quits.
 A dropped connection posts a desktop notification through
 `gio::Notification`: "Wayterm" / "`session` connection lost".
 
+Wayterm has one window. A notification has no action of its own, so
+clicking it activates the application, as launching Wayterm again does;
+both show the window of the running instance, out of the tray too, and
+build no other.
+
 A program's own notifications reach the tray too (doc 02:
 `TerminalEvent::Notification`): OSC 9 and OSC 777 (`notify`) from a
 remote shell arrive as `(title, body)`, raised as engine effects like
@@ -372,6 +385,9 @@ alert's, so repeated alerts replace each other.
   shortcut context for them (doc 11 §Dispatch). A focused RDP desktop
   takes those too (doc 08 §Keyboard focus).
 - Reconnect is never automatic after `SessionEnded`, by design.
+- A process that ends without shutting the application down, as on a
+  signal or a lost display server, makes no final save: tab changes from its
+  last 2 s are lost.
 - The tray answers `ProvideXdgActivationToken` but does not use the
   token, so on Wayland a restored window may not take focus.
 - A host that registers after the item was registered does not make the

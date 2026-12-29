@@ -48,7 +48,7 @@ pub mod actions;
 pub mod bar;
 mod credentials;
 pub(crate) mod dial;
-mod duplicate;
+pub(crate) mod duplicate;
 pub mod ended;
 pub(crate) mod key_offer;
 pub mod label;
@@ -178,10 +178,11 @@ pub struct SessionTab;
 
 impl SessionTab {
     /// Open a new tab for `session`, even when one is already open, and
-    /// start connecting. A duplicate drops tmux (doc 04 §Tmux
-    /// session persistence) and tells the user so, unless they opted out. Returns
-    /// the page widget. `store` is kept on the page so the connect flow can
-    /// resolve the session's jump host at dial time (doc 04 §Jump hosts).
+    /// start connecting. While another tab of the session runs tmux, the new
+    /// one drops it (doc 04 §Tmux session persistence) and tells the user so,
+    /// unless they opted out. Returns the page widget. `store` is kept on the
+    /// page so the connect flow can resolve the session's jump host at dial
+    /// time (doc 04 §Jump hosts).
     pub fn open(
         notebook: &gtk4::Notebook,
         session: &SessionConfig,
@@ -205,18 +206,18 @@ impl SessionTab {
         Self::open_page(notebook, session, store).0
     }
 
-    /// Open the page; `true` when it is a duplicate that dropped tmux.
+    /// Open the page; `true` when it dropped tmux.
     fn open_page(
         notebook: &gtk4::Notebook,
         session: &SessionConfig,
         store: &Rc<SessionStore>,
     ) -> (gtk4::Widget, bool) {
-        let already_open = (0..notebook.n_pages()).any(|page_num| {
-            notebook
-                .nth_page(Some(page_num))
-                .is_some_and(|page| session_id_of(&page) == Some(session.id))
-        });
-        let (session, dropped_tmux) = duplicate::tab_config(session, already_open);
+        // A tab that itself connects without tmux holds nothing.
+        let tmux_held = (0..notebook.n_pages())
+            .filter_map(|page_num| existing_state(&notebook.nth_page(Some(page_num))?))
+            .filter_map(|state| state.session.get().cloned())
+            .any(|open| open.id == session.id && open.tmux_enabled);
+        let (session, dropped_tmux) = duplicate::tab_config(session, tmux_held);
         let session = Rc::new(session);
         let page = page_content(&session);
         let tab_label = build_tab_label(notebook, &page, &session);

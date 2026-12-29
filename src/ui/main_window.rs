@@ -32,6 +32,7 @@ use crate::ui::{appearance, settings};
 /// Window data keys.
 pub(crate) const SUPERVISOR_KEY: &str = "wayterm-connection-supervisor";
 const STATUS_ROUTER_KEY: &str = "wayterm-status-router";
+const TAB_PERSISTENCE_KEY: &str = "wayterm-tab-persistence";
 
 const TOGGLE_SFTP_ACTION: &str = "toggle_sftp";
 /// The `sftp` context's actions and the toolbar button each presses.
@@ -325,15 +326,18 @@ impl MainWindow {
         window.add_action(&open_settings);
 
         // Restore before watching, so the restored tabs are not re-saved as
-        // a burst of user actions. The close handler keeps the watcher alive
-        // and writes the final state.
+        // a burst of user actions. The window keeps the watcher alive, and
+        // writes the final state as it closes. Quit, from the tray or a
+        // relaunch, closes no window: the shutdown writes it then.
         let tabs = TabPersistence::new(notebook.clone(), home.upcast(), store.clone());
         tabs.restore();
         tabs.install();
+        set_data(&window, TAB_PERSISTENCE_KEY, tabs.clone());
         window.connect_close_request(move |_| {
             tabs.flush();
             gtk4::glib::Propagation::Proceed
         });
+        app.connect_shutdown(flush_tabs);
 
         window.present();
         // After presenting, so the offer opens over a visible window.
@@ -345,6 +349,16 @@ impl MainWindow {
 
     pub fn window(&self) -> &gtk4::ApplicationWindow {
         &self.window
+    }
+}
+
+/// Save the open tabs of each window `app` still has, at once. A window that
+/// was closed is no longer one of them; it saved its tabs as it closed.
+fn flush_tabs(app: &gtk4::Application) {
+    for window in app.windows() {
+        if let Some(tabs) = data::<Rc<TabPersistence>>(&window, TAB_PERSISTENCE_KEY) {
+            tabs.flush();
+        }
     }
 }
 
@@ -610,6 +624,50 @@ pub(super) mod gtk_tests {
         assert!(marked(1));
         assert!(status_text(&window).starts_with("Connected | 192.0.2.10:5900 | Unencrypted"));
         window.destroy();
+    }
+
+    /// A tab opened just before the application ends is in the saved list,
+    /// however it ends: the tray's Quit, which closes no window, or closing
+    /// the window, after which the shutdown leaves the list alone.
+    pub(in crate::ui) fn the_tabs_are_saved_however_the_app_ends() {
+        use crate::store::model::{SessionConfig, SessionType};
+        use crate::ui::tray::{TrayAction, handle_app_action};
+        let quit: fn(&gtk4::Application) = |app| handle_app_action(app, TrayAction::Quit);
+        let close: fn(&gtk4::Application) = |app| app.active_window().expect("window").close();
+        for (name, end) in [("quit-test", quit), ("close-test", close)] {
+            let app = gtk4::Application::new(
+                Some(&format!("com.alex-eckstein.wayterm.{name}")),
+                gio::ApplicationFlags::NON_UNIQUE,
+            );
+            let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+            store
+                .set_setting(settings::backup::IMPORT_OFFERED_KEY, "1")
+                .unwrap();
+            let for_activate = store.clone();
+            app.connect_activate(move |app| {
+                let hotkeys = Rc::new(RefCell::new(HotkeyEngine::new()));
+                let main = MainWindow::new(app, for_activate.clone(), hotkeys);
+                let notebook =
+                    find::<gtk4::Notebook>(main.window().upcast_ref()).expect("notebook");
+                // No host, so nothing is dialled.
+                let session = SessionConfig {
+                    name: "box".into(),
+                    session_type: SessionType::VNC,
+                    ..Default::default()
+                };
+                SessionTab::open(&notebook, &session, &for_activate);
+                // At once, well inside the save's quiet time.
+                let app = app.clone();
+                glib::idle_add_local_once(move || end(&app));
+            });
+            app.run_with_args::<&str>(&[]);
+            let saved = store.load_open_tabs().expect("saved tabs");
+            let labels: Vec<_> = saved.iter().map(|tab| tab.label.as_str()).collect();
+            assert_eq!(labels, ["box"], "{name}");
+            for window in app.windows() {
+                window.destroy();
+            }
+        }
     }
 
     /// Every action in doc 11's table has a window action behind it and a
