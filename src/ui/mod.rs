@@ -117,6 +117,7 @@ mod gtk_tests {
         super::settings::hotkeys::gtk_tests::capture_waits_past_a_modifier_of_the_layout();
         super::settings::hotkeys::gtk_tests::capture_says_why_a_key_cannot_be_used();
         super::settings::hotkeys::gtk_tests::a_failed_save_is_reported();
+        super::settings::hotkeys::gtk_tests::closing_the_window_frees_the_page();
         super::tabs::gtk_tests::terminal_notifications_reach_the_desktop_hook();
         super::tabs::gtk_tests::focusing_a_tab_moves_focus_to_its_terminal();
         super::tabs::gtk_tests::reconnect_does_not_steal_focus();

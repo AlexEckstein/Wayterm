@@ -266,10 +266,13 @@ fn build_row(
     {
         let action_id = row.id.clone();
         let display_name = row.display_name.clone();
-        let list_box = list_box.clone();
+        // Weak: the button sits in the list its handler works on.
+        let list_box = list_box.downgrade();
         let state = Rc::clone(state);
         capture_button.connect_clicked(move |_| {
-            open_capture_dialog(&action_id, &display_name, &list_box, &state);
+            if let Some(list_box) = list_box.upgrade() {
+                open_capture_dialog(&action_id, &display_name, &list_box, &state);
+            }
         });
     }
 
@@ -279,9 +282,12 @@ fn build_row(
     {
         let action_id = row.id.clone();
         let default_key = row.default_key.clone();
-        let list_box = list_box.clone();
+        let list_box = list_box.downgrade();
         let state = Rc::clone(state);
         reset_button.connect_clicked(move |_| {
+            let Some(list_box) = list_box.upgrade() else {
+                return;
+            };
             let reset_id = action_id.clone();
             apply_asking(
                 &action_id,
@@ -327,6 +333,7 @@ fn open_capture_dialog(
         .and_then(|root| root.downcast::<gtk4::Window>().ok())
     {
         dialog.set_transient_for(Some(&parent));
+        dialog.set_destroy_with_parent(true);
     }
 
     let prompt = gtk4::Label::new(Some(&format!(
@@ -339,11 +346,16 @@ fn open_capture_dialog(
     let key_controller = gtk4::EventControllerKey::new();
     key_controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
     {
-        let dialog = dialog.clone();
+        // Weak: the dialog holds this handler, and the list must not
+        // outlive its window.
+        let dialog = dialog.downgrade();
         let action_id = action_id.to_string();
-        let list_box = list_box.clone();
+        let list_box = list_box.downgrade();
         let state = Rc::clone(state);
         key_controller.connect_key_pressed(move |controller, key, _keycode, modifier_state| {
+            let (Some(dialog), Some(list_box)) = (dialog.upgrade(), list_box.upgrade()) else {
+                return glib::Propagation::Proceed;
+            };
             if SettingsView::is_cancel_key(key) {
                 dialog.close();
                 return glib::Propagation::Stop;
@@ -596,6 +608,26 @@ pub(in crate::ui) mod gtk_tests {
         wait_for(|| shown.key_text("New Tab") == "Ctrl+Shift+T");
         assert_eq!(shown.key_text("Copy Selection"), "(unbound)");
         shown.window.destroy();
+    }
+
+    /// Closing the window frees the page: no handler holds on to the list,
+    /// also not one of a capture window that has come and gone.
+    pub(in crate::ui) fn closing_the_window_frees_the_page() {
+        let _fatal = FatalWarnings::new();
+        let shown = Shown::new(SessionStore::in_memory().unwrap());
+        let mut lists: Vec<gtk4::ListBox> = Vec::new();
+        descendants(shown.window.upcast_ref(), &mut lists);
+        let list = lists.remove(0).downgrade();
+        shown.click("Copy Selection", "Capture");
+        press(
+            &shown.dialog(),
+            gdk::Key::Escape,
+            gdk::ModifierType::empty(),
+        );
+
+        shown.window.destroy();
+        drop(shown);
+        wait_for(|| list.upgrade().is_none());
     }
 
     /// A key that cannot be bound is refused in the capture window, which
