@@ -131,7 +131,9 @@ bookmark are host, port and user; nothing else is mapped. `[Passwords]` and
 A YAML export. Entries live under `environments` (or at the top level),
 keyed by uuid; `_is_group` marks a folder and `parent` names its parent's
 uuid (`__PAC__ROOT__` is the root). Any field naming a password or
-passphrase is never copied.
+passphrase is never copied, apart from `passphrase user`, which holds a
+user name: a `publickey` entry takes it as the login, and `user` when it is
+empty.
 
 A file with a line indented more than 128 columns, the `- `, `? ` and `: `
 before its content included, is a parse error. The YAML reader calls itself

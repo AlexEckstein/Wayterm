@@ -999,7 +999,8 @@ environments:
     method: SSH
     ip: db01.dc
     port: 2222
-    user: postgres
+    user: ''
+    passphrase user: postgres
     auth type: publickey
     public key: /home/u/.ssh/id_db
     pass: c2VjcmV0LXZhbHVl
@@ -1040,6 +1041,7 @@ fn asbru_fixture() {
     assert_eq!(report.skipped, 1);
     assert!(has_warning(&report, "modem: method \"Serial (cu)\""));
     assert!(has_warning(&report, "secret skipped: pass, passphrase"));
+    assert!(!has_warning(&report, "passphrase user"));
     assert!(has_warning(
         &report,
         "Asbru fields not imported: description, terminal options"
@@ -1052,6 +1054,20 @@ fn asbru_fixture() {
     let dc = &store.list_folders(None).unwrap()[0];
     let rack = &store.list_folders(Some(dc.id)).unwrap()[0];
     assert_eq!(store.list_sessions(Some(rack.id)).unwrap()[0].name, "db01");
+}
+
+/// A public key entry logs in as its `passphrase user`, else as its `user`;
+/// any other entry as its `user`.
+#[test]
+fn asbru_login_by_auth_type() {
+    let login = |fields: &str| {
+        let text = format!("s: {{name: s, method: SSH, ip: h, user: u, {fields}}}\n");
+        let (_, sessions, _) = parse_source(ImportSource::Asbru, &text, None).unwrap();
+        sessions[0].username.clone().unwrap()
+    };
+    assert_eq!(login("auth type: publickey, passphrase user: ada"), "ada");
+    assert_eq!(login("auth type: publickey, passphrase user: ''"), "u");
+    assert_eq!(login("auth type: userpass, passphrase user: ada"), "u");
 }
 
 #[test]
