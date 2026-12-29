@@ -908,6 +908,26 @@ fn remmina_rdp_size_and_depth() {
     assert!(report.warnings.is_empty());
 }
 
+/// Values are read as GLib writes them into a key file; a backslash that
+/// starts no escape stays.
+#[test]
+fn remmina_values_are_unescaped() {
+    let profile = [
+        "[remmina]",
+        r"name=\sbuild\tbox\\",
+        "protocol=RDP",
+        "server=h",
+        r"username=CORP\\ada",
+        r"domain=a\nb\rc\q\",
+    ]
+    .join("\n");
+    let (_, sessions, _) = parse_source(ImportSource::Remmina, &profile, None).unwrap();
+    let s = &sessions[0];
+    assert_eq!(s.username.as_deref(), Some(r"CORP\ada"));
+    assert_eq!(s.name, " build\tbox\\");
+    assert_eq!(s.rdp_domain.as_deref(), Some("a\nb\rc\\q\\"));
+}
+
 const MOBAXTERM: &str = "\
 [Bookmarks]
 SubRep=

@@ -108,7 +108,9 @@ source, though only the JSON reader sets more than a key path:
 
 ### Remmina
 
-One `.remmina` file is one session. `group=` (`/`-nested) is the folder;
+One `.remmina` file is one session. It is a GLib key file, so in a value
+`\s`, `\n`, `\t`, `\r` and `\\` are read as the characters they stand for;
+any other backslash is kept. `group=` (`/`-nested) is the folder;
 `server=` splits as `[user@]host[:port]`. Password and passphrase lines are
 never copied: each is a "secret skipped" warning. An RDP profile's
 `resolution_width` and `resolution_height` are taken when above 0, and its

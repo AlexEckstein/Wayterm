@@ -18,6 +18,32 @@ const SECRET_KEYS: [&str; 6] = [
     "gateway_password",
 ];
 
+/// The value a key file line stands for: Remmina writes GLib key files,
+/// whose escapes are `\s`, `\n`, `\t`, `\r` and `\\`. Any other backslash
+/// stays as it is written.
+fn unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            other => {
+                out.push('\\');
+                out.extend(other);
+            }
+        }
+    }
+    out
+}
+
 pub fn parse(text: &str) -> Parsed {
     let mut report = ImportReport::default();
     let mut fields: HashMap<String, String> = HashMap::new();
@@ -41,7 +67,7 @@ pub fn parse(text: &str) -> Parsed {
             }
             continue;
         }
-        fields.entry(key).or_insert_with(|| value.to_string());
+        fields.entry(key).or_insert_with(|| unescape(value));
     }
 
     let get = |key: &str| {
