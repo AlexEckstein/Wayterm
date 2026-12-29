@@ -257,8 +257,11 @@ label, so a name the user gave a tab survives the restart (a blank one
 falls back to the session's name). Restored session tabs connect as they
 open, like new ones but without the duplicate-tmux notice and the key login
 offer (doc 04 §The offer after a password sign-in); a tab whose session no
-longer exists reopens detached (label and close button only). A corrupt
-list costs one launch's layout, never the launch.
+longer exists reopens detached (label and close button only). One whose
+session is there but cannot be read, as after a downgrade from a version
+that wrote a new kind of value, reopens detached too, but keeps its session
+id, and connects again at a launch that can read the row. A corrupt list
+costs one launch's layout, never the launch.
 
 ## Status bar
 

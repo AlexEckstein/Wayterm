@@ -6,7 +6,7 @@
 //! one write rather than one per keystroke, and once more on exit. Restored
 //! session tabs connect as they open, like new ones but without the
 //! duplicate-tmux notice and the key login offer; a tab whose session is
-//! gone reopens detached.
+//! gone, or cannot be read, reopens detached.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -24,6 +24,9 @@ use crate::ui::widgets::{centered_label, data, set_data};
 
 /// A page's creation time (unix millis), so restored tabs keep their age.
 const TAB_CREATED_AT_KEY: &str = "wayterm-tab-created-at";
+/// The session of a detached page whose row could not be read, still saved
+/// with its tab.
+const UNREAD_SESSION_KEY: &str = "wayterm-tab-unread-session";
 
 /// Quiet time before a save, so a rename (one signal per keystroke) is a
 /// single write.
@@ -183,9 +186,15 @@ impl TabPersistence {
                 tracing::warn!(
                     session = id,
                     error = %err,
-                    "a saved tab's session no longer exists; restoring it unconnected"
+                    "could not load a saved tab's session; restoring it unconnected"
                 );
-                self.open_detached(&tab.label)
+                let content = self.open_detached(&tab.label);
+                // Only a deleted row ends the tab's link to its session: one
+                // a newer version wrote, or a database fault, may pass.
+                if !matches!(err, rusqlite::Error::QueryReturnedNoRows) {
+                    set_data(&content, UNREAD_SESSION_KEY, id);
+                }
+                content
             }
             None => self.open_detached(&tab.label),
         };
@@ -208,7 +217,8 @@ impl TabPersistence {
 
     fn page_info(&self, page_num: u32) -> Option<PageInfo> {
         let content = self.notebook.nth_page(Some(page_num))?;
-        let session_id = session_id_of(&content);
+        let session_id =
+            session_id_of(&content).or_else(|| data::<i64>(&content, UNREAD_SESSION_KEY));
         // An empty label would restore as a blank tab: fall back to the
         // session's stored name.
         let label = self
@@ -294,6 +304,57 @@ pub(in crate::ui) mod gtk_tests {
         assert_eq!(tabs.restore(), 3);
         // A blank label keeps the session's name, so no tab is nameless.
         assert_eq!(shown_names(&notebook), ["build box", "web logs", "web"]);
+        close_all(&notebook);
+    }
+
+    /// A row that is there but cannot be read, as one a newer version wrote,
+    /// keeps its tab; only a deleted row's tab is detached for good.
+    pub(in crate::ui) fn a_tab_outlasts_an_unreadable_session_row() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let path = data.path().join("wayterm.sqlite3");
+        let store = Rc::new(SessionStore::open(&path).expect("store"));
+        // No host, so nothing is dialled.
+        let session = SessionConfig {
+            name: "web".into(),
+            session_type: SessionType::VNC,
+            ..Default::default()
+        };
+        let unreadable = store.insert_session(&session).unwrap();
+        let deleted = store.insert_session(&session).unwrap();
+        store.delete_session(deleted).unwrap();
+        let raw = rusqlite::Connection::open(&path).expect("second connection");
+        let set_type = |kind: &str| {
+            raw.execute(
+                "UPDATE sessions SET type = ?1 WHERE id = ?2",
+                rusqlite::params![kind, unreadable],
+            )
+            .unwrap();
+        };
+        set_type("\"Telnet\"");
+        store
+            .save_open_tabs(&[
+                TabState::session(unreadable, "web", 0, 0),
+                TabState::session(deleted, "gone", 0, 1),
+            ])
+            .unwrap();
+        let saved_ids = || -> Vec<Option<i64>> {
+            let saved = store.load_open_tabs().expect("saved tabs");
+            saved.into_iter().map(|tab| tab.session_id).collect()
+        };
+
+        let (notebook, tabs) = notebook_with_home(&store);
+        assert_eq!(tabs.restore(), 2);
+        assert_eq!(shown_names(&notebook), ["web", "gone"]);
+        tabs.flush();
+        assert_eq!(saved_ids(), [Some(unreadable), None]);
+        close_all(&notebook);
+
+        // Once the row reads again, its tab is a session tab again.
+        set_type("\"vnc\"");
+        let (notebook, tabs) = notebook_with_home(&store);
+        tabs.restore();
+        let first = notebook.nth_page(Some(1)).expect("the first tab");
+        assert_eq!(session_id_of(&first), Some(unreadable));
         close_all(&notebook);
     }
 }
