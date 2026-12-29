@@ -104,6 +104,12 @@ pub fn parse(text: &str) -> Parsed {
     };
 
     let (server_user, host, port) = split_server(server);
+    // `user@` and `:22` name no host.
+    if host.trim().is_empty() {
+        report.skipped += 1;
+        report.warn(format!("{name}: no host, skipped"));
+        return (Vec::new(), Vec::new(), report);
+    }
     let port = port.unwrap_or_else(|text| {
         report.warn(format!(
             "{name}: port in \"{text}\" is not a number, ignored"
@@ -190,5 +196,17 @@ mod tests {
         let (_, sessions, report) = parse("[remmina]\nname=x\nprotocol=SSH\n");
         assert!(sessions.is_empty());
         assert_eq!(report.skipped, 1);
+    }
+
+    #[test]
+    fn server_without_a_host_is_skipped() {
+        for server in ["user@", ":22"] {
+            let (_, sessions, report) = parse(&format!(
+                "[remmina]\nname=x\nprotocol=SSH\nserver={server}\n"
+            ));
+            assert!(sessions.is_empty(), "{server}");
+            assert_eq!(report.skipped, 1, "{server}");
+            assert_eq!(report.warnings[0].text, "x: no host, skipped", "{server}");
+        }
     }
 }
