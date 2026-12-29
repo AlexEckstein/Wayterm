@@ -55,7 +55,8 @@ did next, so it never nags.
   and the key would go unused. A method the source names is kept; one
   Wayterm cannot map is a warning and leaves the method unset.
 - **Files:** only regular files are read (a symlink to one is fine); a
-  FIFO is opened non-blocking and refused, never waited on.
+  FIFO is opened non-blocking and refused, never waited on. They are read as
+  UTF-8, but for a MobaXterm export (§MobaXterm).
 
 ### Warnings
 
@@ -120,7 +121,8 @@ with a warning.
 
 ### MobaXterm
 
-A `.ini` / `.mxtsessions` export. Every `[Bookmarks…]` section is one
+A `.ini` / `.mxtsessions` export. It comes from Windows, so a file that is
+not UTF-8 is read as Windows-1252. Every `[Bookmarks…]` section is one
 folder, its `SubRep=` path (`\`-separated) the nesting; each other line is
 a bookmark, `name=#type#field%field%…#…`. Fields 1–3 of an SSH, RDP or VNC
 bookmark are host, port and user; nothing else is mapped. `[Passwords]` and

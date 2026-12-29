@@ -16,7 +16,7 @@ use crate::store::SessionStore;
 use crate::store::model::SessionConfig;
 use crate::transfer::{
     FolderSpec, ImportError, ImportReport, ImportSource, Parsed, WarningKind, apply_import,
-    export_json, parse_source, read_source,
+    export_json, parse_source, read_import,
 };
 use crate::ui::widgets::{confirm, confirm_with, picked_path};
 
@@ -54,7 +54,7 @@ fn ssh_dir() -> Option<PathBuf> {
 /// Read and parse `path` as `source`. Relative `Include`s resolve against
 /// the file's own directory, falling back to `~/.ssh`.
 fn parse_file(source: ImportSource, path: &Path) -> Result<Parsed, ImportError> {
-    let text = read_source(path)?;
+    let text = read_import(source, path)?;
     let base_dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -419,6 +419,25 @@ mod tests {
         let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["db", "*.lab", "web"]);
         assert_eq!((folders.len(), report.templates), (0, 1));
+    }
+
+    /// A MobaXterm export comes from Windows and need not be UTF-8; the other
+    /// sources must be.
+    #[test]
+    fn parse_file_reads_a_windows_1252_mobaxterm_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sessions.mxtsessions");
+        std::fs::write(&file, b"[Bookmarks]\nB\xfcro \x80\x96=#109#0%h%22%u%\n").unwrap();
+        let (_, sessions, _) = parse_file(ImportSource::MobaXterm, &file).unwrap();
+        assert_eq!(sessions[0].name, "Büro €–");
+        assert!(matches!(
+            parse_file(ImportSource::Asbru, &file),
+            Err(ImportError::Io(_))
+        ));
+
+        std::fs::write(&file, "[Bookmarks]\nBüro=#109#0%h%22%u%\n").unwrap();
+        let (_, sessions, _) = parse_file(ImportSource::MobaXterm, &file).unwrap();
+        assert_eq!(sessions[0].name, "Büro");
     }
 
     /// A report from a document whose sessions each miss their jump host,
