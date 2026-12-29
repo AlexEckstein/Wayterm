@@ -136,11 +136,14 @@ back if nothing else holds it, so it never pulls focus out of the SFTP
 sidebar or the session tree. Moving to a tab with `next_tab`,
 `prev_tab` or `goto_tab_N` (doc 11 §Handlers) puts focus in its terminal
 too, since the user asked for that tab; left alone, GTK parks it on the
-tab bar.
+tab bar. On a VNC page it goes to the desktop (doc 08 §Tabs), both there
+and when closing another tab leaves that one current.
 
 Every page shows one of the shared status views (`src/ui/tabs/views.rs`):
 connecting (with Cancel), disconnected, or an error with Retry and Close
-Tab.
+Tab. A view that replaces a terminal takes it off the page, so the
+terminal shortcuts and the macro recorder leave it alone (doc 11
+§Dispatch).
 
 ## Lifecycle
 
@@ -171,31 +174,48 @@ current.
 
 The reader emits `ConnectionLost` (over SSH, a silently dead link is
 caught by keepalives, doc 04 §Keepalives) and a tray alert is posted
-(§Tray). With `reconnect_on_drop` on (the default) the reconnect driver
-retries on its own; off, it asks before each attempt ("Reconnect to
-`host`? (attempt N)", No / Reconnect). Every attempt is a fresh connect
-through the supervisor, so a tmux session reattaches.
+(§Tray). The drop starts a reconnect run. With `reconnect_on_drop` on
+(the default) it retries on its own; off, it asks before each attempt
+("Reconnect to `host`? (attempt N)", No / Reconnect), the first time once
+the first backoff is over. The dialog sits over the window and names the
+tab's host, or a serial line's `device@baud`, as several tabs can drop at
+once. Every attempt is a fresh connect through the supervisor, so a tmux
+session reattaches.
 
 - **Backoff:** 1 s, 2 s, 5 s, 10 s, then every 60 s, applied before every
-  attempt, the first included. Attempts are unlimited while the tab is
-  open; each publishes `Reconnecting { attempt }`.
-- A connect that fails with `Cancelled`, a declined prompt, or a cancelled
-  token ends the run; a declined or exhausted run leaves the tab
-  `Disconnected`.
+  attempt, the first included. Attempts go on while the tab is open, up
+  to the limit below; each publishes `Reconnecting { attempt }`.
+- A connect that fails with `Cancelled` or `HostKeyRejected` (denied at
+  the prompt or refused by the host key policy, doc 04 §Host key
+  verification), a declined prompt, or a cancelled token ends the run. A
+  run declined after an attempt, or one a rejected key ended, leaves the
+  tab `Disconnected`; one declined before its first attempt leaves it as
+  it was.
+- **Refused sign-ins:** with `reconnect_on_drop` on, a run gives up at its
+  third attempt that fails with `AuthFailed`, since one more sign-in a
+  minute could lock the account. Other failures neither count nor start
+  the count over, so a machine without a network keeps trying; each run
+  counts from zero. The tab keeps its error view with Retry, which says
+  that Wayterm has stopped trying because the server refused the sign-in.
+  `AuthFailed` is every sign-in that did not succeed, so one that failed
+  on this machine (an unreadable key file, no agent) counts too; the view
+  shows the reason. With the setting off every attempt is asked for, and
+  there is no limit.
 - A connect the user starts (Retry, `r`) ends the run, even one waiting
   out its backoff, so the run's next attempt never replaces the
   connection the user made. Only the run stops: the tab's token stays.
 - The `reconnect` action starts a run on the current tab (a second press
-  while one runs does nothing); `disconnect` cancels its token.
+  while one runs does nothing), which publishes the same states as a run
+  a drop started. `disconnect` cancels the tab's token.
 
-Disconnect, a lost connection (whether or not a run starts), the shell's
-exit (§Session end) and a transport that fails to connect (§Wiring) all
-release the tab's hold on its connection: the forward engine stops
-(doc 04 §Port forwarding), the terminal's transport closes and the
-sidebar ends its SFTP task, or a local tab's its file task (doc 07
-§Layout). Once no other tab shares the
-connection, the supervisor disconnects it (doc 04 §Connection
-supervisor), and the next attempt dials fresh.
+Disconnect, a lost connection (at once, whatever its run does next), the
+shell's exit (§Session end) and a transport that fails to connect
+(§Wiring) all release the tab's hold on its connection: the forward
+engine stops (doc 04 §Port forwarding), the terminal's transport closes
+and the sidebar ends its SFTP task, or a local tab's its file task (doc
+07 §Layout). Once no other tab shares the connection, the supervisor
+disconnects it (doc 04 §Connection supervisor), and the next attempt
+dials fresh.
 
 `transport::reconnect` holds the policy and driver, display-free and
 tested against paused time; `ui::tabs::resilience` holds the dialogs, the

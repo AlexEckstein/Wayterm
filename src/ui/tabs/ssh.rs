@@ -158,7 +158,14 @@ pub(super) fn start(
                 settle_redial(&page, Err(err));
                 return show_disconnected(&page, &host, port);
             }
-            Ok(Err(err)) => err.to_string(),
+            // A reconnect run waiting on this attempt gets the error as it
+            // is, before the error view answers it with the text alone:
+            // which error decides whether the run goes on.
+            Ok(Err(err)) => {
+                let message = err.to_string();
+                settle_redial(&page, Err(err));
+                message
+            }
             Err(join_err) => format!("connect task failed: {join_err}"),
         };
         show_failure(&notebook, &page, &session, &error, &host, port);

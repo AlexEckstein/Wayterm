@@ -194,27 +194,28 @@ fn next_delay_walks_the_documented_curve_then_stays_capped() {
 // ── Policy ──────────────────────────────────────────────────────────────────
 
 #[test]
-fn policy_defaults_to_prompt_mode_with_unlimited_attempts() {
+fn policy_defaults_to_prompt_mode_with_no_limit() {
     let policy = ReconnectPolicy::default();
     assert_eq!(policy.mode, ReconnectMode::Prompt);
-    assert_eq!(policy.max_attempts, None);
-    assert!((1..=10_000).all(|attempt| policy.allows_attempt(attempt)));
+    assert_eq!(policy.max_refusals, None);
+    assert!((0..=10_000).all(|refusals| policy.allows_retry(refusals)));
 }
 
 #[test]
-fn policy_with_max_attempts_bounds_the_loop() {
-    let policy = ReconnectPolicy::auto().with_max_attempts(3);
-    assert!(policy.allows_attempt(3));
-    assert!(!policy.allows_attempt(4));
+fn policy_with_max_refusals_bounds_the_loop() {
+    let policy = ReconnectPolicy::auto().with_max_refusals(3);
+    assert!(policy.allows_retry(2));
+    assert!(!policy.allows_retry(3));
 }
 
 #[test]
 fn the_reconnect_on_drop_setting_selects_the_mode() {
-    assert_eq!(ReconnectPolicy::for_setting(true).mode, ReconnectMode::Auto);
-    assert_eq!(
-        ReconnectPolicy::for_setting(false).mode,
-        ReconnectMode::Prompt
-    );
+    let on = ReconnectPolicy::for_setting(true);
+    assert_eq!(on.mode, ReconnectMode::Auto);
+    assert_eq!(on.max_refusals, Some(MAX_REFUSED_SIGN_INS));
+    let off = ReconnectPolicy::for_setting(false);
+    assert_eq!(off.mode, ReconnectMode::Prompt);
+    assert_eq!(off.max_refusals, None);
 }
 
 #[test]
@@ -341,8 +342,8 @@ async fn auto_mode_emits_failed_then_connected_events() {
 
 #[tokio::test(start_paused = true)]
 async fn auto_mode_bounded_policy_reports_exhausted_with_the_last_error() {
-    let mock = MockConnector::always_err();
-    let driver = ReconnectDriver::new(ReconnectPolicy::auto().with_max_attempts(3));
+    let mock = MockConnector::scripted(|n| Err(TransportError::AuthFailed(format!("fail {n}"))));
+    let driver = ReconnectDriver::new(ReconnectPolicy::auto().with_max_refusals(3));
     let (events, mut rx) = event_channel();
 
     let outcome = driver.run(mock.connect(), &events, None, None).await;
@@ -382,6 +383,109 @@ async fn transport_error_cancelled_stops_the_loop_immediately() {
             .iter()
             .any(|ev| matches!(ev, ReconnectEvent::Cancelled))
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_host_key_ends_the_run() {
+    // Doc 03: a denied host key is a declined prompt. Another attempt
+    // would only raise the same warning again.
+    let mock = MockConnector::scripted(|n| match n {
+        1 => Err(TransportError::HostKeyRejected("db.example".into())),
+        _ => Ok(()),
+    });
+    let driver = ReconnectDriver::new(ReconnectPolicy::auto());
+    let (events, _rx) = event_channel();
+    let (state_tx, mut state_rx) = state_channel();
+
+    let outcome = driver
+        .run(mock.connect(), &events, None, Some(&state_tx))
+        .await;
+
+    assert_eq!(outcome, ReconnectOutcome::Declined { attempt: 1 });
+    assert_eq!(mock.calls(), 1, "a rejected key must not be retried");
+    assert_eq!(
+        drain_states(&mut state_rx),
+        vec![
+            TransportState::Reconnecting { attempt: 1 },
+            TransportState::Disconnected,
+        ]
+    );
+}
+
+// ── Refused sign-ins (doc 03: the automatic run gives up at the third) ──────
+
+/// An attempt the server turned down.
+fn refusal() -> TransportError {
+    TransportError::AuthFailed("publickey: server rejected key".into())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_automatic_run_gives_up_at_the_third_refused_sign_in() {
+    // Accepted in the end, so that a run which never gives up ends too.
+    let mock = MockConnector::scripted(|n| if n <= 5 { Err(refusal()) } else { Ok(()) });
+    let driver = ReconnectDriver::new(ReconnectPolicy::for_setting(true));
+    let (events, _rx) = event_channel();
+
+    let outcome = driver.run(mock.connect(), &events, None, None).await;
+
+    assert_eq!(
+        outcome,
+        ReconnectOutcome::Exhausted {
+            attempts: 3,
+            error: "authentication failed: publickey: server rejected key".into()
+        }
+    );
+    assert_eq!(mock.calls(), 3);
+
+    // The next run counts from zero: two more refusals, then it is in.
+    let outcome = driver.run(mock.connect(), &events, None, None).await;
+    assert_eq!(outcome, ReconnectOutcome::Connected { attempts: 3 });
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_refused_sign_ins_count_towards_giving_up() {
+    // Refused at 1, 4 and 7, the network down in between.
+    let mock = MockConnector::scripted(|n| match n {
+        1 | 4 | 7 => Err(refusal()),
+        8.. => Ok(()),
+        _ => Err(TransportError::ConnectionFailed("no route".into())),
+    });
+    let driver = ReconnectDriver::new(ReconnectPolicy::for_setting(true));
+    let (events, _rx) = event_channel();
+
+    let outcome = driver.run(mock.connect(), &events, None, None).await;
+
+    assert!(
+        matches!(outcome, ReconnectOutcome::Exhausted { attempts: 7, .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(mock.calls(), 7);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_automatic_run_keeps_retrying_other_failures() {
+    let mock = MockConnector::fail_then_succeed(10);
+    let driver = ReconnectDriver::new(ReconnectPolicy::for_setting(true));
+    let (events, _rx) = event_channel();
+
+    let outcome = driver.run(mock.connect(), &events, None, None).await;
+
+    assert_eq!(outcome, ReconnectOutcome::Connected { attempts: 11 });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_asks_has_no_limit_on_refusals() {
+    let mock = MockConnector::scripted(|n| if n <= 3 { Err(refusal()) } else { Ok(()) });
+    let confirmer = MockConfirmer::always(true);
+    let driver = ReconnectDriver::new(ReconnectPolicy::for_setting(false));
+    let (events, _rx) = event_channel();
+
+    let outcome = driver
+        .run(mock.connect(), &events, Some(confirmer.confirm()), None)
+        .await;
+
+    assert_eq!(outcome, ReconnectOutcome::Connected { attempts: 4 });
+    assert_eq!(confirmer.asked_for(), vec![1, 2, 3, 4]);
 }
 
 // ── Cancellation ────────────────────────────────────────────────────────────
@@ -597,9 +701,54 @@ async fn run_emits_reconnecting_attempt_then_connected() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn exhausted_run_returns_the_tab_to_disconnected() {
+async fn declining_before_the_first_attempt_leaves_the_tabs_state_alone() {
+    // A run asked for by hand may find the tab still connected.
+    let mock = MockConnector::always_ok();
+    let driver = ReconnectDriver::new(ReconnectPolicy::prompt());
+    let (events, _rx) = event_channel();
+    let (state_tx, mut state_rx) = state_channel();
+
+    driver
+        .run(
+            mock.connect(),
+            &events,
+            Some(MockConfirmer::always(false).confirm()),
+            Some(&state_tx),
+        )
+        .await;
+
+    assert_eq!(drain_states(&mut state_rx), Vec::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn declining_after_a_failed_attempt_leaves_the_tab_disconnected() {
     let mock = MockConnector::always_err();
-    let driver = ReconnectDriver::new(ReconnectPolicy::auto().with_max_attempts(1));
+    let driver = ReconnectDriver::new(ReconnectPolicy::prompt());
+    let (events, _rx) = event_channel();
+    let (state_tx, mut state_rx) = state_channel();
+
+    driver
+        .run(
+            mock.connect(),
+            &events,
+            Some(MockConfirmer::yes_then_no(1).confirm()),
+            Some(&state_tx),
+        )
+        .await;
+
+    assert_eq!(
+        drain_states(&mut state_rx),
+        vec![
+            TransportState::Reconnecting { attempt: 1 },
+            TransportState::Disconnected,
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn exhausted_run_returns_the_tab_to_disconnected() {
+    let mock = MockConnector::scripted(|_| Err(refusal()));
+    let driver = ReconnectDriver::new(ReconnectPolicy::auto().with_max_refusals(1));
     let (events, _rx) = event_channel();
     let (state_tx, mut state_rx) = state_channel();
 

@@ -1,9 +1,12 @@
 //! Widget checks; they need a display and run from `ui::gtk_tests`.
 
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use gtk4::glib;
+use russh::keys::PrivateKey;
+use russh::keys::ssh_key::private::Ed25519Keypair;
 use tokio_util::sync::CancellationToken;
 
 use super::ssh::{arm_fake_forwards, follow_terminal_directory, mark_sidebar_attached};
@@ -15,11 +18,14 @@ use super::terminal_tab::TerminalTab;
 use super::*;
 use crate::hotkeys::engine::focus_within;
 use crate::sftp::SftpClient;
+use crate::store::model::{AuthMethod, HostKeyPolicy};
 use crate::terminal::color_scheme::{Brightness, DARK, LIGHT, Rgb};
 use crate::terminal::options::{DefaultColors, SelectionColors, VteBlink, VteCursor, VteOptions};
 use crate::terminal::{TerminalDefaults, create_terminal};
 use crate::transport::reconnect::{ConnectFn, ConnectFuture};
+use crate::transport::supervisor::ConnectionSupervisor;
 use crate::transport::types::TransportEvent;
+use crate::ui::main_window::SUPERVISOR_KEY;
 use crate::ui::translucency::gtk_tests::pixel_at;
 use vte4::prelude::*;
 
@@ -183,24 +189,23 @@ pub(in crate::ui) fn closing_a_tab_focuses_the_next_terminal() {
     let window = gtk4::Window::new();
     window.set_child(Some(&root));
 
-    let terminals: Vec<_> = (1..=3)
-        .map(|id| {
-            let session = SessionConfig {
-                id,
-                name: format!("local-{id}"),
-                session_type: SessionType::LocalShell,
-                ..Default::default()
-            };
-            let page = page_content(&Rc::new(session));
-            let backend = create_terminal().backend;
-            set_terminal_area(&page, &backend.widget());
-            terminal_state(&page)
-                .terminal
-                .replace(Some(backend.clone()));
-            notebook.append_page(&page, None::<&gtk4::Widget>);
-            backend.widget()
-        })
-        .collect();
+    let open_shell = |id| {
+        let session = SessionConfig {
+            id,
+            name: format!("local-{id}"),
+            session_type: SessionType::LocalShell,
+            ..Default::default()
+        };
+        let page = page_content(&Rc::new(session));
+        let backend = create_terminal().backend;
+        set_terminal_area(&page, &backend.widget());
+        terminal_state(&page)
+            .terminal
+            .replace(Some(backend.clone()));
+        notebook.append_page(&page, None::<&gtk4::Widget>);
+        backend.widget()
+    };
+    let terminals: Vec<_> = (1..=3).map(open_shell).collect();
     install_teardown_on_remove(&notebook);
     window.present();
     for _ in 0..10 {
@@ -217,6 +222,28 @@ pub(in crate::ui) fn closing_a_tab_focuses_the_next_terminal() {
     notebook.remove_page(Some(1));
     assert!(focus_within(&tree), "a close stole focus from the tree");
     assert!(!focus_within(&terminals[0]));
+
+    // A VNC tab left current gets it too, on its desktop.
+    let desk = page_content(&Rc::new(SessionConfig {
+        id: 4,
+        name: "desk".into(),
+        session_type: SessionType::VNC,
+        ..Default::default()
+    }));
+    let pixels = Arc::new(std::sync::Mutex::new(crate::vnc::VncPixels::new(4, 2)));
+    let view = vnc::View::new(pixels, Box::new(|_| true), false, false);
+    let desktop = vnc::build_area(&view);
+    set_terminal_area(&desk, &desktop);
+    notebook.append_page(&desk, None::<&gtk4::Widget>);
+    let shell = open_shell(5);
+    for _ in 0..10 {
+        glib::MainContext::default().iteration(false);
+    }
+    notebook.set_current_page(Some(2));
+    shell.grab_focus();
+    notebook.remove_page(Some(2));
+    assert_eq!(notebook.current_page(), Some(1));
+    assert!(focus_within(&desktop), "the VNC tab's desktop");
     window.destroy();
 }
 
@@ -563,6 +590,98 @@ pub(in crate::ui) fn a_lost_connection_ends_it_without_auto_reconnect() {
     ssh.assert_released();
 }
 
+/// With `reconnect_on_drop` off, a dropped connection asks there and then,
+/// about the tab's own host, in a dialog over its window.
+pub(in crate::ui) fn a_dropped_connection_asks_before_reconnecting() {
+    resilience::install_settings(true, false);
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    let notebook = gtk4::Notebook::new();
+    let window = gtk4::Window::new();
+    window.set_child(Some(&notebook));
+    window.present();
+    let session = SessionConfig {
+        id: 7_020,
+        name: "local".into(),
+        session_type: SessionType::LocalShell,
+        local_shell: Some("/bin/sh".into()),
+        ..Default::default()
+    };
+    let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+    let page = SessionTab::open(&notebook, &session, &store);
+    wait_connected(&page);
+
+    let session = Rc::new(session);
+    page_events(&notebook, &page, &session, String::new(), 0)
+        .send(TransportEvent::ConnectionLost)
+        .expect("the tab's drain");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let dialog = loop {
+        if let Some(dialog) = dialog_asking("Reconnect to") {
+            break dialog;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "nothing was asked about the dropped connection"
+        );
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let asked = texts(dialog.upcast_ref());
+    assert!(
+        asked.contains("Reconnect to /bin/sh? (attempt 1)"),
+        "{asked}"
+    );
+    assert_eq!(dialog.transient_for().as_ref(), Some(&window));
+
+    button(dialog.upcast_ref(), "No")
+        .expect("a No button")
+        .emit_clicked();
+    settle();
+    close_tab(&notebook, &page);
+    window.destroy();
+    resilience::install_settings(true, true);
+}
+
+/// The visible window whose text holds `question`.
+fn dialog_asking(question: &str) -> Option<gtk4::Window> {
+    gtk4::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|toplevel| toplevel.downcast::<gtk4::Window>().ok())
+        .find(|window| window.is_visible() && texts(window.upcast_ref()).contains(question))
+}
+
+/// The text of every label at or below `widget`.
+fn texts(widget: &gtk4::Widget) -> String {
+    let mut text = widget
+        .downcast_ref::<gtk4::Label>()
+        .map(|label| label.text().to_string())
+        .unwrap_or_default();
+    let mut child = widget.first_child();
+    while let Some(node) = child {
+        text.push('\n');
+        text.push_str(&texts(&node));
+        child = node.next_sibling();
+    }
+    text
+}
+
+/// The button labelled `label` at or below `widget`.
+fn button(widget: &gtk4::Widget, label: &str) -> Option<gtk4::Button> {
+    let own = widget.downcast_ref::<gtk4::Button>();
+    if let Some(button) = own.filter(|button| button.label().as_deref() == Some(label)) {
+        return Some(button.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(node) = child {
+        if let Some(found) = button(&node, label) {
+            return Some(found);
+        }
+        child = node.next_sibling();
+    }
+    None
+}
+
 /// A connect the user starts (Retry) ends the tab's reconnect run, so a run
 /// waiting out its backoff never replaces that connection; the driver's own
 /// redial leaves its run going.
@@ -603,6 +722,91 @@ pub(in crate::ui) fn a_user_connect_ends_the_reconnect_run() {
     );
     assert!(!cancel.is_cancelled());
     resilience::teardown_tab(tab_id);
+}
+
+/// A server on loopback that turns every sign-in down.
+async fn refusing_server() -> u16 {
+    struct Refusing;
+    impl russh::server::Handler for Refusing {
+        type Error = russh::Error;
+    }
+    let mut seed = [0; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut seed))
+        .expect("a host key seed");
+    let mut config = russh::server::Config::default();
+    config
+        .keys
+        .push(PrivateKey::from(Ed25519Keypair::from_seed(&seed)));
+    config.auth_rejection_time = Duration::ZERO;
+    let config = Arc::new(config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let port = listener.local_addr().expect("its address").port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let config = config.clone();
+            tokio::spawn(async move {
+                if let Ok(session) = russh::server::run_stream(config, stream, Refusing).await {
+                    let _ = session.await;
+                }
+            });
+        }
+    });
+    port
+}
+
+/// A redial the server turns down reaches its reconnect run as a refused
+/// sign-in, not as a failed connection.
+pub(in crate::ui) fn a_refused_redial_reaches_its_run_as_a_refusal() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    let notebook = gtk4::Notebook::new();
+    let window = gtk4::ApplicationWindow::builder().build();
+    window.set_child(Some(&notebook));
+    set_data(
+        &window,
+        SUPERVISOR_KEY,
+        Arc::new(ConnectionSupervisor::<SshConnection>::new()),
+    );
+    let session = Rc::new(SessionConfig {
+        id: 1,
+        name: "db".into(),
+        session_type: SessionType::SSH,
+        host: Some("127.0.0.1".into()),
+        port: Some(runtime.block_on(refusing_server())),
+        username: Some("ops".into()),
+        auth_method: Some(AuthMethod::None),
+        host_key_policy: Some(HostKeyPolicy::Off),
+        ..Default::default()
+    });
+    let page = page_content(&session);
+    notebook.append_page(&page, None::<&gtk4::Widget>);
+
+    // As the run's redial does.
+    let (reply, mut verdict) = oneshot::channel();
+    let next = current_gen(&page).wrapping_add(1);
+    state(&page).redial.replace(Some((next, reply)));
+    start_connect(&notebook, &page, &session);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let verdict = loop {
+        if let Ok(verdict) = verdict.try_recv() {
+            break verdict;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the attempt never ended"
+        );
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(
+        matches!(verdict, Err(TransportError::AuthFailed(_))),
+        "the run was told {verdict:?}"
+    );
+    window.destroy();
 }
 
 /// Cancel, a new attempt and closing the tab each cancel the attempt in
@@ -656,6 +860,45 @@ pub(in crate::ui) fn a_failed_transport_ends_the_connection() {
         state(&ssh.page).status.borrow().state,
         TransportState::Error("channel refused".into())
     );
+}
+
+/// A page whose terminal gave way to a status view has none for the terminal
+/// shortcuts or the macro recorder to act on. Scrollback that is still on
+/// screen stays in reach.
+pub(in crate::ui) fn a_status_view_leaves_no_terminal_to_act_on() {
+    let ssh = connected_ssh_page();
+    let wire = || {
+        let handle = create_terminal();
+        let backend = handle.backend.clone();
+        let (_, tap) = InputTap::wrap(handle, &glib::MainContext::default());
+        set_terminal_area(&ssh.page, &backend.widget());
+        SessionTab::set_terminal_for_page(&ssh.page, backend, tap);
+    };
+    let in_reach = || {
+        (
+            SessionTab::active_terminal(&ssh.notebook).is_some(),
+            SessionTab::active_input_tap(&ssh.notebook).is_some(),
+        )
+    };
+
+    wire();
+    ssh.receive(TransportEvent::ConnectionLost);
+    assert_eq!(
+        in_reach(),
+        (true, true),
+        "a dropped connection's scrollback"
+    );
+
+    ssh.receive(TransportEvent::Error("channel refused".into()));
+    assert_eq!(in_reach(), (false, false), "under the error view");
+
+    wire();
+    views::show_connecting_view(&ssh.page, "box", 22);
+    assert_eq!(in_reach(), (false, false), "under the connecting view");
+
+    wire();
+    views::show_disconnected(&ssh.page, "box", 22);
+    assert_eq!(in_reach(), (false, false), "under the disconnected view");
 }
 
 /// Closing the tab ends its forwards and its SFTP task at once: neither

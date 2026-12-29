@@ -18,8 +18,8 @@ use vte4::prelude::*;
 
 use super::views::{set_terminal_area, show_error_view};
 use super::{
-    RedialReply, SessionTab, TabType, bump_gen, close_tab, current_gen, current_page, key_offer,
-    local, publish_page_state, publish_status, settle_redial, ssh, start_connect, state,
+    RedialReply, SessionTab, TabType, bump_gen, close_tab, current_gen, current_page, filled,
+    key_offer, local, publish_page_state, publish_status, settle_redial, ssh, start_connect, state,
 };
 use crate::macros::InputTap;
 use crate::store::model::SessionConfig;
@@ -60,9 +60,24 @@ pub(super) struct TerminalPageState {
     /// The connected terminal and the tap on its input (doc 12).
     pub(super) terminal: RefCell<Option<Arc<dyn TerminalBackend>>>,
     pub(super) input_tap: RefCell<Option<InputTap>>,
+    /// The terminal taken off the page ([`Self::retire_terminal`]), until the
+    /// next one is stored.
+    retired: RefCell<Option<Arc<dyn TerminalBackend>>>,
     /// What the connected terminal's shell reports; replaced with the
     /// terminal ([`keep_shell_directory`]).
     shell_directory: RefCell<Rc<ShellDirectory>>,
+}
+
+impl TerminalPageState {
+    /// The terminal is leaving the page: take it and its tap out of reach.
+    /// The backend itself outlives this, because dropping it while its widget
+    /// is being removed raises a Gtk-CRITICAL.
+    pub(super) fn retire_terminal(&self) {
+        self.input_tap.replace(None);
+        if let Some(terminal) = self.terminal.take() {
+            self.retired.replace(Some(terminal));
+        }
+    }
 }
 
 /// The directory one terminal's shell last reported over OSC 7 (doc 02
@@ -167,9 +182,13 @@ pub(super) async fn finish_connect(
         .terminal_tab
         .replace(Some(terminal_tab));
     SessionTab::set_terminal_for_page(page, backend, input_tap);
+    terminal_state(page).retired.replace(None);
     let tab_id = state(page).tab_id.get();
     let cancel = resilience::register_connected_tab(tab_id, redial_fn(notebook, page, tab_id));
+    let prompt = resilience::reconnect_prompt(host.clone(), window_of(page).as_ref());
+    resilience::set_reconnect_prompt(tab_id, prompt);
     let events = page_events(notebook, page, session, host, port);
+    resilience::set_state_channel(tab_id, &events);
     spawn_state_forward(notebook, page, generation, cancel, state_rx, events);
     let app = window_of(page).and_then(|window| window.application());
     spawn_notification_drain(notebook, page, session, notify_rx, move |alert| {
@@ -223,8 +242,9 @@ pub(super) fn focus_after_close(notebook: &gtk4::Notebook) {
 
 /// Give the page's terminal keyboard focus, so typing reaches the shell
 /// instead of whatever opened the tab (the session tree, whose type-ahead
-/// search would take the keys). Only on the current page: a background
-/// tab's connect or redial must not take focus from the tab in use.
+/// search would take the keys); on a VNC page, its desktop. Only on the
+/// current page: a background tab's connect or redial must not take focus
+/// from the tab in use.
 pub(super) fn focus_terminal(notebook: &gtk4::Notebook, page: &gtk4::Widget) {
     if current_page(notebook).as_ref() != Some(page) {
         return;
@@ -232,6 +252,9 @@ pub(super) fn focus_terminal(notebook: &gtk4::Notebook, page: &gtk4::Widget) {
     let terminal = existing_terminal_state(page).and_then(|t| t.terminal.borrow().clone());
     if let Some(backend) = terminal {
         backend.widget().grab_focus();
+    } else if let Some(desktop) = page.first_child().and_downcast::<gtk4::DrawingArea>() {
+        // A VNC page holds its framebuffer directly (doc 08 §VNC).
+        desktop.grab_focus();
     }
 }
 
@@ -241,7 +264,7 @@ fn status_endpoint(session: &SessionConfig, description: &str) -> (String, u16) 
     match TabType::of(&session.session_type) {
         TabType::Local => (description.to_string(), 0),
         _ => (
-            session.host.clone().unwrap_or_default(),
+            filled(&session.host).unwrap_or_default().to_string(),
             session.port.unwrap_or(22),
         ),
     }
@@ -563,6 +586,15 @@ mod tests {
         shell.reported("kitty-shell-cwd://box/tmp");
         shell.reported("/tmp");
         assert_eq!(shell.path().as_deref(), Some("/srv"));
+    }
+
+    #[test]
+    fn status_endpoint_shows_the_host_as_it_is_dialed() {
+        let ssh = SessionConfig {
+            host: Some("  db.example ".into()),
+            ..Default::default()
+        };
+        assert_eq!(status_endpoint(&ssh, "ignored"), ("db.example".into(), 22));
     }
 
     #[test]
