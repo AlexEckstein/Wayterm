@@ -252,11 +252,13 @@ rename, debounced by 2 s so a rename is one write, and once more on exit:
 as the window closes and, since the tray's Quit and the relaunch under X11
 close no window, as the application shuts down.
 At launch it reopens the saved tabs in order (by position, then age, then
-session id) and focuses the last one. Restored session tabs connect as
-they open, like new ones but without the duplicate-tmux notice and the key
-login offer (doc 04 §The offer after a password sign-in); a tab whose
-session no longer exists reopens detached (label and close button only). A
-corrupt list costs one launch's layout, never the launch.
+session id) and focuses the last one. Each comes back under its saved
+label, so a name the user gave a tab survives the restart (a blank one
+falls back to the session's name). Restored session tabs connect as they
+open, like new ones but without the duplicate-tmux notice and the key login
+offer (doc 04 §The offer after a password sign-in); a tab whose session no
+longer exists reopens detached (label and close button only). A corrupt
+list costs one launch's layout, never the launch.
 
 ## Status bar
 

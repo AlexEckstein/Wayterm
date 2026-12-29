@@ -17,7 +17,7 @@ use gtk4::prelude::*;
 
 use crate::store::SessionStore;
 use crate::ui::dialogs::host_picker::{LOCAL_SHELL_ID, local_shell_session};
-use crate::ui::tabs::label::build_tab_label;
+use crate::ui::tabs::label::{self, build_tab_label};
 use crate::ui::tabs::state::{self, PageInfo, TabState};
 use crate::ui::tabs::{SessionTab, session_id_of};
 use crate::ui::widgets::{centered_label, data, set_data};
@@ -169,7 +169,16 @@ impl TabPersistence {
             id => (id, self.store.get_session(id)),
         });
         let content = match config {
-            Some((_, Ok(config))) => SessionTab::restore(&self.notebook, &config, &self.store),
+            Some((_, Ok(config))) => {
+                let content = SessionTab::restore(&self.notebook, &config, &self.store);
+                // The saved name may be one the user gave the tab.
+                if !tab.label.trim().is_empty()
+                    && let Some(tab_label) = self.notebook.tab_label(&content)
+                {
+                    label::set_name(&tab_label, &tab.label);
+                }
+                content
+            }
             Some((id, Err(err))) => {
                 tracing::warn!(
                     session = id,
@@ -227,4 +236,64 @@ fn labels_in(widget: &gtk4::Widget) -> Vec<gtk4::Label> {
         child = node.next_sibling();
     }
     found
+}
+
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(in crate::ui) mod gtk_tests {
+    use super::*;
+    use crate::store::model::{SessionConfig, SessionType};
+
+    /// A notebook as the window has it before restoring, Home alone, and
+    /// the persistence over it.
+    fn notebook_with_home(store: &Rc<SessionStore>) -> (gtk4::Notebook, Rc<TabPersistence>) {
+        let notebook = gtk4::Notebook::new();
+        let home = gtk4::Label::new(Some("Home"));
+        notebook.append_page(&home, None::<&gtk4::Widget>);
+        let tabs = TabPersistence::new(notebook.clone(), home.upcast(), store.clone());
+        (notebook, tabs)
+    }
+
+    /// The names the tab bar shows, Home left out.
+    fn shown_names(notebook: &gtk4::Notebook) -> Vec<String> {
+        (1..notebook.n_pages())
+            .filter_map(|page_num| notebook.nth_page(Some(page_num)))
+            .filter_map(|page| notebook.tab_label(&page))
+            .map(|tab_label| labels_in(&tab_label)[0].text().into())
+            .collect()
+    }
+
+    fn close_all(notebook: &gtk4::Notebook) {
+        while notebook.n_pages() > 1 {
+            notebook.remove_page(Some(1));
+        }
+    }
+
+    /// A renamed tab comes back under its own name, not its session's.
+    pub(in crate::ui) fn a_restored_tab_keeps_its_name() {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _entered = runtime.enter();
+        let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+        // No host, so nothing is dialled.
+        let web = store
+            .insert_session(&SessionConfig {
+                name: "web".into(),
+                session_type: SessionType::VNC,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .save_open_tabs(&[
+                TabState::session(LOCAL_SHELL_ID, "build box", 0, 0),
+                TabState::session(web, "web logs", 0, 1),
+                TabState::session(web, " ", 0, 2),
+            ])
+            .unwrap();
+
+        let (notebook, tabs) = notebook_with_home(&store);
+        assert_eq!(tabs.restore(), 3);
+        // A blank label keeps the session's name, so no tab is nameless.
+        assert_eq!(shown_names(&notebook), ["build box", "web logs", "web"]);
+        close_all(&notebook);
+    }
 }
