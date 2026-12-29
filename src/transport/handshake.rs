@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use russh::client::{self, Config, Handle};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
@@ -42,6 +44,8 @@ impl From<HandshakeTimeout> for TransportError {
 pub(crate) struct Handshake<'a> {
     params: &'a ConnectParams,
     clock: Arc<ServerClock>,
+    /// [`HANDSHAKE_TIMEOUT`], less in tests that wait it out.
+    limit: Duration,
 }
 
 impl<'a> Handshake<'a> {
@@ -50,6 +54,7 @@ impl<'a> Handshake<'a> {
         Self {
             params,
             clock: Arc::default(),
+            limit: HANDSHAKE_TIMEOUT,
         }
     }
 
@@ -61,12 +66,53 @@ impl<'a> Handshake<'a> {
         tokio::select! {
             biased;
             done = step => Ok(done),
-            () = self.clock.reaches(HANDSHAKE_TIMEOUT) => Err(HandshakeTimeout {
+            () = self.clock.reaches(self.limit) => Err(HandshakeTimeout {
                 host: self.params.host.clone(),
                 port: self.params.port,
-                limit: HANDSHAKE_TIMEOUT,
+                limit: self.limit,
             }),
         }
+    }
+
+    /// The TCP connection to the server: its name looked up, then its
+    /// addresses tried in order.
+    pub(crate) async fn tcp(&self) -> Result<TcpStream, HandlerError> {
+        let io = |err| HandlerError::Ssh(russh::Error::IO(err));
+        let lookup = lookup_host((self.params.host.as_str(), self.params.port));
+        let addresses: Vec<SocketAddr> = self.within(lookup).await?.map_err(io)?.collect();
+        self.within(self.first_to_accept(&addresses))
+            .await?
+            .map_err(io)
+    }
+
+    /// Connect to the first of `addresses` that takes the connection. Each
+    /// but the last gets an equal share of the time left when its turn comes,
+    /// so that a silent one cannot use it all up.
+    async fn first_to_accept(&self, addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+        let mut failed = io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "could not resolve to any address",
+        );
+        for (tried, address) in addresses.iter().enumerate() {
+            let attempt = TcpStream::connect(address);
+            let waiting = addresses.len() - tried;
+            // The last one has whatever `within` leaves it.
+            let answered = if waiting == 1 {
+                attempt.await
+            } else {
+                let waited = self.clock.waited().unwrap_or_default();
+                let left = self.limit.saturating_sub(waited);
+                let share = left / u32::try_from(waiting).unwrap_or(u32::MAX);
+                tokio::time::timeout(share, attempt)
+                    .await
+                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            };
+            match answered {
+                Ok(socket) => return Ok(socket),
+                Err(err) => failed = err,
+            }
+        }
+        Err(failed)
     }
 
     /// Exchange SSH keys over `stream` in what is left of the limit, not

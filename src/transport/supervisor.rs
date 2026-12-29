@@ -317,11 +317,7 @@ pub(crate) async fn dial_direct(
     tracing::info!(host = %params.host, port = params.port, session = %session, "connecting");
     let handshake = Handshake::start(params);
     let handle = async {
-        let address = (params.host.as_str(), params.port);
-        let socket = handshake
-            .within(tokio::net::TcpStream::connect(address))
-            .await?
-            .map_err(|err| HandlerError::Ssh(russh::Error::IO(err)))?;
+        let socket = handshake.tcp().await?;
         let stream = CountingStream::new(socket, Arc::clone(&traffic));
         handshake
             .connect(client_config(params, auth), stream, handler)

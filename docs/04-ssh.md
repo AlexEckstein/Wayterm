@@ -74,6 +74,10 @@ direct-tcpip channel on. When they run out the dial fails with "timed out
 after 30 s waiting for `host:port`", a `ConnectionFailed` like a refused
 connection, so an automatic reconnect tries again (doc 03 §Reconnect).
 
+A name with several addresses has them tried in order. Each but the last
+gets an equal share of the time left when its turn comes, so that a silent
+one (a firewalled IPv6 address, say) cannot use up the 30 s.
+
 The clock stops during the host-key check (§Host key verification), which
 happens inside the key exchange and may be waiting on the user, and
 authentication comes after it, so no prompt counts against the limit.
@@ -883,6 +887,9 @@ Re-verify these when bumping a dependency; these APIs have moved before.
 - The connect timeout is fixed, and ends with the key exchange: a server
   that goes silent during authentication holds the attempt until it is
   cancelled.
+- The addresses of a host name are not raced: a silent one costs its share
+  of the limit on every connect before the next is tried, and one that
+  needs more than its share to accept, the last one aside, is passed over.
 - A redial or new tab that starts before keepalives catch a dead link is
   handed that connection and waits on it; once keepalives close it, the
   attempt fails and the next one dials fresh.
