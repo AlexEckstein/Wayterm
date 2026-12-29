@@ -3,8 +3,8 @@
 //! names compared without case, hashed names, `*` and `?` patterns, `!`
 //! negation, and the `@revoked` marker; and how an entry is added to it.
 
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -136,9 +136,20 @@ pub(super) fn append(path: &Path, host: &str, port: u16, key: &str) -> io::Resul
             Ok(())
         }
     });
-    written.inspect_err(|_| {
-        let _ = file.set_len(before.len());
-    })
+    written.inspect_err(|_| cut_off(&mut file, before.len(), &entry))
+}
+
+/// Take out of `file` what a failed write of `entry` left after its first
+/// `length` bytes. Anything else there is another writer's, and stays.
+fn cut_off(file: &mut File, length: u64, entry: &str) {
+    let mut tail = Vec::new();
+    let read = file.seek(SeekFrom::Start(length)).and_then(|_| {
+        // A longer tail is not ours, however long it is.
+        (&*file).take(entry.len() as u64 + 1).read_to_end(&mut tail)
+    });
+    if read.is_ok() && entry.as_bytes().starts_with(&tail) {
+        let _ = file.set_len(length);
+    }
 }
 
 /// `base64` without its padding, the form keys are compared in.
@@ -364,6 +375,28 @@ mod tests {
         // A known_hosts linked there to keep nothing is no failed write.
         let none = Path::new("/dev/null");
         append(none, "web.example", 22, &format!("ssh-ed25519 {KEY_A}")).unwrap();
+    }
+
+    #[test]
+    fn only_what_a_failed_write_left_is_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let entry = format!("web.example ssh-ed25519 {KEY_A}\n");
+        let left = |tail: &str| {
+            std::fs::write(&path, format!("old\n{tail}")).unwrap();
+            let mut options = OpenOptions::new();
+            let mut file = options.read(true).append(true).open(&path).unwrap();
+            cut_off(&mut file, 4, &entry);
+            std::fs::read_to_string(&path).unwrap()
+        };
+        assert_eq!(left(""), "old\n");
+        assert_eq!(left(&entry[..20]), "old\n");
+        assert_eq!(left(&entry), "old\n");
+        // Another writer's line, even one that starts like ours, and theirs
+        // after ours.
+        for theirs in ["web.example ssh-rsa AAAA\n", &format!("{entry}db a b\n")] {
+            assert_eq!(left(theirs), format!("old\n{theirs}"));
+        }
     }
 
     #[test]
