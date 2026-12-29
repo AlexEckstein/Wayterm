@@ -335,11 +335,12 @@ impl HostKeyVerifier {
             HostKeyPolicy::Off => return HostKeyDecision::Accept,
             HostKeyPolicy::AcceptNew => HostKeyDecision::AcceptAndSave,
             HostKeyPolicy::Strict => match (self.prompt)(HostKeyQuestion::Unknown, facts) {
-                // Not an answer to this question.
-                HostKeyDecision::AcceptAndSaveSession => {
+                decision @ (HostKeyDecision::AcceptAndSave | HostKeyDecision::Reject) => decision,
+                // Not an answer to this question: `Accept` would connect
+                // without recording the key.
+                HostKeyDecision::Accept | HostKeyDecision::AcceptAndSaveSession => {
                     return rejected(&"the unknown-host prompt answered another question");
                 }
-                decision => decision,
             },
         };
         if decision == HostKeyDecision::AcceptAndSave
