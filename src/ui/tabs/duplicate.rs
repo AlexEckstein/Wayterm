@@ -1,7 +1,8 @@
 //! Duplicate tabs: a session opened while a tab for it is already open
 //! gets a second, independent tab. Two tabs running `tmux new -A` on one
-//! name would attach to the same tmux session, so the duplicate connects
-//! without tmux and a notice says so (doc 04 §Tmux session persistence).
+//! name would attach to the same tmux session, so while one tab of the
+//! session runs tmux, a new one connects without it and a notice says so
+//! (doc 04 §Tmux session persistence).
 
 use std::rc::Rc;
 
@@ -15,14 +16,14 @@ use crate::ui::widgets::{button_row, set_margins, wrapped_label};
 pub const TMUX_NOTICE_SETTING: &str = "duplicate_tmux_notice";
 
 pub const TMUX_NOTICE_DETAIL: &str = "Multiple tabs of the same session bookmark cannot use \
-     tmux. This tab connects without tmux; the first tab keeps it.";
+     tmux. This tab connects without tmux; the tab already using it keeps it.";
 
 /// The config a new tab of `session` connects with: `session` itself, or,
-/// when a tab for it is `already_open`, a copy without tmux. `true` when
+/// when `tmux_held` by an open tab of it, a copy without tmux. `true` when
 /// tmux was dropped.
-pub fn tab_config(session: &SessionConfig, already_open: bool) -> (SessionConfig, bool) {
+pub fn tab_config(session: &SessionConfig, tmux_held: bool) -> (SessionConfig, bool) {
     let mut config = session.clone();
-    let dropped = already_open && config.tmux_enabled;
+    let dropped = tmux_held && config.tmux_enabled;
     if dropped {
         config.tmux_enabled = false;
     }
@@ -118,5 +119,40 @@ mod tests {
         assert!(notice_enabled(&store), "on until the user opts out");
         store.set_setting(TMUX_NOTICE_SETTING, "0").expect("save");
         assert!(!notice_enabled(&store));
+    }
+}
+
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(in crate::ui) mod gtk_tests {
+    use super::*;
+    use crate::ui::tabs::{SessionTab, close_tab, state};
+
+    /// Once no open tab of the session runs tmux, the next new tab does.
+    pub(in crate::ui) fn a_new_tab_takes_tmux_when_no_tab_holds_it() {
+        let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+        store.set_setting(TMUX_NOTICE_SETTING, "0").unwrap();
+        let notebook = gtk4::Notebook::new();
+        // An SSH session with no host, so nothing is dialled.
+        let session = SessionConfig {
+            id: 5,
+            name: "box".into(),
+            tmux_enabled: true,
+            ..Default::default()
+        };
+        let open = || SessionTab::open(&notebook, &session, &store);
+        let uses_tmux = |page: &gtk4::Widget| state(page).session.get().unwrap().tmux_enabled;
+
+        let holder = open();
+        let plain = open();
+        assert!(uses_tmux(&holder) && !uses_tmux(&plain));
+        close_tab(&notebook, &holder);
+        let next = open();
+        assert!(uses_tmux(&next), "no open tab runs tmux");
+        let another = open();
+        assert!(!uses_tmux(&another), "the tab before runs it");
+        for page in [plain, next, another] {
+            close_tab(&notebook, &page);
+        }
     }
 }

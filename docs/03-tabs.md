@@ -34,8 +34,9 @@ it.
 
 Opening a session that already has a tab adds a second, independent tab.
 Each page gets a unique tab id, so the resilience registry, reconnects and
-disconnects work per tab, not per session. A duplicate SSH tab connects
-without tmux (doc 04 §Tmux session persistence).
+disconnects work per tab, not per session. An SSH tab opened while another
+of its session uses tmux connects without it (doc 04 §Tmux session
+persistence).
 
 ## The Transport trait
 
