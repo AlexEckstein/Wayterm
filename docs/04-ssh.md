@@ -52,7 +52,8 @@ included.
   a server disconnect, or a dead link caught by §Keepalives) evicts it and
   dials fresh, even while other consumers still hold it;
 - concurrent dials for one key may race; the loser disconnects its own
-  connection and adopts the winner's;
+  connection and adopts the winner's, unless the winner's has closed by
+  then, which the new one replaces;
 - each dial belongs to one tab's attempt, and ending the attempt ends only
   that dial (§Connect timeout);
 - dialing runs host-key verification and the auth chain. Because prompts
