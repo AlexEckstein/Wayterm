@@ -30,7 +30,10 @@ the chain), `src/transport/credentials/keyring.rs` (the keyring),
 An SSH password session tries keys that need no typing between the saved
 sources and the prompt (doc 04 §Password sessions), so
 `CredentialManager` also exposes the two halves: `lookup_saved`, which
-remembers the source that answered, and `ask`.
+remembers the source that answered, and `ask`. A key passphrase uses them
+too: the first hit is not the last word when a saved passphrase does not
+open the key file (it was changed with `ssh-keygen -p`, say), and the
+prompt then asks, once.
 
 The chain is built per connect from the Settings rows, so a toggle applies
 to the next connect. Nothing is cached across connects: a secret stays in
@@ -270,7 +273,9 @@ one entry. The Bitwarden source keys on the session name instead.
   so with it enabled the key setup refuses a typed passphrase that is not
   saved to the keyring when such an item exists.
 - A secret typed at the prompt is not offered for saving; it only replaces
-  a saved SSH password the server rejected.
+  a saved SSH password the server rejected. So a saved key passphrase that
+  no longer opens its key is asked for on every connect, until it is
+  changed in the session dialog or in Settings.
 - Deleting a session whose corrected password was stored beside another
   tool's item removes Wayterm's entry and leaves that item. **Forget**
   does too; the item then shows as saved the next time the dialog opens,

@@ -29,7 +29,10 @@ A transport owns one channel, never the SSH session. The session is an
 `SshConnection`: one authenticated russh handle that opens session
 channels (`SSHTransport`), SFTP subsystem and exec channels (doc 07), and
 direct-tcpip channels for jump hosts and local forwards. It is a module
-boundary (AGENTS.md).
+boundary (AGENTS.md). Channels open independently of one another: one the
+server is slow to answer (a forward to a target that drops packets is
+answered only when the server gives up on it) holds up no other use of the
+connection.
 
 `ConnectionSupervisor` (one per window) shares one connection per
 (host, port, username), kept apart by whether its host key was checked,
@@ -49,13 +52,16 @@ included.
   a server disconnect, or a dead link caught by §Keepalives) evicts it and
   dials fresh, even while other consumers still hold it;
 - concurrent dials for one key may race; the loser disconnects its own
-  connection and adopts the winner's;
+  connection and adopts the winner's, unless the winner's has closed by
+  then, which the new one replaces;
 - each dial belongs to one tab's attempt, and ending the attempt ends only
   that dial (§Connect timeout);
 - dialing runs host-key verification and the auth chain. Because prompts
   block until answered, the UI runs the dial on tokio's blocking pool and
   each prompt hops to the GTK main thread; a gone main loop means reject
-  or cancel.
+  or cancel. russh asks about the host key from a task of its own, on a
+  runtime worker, so the verifier runs on the blocking pool too: an open
+  question holds up no other I/O.
 
 So two tabs to the same user@host share one connection, and the SFTP
 sidebar never logs in a second time.
@@ -68,6 +74,10 @@ included. A jumped target has its own 30 s, from the request for its
 direct-tcpip channel on. When they run out the dial fails with "timed out
 after 30 s waiting for `host:port`", a `ConnectionFailed` like a refused
 connection, so an automatic reconnect tries again (doc 03 §Reconnect).
+
+A name with several addresses has them tried in order. Each but the last
+gets an equal share of the time left when its turn comes, so that a silent
+one (a firewalled IPv6 address, say) cannot use up the 30 s.
 
 The clock stops during the host-key check (§Host key verification), which
 happens inside the key exchange and may be waiting on the user, and
@@ -87,10 +97,20 @@ thread, so its dial ends after the answer too.
 ## SSHTransport
 
 `connect` opens a session channel, requests an `xterm-256color` PTY with
-the terminal's measured grid, then starts either the login shell or tmux
-(§Tmux session persistence), and splits the channel: the reader task owns
-the read half, `write`/`resize` use the write half. stderr is shown inline
-with stdout.
+the terminal's measured grid and UTF-8 input (`IUTF8`, RFC 8160, so that a
+Backspace in canonical mode erases a whole character), then starts either
+the login shell or tmux (§Tmux session persistence), and splits the
+channel: the reader task owns the read half, `write`/`resize` use the write
+half. stderr is shown inline with stdout.
+
+The PTY request asks for a reply, which `connect` does not wait for, so a
+server that never sends one holds nothing up. A refusal (a `no-pty` key,
+say) is noted in the terminal as it arrives, and the session goes on
+without a PTY, as OpenSSH's does.
+
+The `sftp` subsystem (doc 07) is asked for before its channel is handed
+out: a refusal is an error at once and closes the channel. A server that
+sends no reply within 10 s is left to the SFTP handshake.
 
 The reader tells an ending apart from a drop: an exit status or signal
 followed by the close is `SessionEnded`; a close without one is
@@ -367,7 +387,10 @@ the type.
   offer names only `rsa-sha2-512` and `rsa-sha2-256`: SHA-1 signatures are
   not accepted.
 - **Recording.** A new known_hosts entry (an unknown host only) goes in as
-  `host` or `[host]:port` and the key, the name as the session spells it.
+  `host` or `[host]:port` and the key, the name as the session spells it,
+  on a line of its own. Wayterm writes it itself, unbuffered and synced, so
+  that a write that fails (a full disk, a quota) is reported; what part of
+  the entry went in is cut off again.
   A name that would read in the file as anything but one plain name is
   never recorded and so never accepted, whatever the session trusts:
   blanks, control characters and any of `,*?!|#@[]`, which would make it a
@@ -796,13 +819,12 @@ same rule editor, so both accept exactly the same input.
   Channels a server opens are refused by default; Wayterm accepts none.
   The receive window refills as a channel is read, so every channel opened
   must be read or dropped.
-- **russh 0.65:** `known_hosts::learn_known_hosts_path` appends an entry
-  (lookups are Wayterm's own, §Host key verification), and
-  `Preferred::DEFAULT.key` is the host-key algorithm list that
-  `key_preference` reorders. `Preferred::compression` is the offer, from
-  `russh::compression::{ZLIB_LEGACY, NONE}`; the `flate2` default
-  feature provides zlib, and `zlib@openssh.com` waits for authentication
-  (`Compression::is_deferred`).
+- **russh 0.65:** `Preferred::DEFAULT.key` is the host-key algorithm list
+  that `key_preference` reorders (known_hosts is read and written by
+  Wayterm's own code, §Host key verification). `Preferred::compression` is
+  the offer, from `russh::compression::{ZLIB_LEGACY, NONE}`; the `flate2`
+  default feature provides zlib, and `zlib@openssh.com` waits for
+  authentication (`Compression::is_deferred`).
 - **russh-sftp 4.0:** doc 07.
 
 Re-verify these when bumping a dependency; these APIs have moved before.
@@ -878,6 +900,9 @@ Re-verify these when bumping a dependency; these APIs have moved before.
 - The connect timeout is fixed, and ends with the key exchange: a server
   that goes silent during authentication holds the attempt until it is
   cancelled.
+- The addresses of a host name are not raced: a silent one costs its share
+  of the limit on every connect before the next is tried, and one that
+  needs more than its share to accept, the last one aside, is passed over.
 - A redial or new tab that starts before keepalives catch a dead link is
   handed that connection and waits on it; once keepalives close it, the
   attempt fails and the next one dials fresh.

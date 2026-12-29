@@ -3,7 +3,6 @@
 //! session-trusted host keys and compression choice, shared by every consumer and disconnected
 //! after the last one releases it (doc 04 §Connection supervisor).
 
-use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -127,7 +126,8 @@ impl<T: PooledConnection> ConnectionSupervisor<T> {
 
     /// Reuse the pooled connection for `key`, else `dial` one. No lock is
     /// held across the dial, so two dials for one key may race; the loser
-    /// disconnects its own connection and adopts the winner's.
+    /// disconnects its own connection and adopts the winner's, unless that
+    /// one has closed since.
     #[cfg(test)]
     async fn get_or_connect_with<F, Fut>(
         &self,
@@ -163,10 +163,10 @@ impl<T: PooledConnection> ConnectionSupervisor<T> {
         let key = settle(&key);
         let winner = {
             let mut pool = lock_pool(&self.pool);
-            match pool.entry(key.clone()) {
-                MapEntry::Occupied(existing) => Some(Arc::clone(existing.get())),
-                MapEntry::Vacant(slot) => {
-                    slot.insert(Arc::clone(&conn));
+            match pool.get(&key).filter(|pooled| !pooled.is_closed()) {
+                Some(theirs) => Some(Arc::clone(theirs)),
+                None => {
+                    pool.insert(key.clone(), Arc::clone(&conn));
                     None
                 }
             }
@@ -317,11 +317,7 @@ pub(crate) async fn dial_direct(
     tracing::info!(host = %params.host, port = params.port, session = %session, "connecting");
     let handshake = Handshake::start(params);
     let handle = async {
-        let address = (params.host.as_str(), params.port);
-        let socket = handshake
-            .within(tokio::net::TcpStream::connect(address))
-            .await?
-            .map_err(|err| HandlerError::Ssh(russh::Error::IO(err)))?;
+        let socket = handshake.tcp().await?;
         let stream = CountingStream::new(socket, Arc::clone(&traffic));
         handshake
             .connect(client_config(params, auth), stream, handler)

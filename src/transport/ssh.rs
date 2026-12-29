@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use russh::{Channel, ChannelMsg, ChannelWriteHalf, client::Msg};
+use russh::{Channel, ChannelMsg, ChannelWriteHalf, Pty, client::Msg};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -11,6 +11,11 @@ use crate::transport::connection::SshConnection;
 use crate::transport::types::{
     SharedState, Transport, TransportError, TransportEvent, TransportState, TransportType,
 };
+
+/// Shown in the terminal when the server refuses it a PTY (a `no-pty` key,
+/// say).
+const PTY_REFUSED: &str = "\r\n\x1b[0m\x1b[1mThe server refused a terminal (PTY) for this session.\x1b[0m \
+                           There is no prompt or line editing.\r\n";
 
 /// SSH byte-stream transport: one PTY channel on a shared, supervisor-owned
 /// [`SshConnection`] (doc 04). Disconnecting closes only this channel.
@@ -48,18 +53,22 @@ impl SSHTransport {
         }
     }
 
-    /// A session channel with its PTY, running the shell (or tmux).
+    /// A session channel with its PTY, running the shell (or tmux). The PTY
+    /// request asks for a reply, which the reader gets: waiting for it here
+    /// would hang on a server that never sends one.
     async fn open_terminal(&self) -> Result<Channel<Msg>, TransportError> {
         let channel = self.connection.open_session_channel().await?;
         channel
             .request_pty(
-                false,
+                true,
                 "xterm-256color",
                 self.initial_cols,
                 self.initial_rows,
                 0,
                 0,
-                &[],
+                // The terminal sends UTF-8: without this a Backspace in
+                // canonical mode erases one byte of a character (RFC 8160).
+                &[(Pty::IUTF8, 1)],
             )
             .await
             .map_err(TransportError::from_russh)?;
@@ -135,6 +144,14 @@ impl Transport for SSHTransport {
                     }
                     Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => {
                         exited = true;
+                    }
+                    // Only the PTY request asks for a reply. The session goes
+                    // on without one, as OpenSSH's does.
+                    Some(ChannelMsg::Failure) => {
+                        let notice = TransportEvent::DataReceived(PTY_REFUSED.into());
+                        if event_tx.send(notice).await.is_err() {
+                            break; // tab closed
+                        }
                     }
                     // OpenSSH sends EOF *before* the exit status, so EOF
                     // alone ends nothing: wait for the close.

@@ -271,6 +271,39 @@ async fn losing_a_dial_race_adopts_the_winner_and_disconnects_its_own() {
     assert_eq!(closed, 1, "the loser's fresh connection is closed");
 }
 
+/// The dial that won a race may have lost its link by the time the other one
+/// is done: that one keeps the connection it has just made.
+#[tokio::test]
+async fn a_dial_does_not_adopt_a_pooled_connection_that_has_closed() {
+    let sup = ConnectionSupervisor::<FakeConn>::new();
+    let dials = AtomicUsize::new(0);
+    let flags = Mutex::new(Vec::new());
+    // Held here as its consumers hold it, so it has not been evicted.
+    let dead = Arc::new(FakeConn {
+        disconnected: Flag::default(),
+        closed: AtomicBool::new(true),
+    });
+
+    let conn = sup
+        .get_or_connect_with(key("a"), || async {
+            lock_pool(&sup.pool).insert(key("a"), Arc::clone(&dead));
+            fake_dial(&dials, &flags).await
+        })
+        .await
+        .unwrap();
+
+    assert!(!Arc::ptr_eq(&conn, &dead), "handed the closed connection");
+    assert!(
+        !disconnected(&flags, 0),
+        "the live connection was thrown away"
+    );
+    let pooled = sup.lookup(&key("a")).expect("pooled");
+    assert!(Arc::ptr_eq(&pooled, &conn));
+    // And it is released like any other.
+    drop((conn, pooled));
+    until_disconnected(&flags, 0).await;
+}
+
 #[tokio::test]
 async fn last_release_disconnects_and_evicts_the_entry() {
     let sup = ConnectionSupervisor::<FakeConn>::new();

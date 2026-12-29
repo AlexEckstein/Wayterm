@@ -4,6 +4,7 @@ use std::task::Waker;
 use russh::client::Handler;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{PrivateKey, PublicKeyOrCertificate};
+use tokio::net::{TcpListener, TcpSocket};
 
 use super::*;
 use crate::store::model::HostKeyPolicy;
@@ -20,7 +21,10 @@ async fn a_paused_clock_goes_on_where_it_stopped() {
 
     let (answer, answered) = mpsc::channel();
     let asking = Arc::clone(&clock);
-    let prompt = tokio::task::spawn_blocking(move || asking.paused(|| answered.recv()));
+    let prompt = tokio::task::spawn_blocking(move || {
+        let _paused = asking.pause();
+        answered.recv()
+    });
     while clock.waited().is_some() {
         tokio::task::yield_now().await;
     }
@@ -68,4 +72,67 @@ async fn the_host_key_question_stops_the_clock() {
     assert!(accepted.unwrap());
     assert!(started.elapsed() >= HOUR, "the question was not asked");
     assert!(clock.waited().unwrap() < Duration::from_secs(1));
+}
+
+/// A listener nobody accepts from, its queue full: what else is sent there is
+/// dropped, as by a firewall.
+fn silent_listener() -> (TcpListener, std::net::TcpStream) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let listener = socket.listen(0).unwrap();
+    let queued = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    (listener, queued)
+}
+
+/// A name may lead to an address that answers nothing, an IPv6 one behind a
+/// broken route say, and to one that works.
+#[tokio::test]
+async fn a_silent_address_leaves_time_for_the_next() {
+    let (silent, _queued) = silent_listener();
+    let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addresses = [silent.local_addr().unwrap(), live.local_addr().unwrap()];
+    let params = ConnectParams {
+        host: "box.test".into(),
+        port: 22,
+        username: "user".into(),
+    };
+    // In real time: the kernel answers the second address at its own pace.
+    let handshake = Handshake {
+        limit: Duration::from_secs(2),
+        ..Handshake::start(&params)
+    };
+
+    let socket = handshake
+        .within(handshake.first_to_accept(&addresses))
+        .await
+        .expect("the silent address used up the whole limit")
+        .expect("connected");
+    assert_eq!(socket.peer_addr().unwrap(), addresses[1]);
+}
+
+/// However many addresses there are, the limit is for all of them.
+#[tokio::test]
+async fn silent_addresses_share_one_limit() {
+    let (first, _queued) = silent_listener();
+    let (second, _also_queued) = silent_listener();
+    let addresses = [first.local_addr().unwrap(), second.local_addr().unwrap()];
+    let params = ConnectParams {
+        host: "box.test".into(),
+        port: 22,
+        username: "user".into(),
+    };
+    let handshake = Handshake {
+        limit: Duration::from_secs(2),
+        ..Handshake::start(&params)
+    };
+
+    let started = Instant::now();
+    let result = handshake
+        .within(handshake.first_to_accept(&addresses))
+        .await;
+    assert_eq!(
+        result.expect_err("nothing answered").to_string(),
+        "timed out after 2 s waiting for box.test:22"
+    );
+    assert!(started.elapsed() < Duration::from_secs(4));
 }
