@@ -115,15 +115,17 @@ number) and from the panel's Edit. `Draft` is its display-free model.
 
 ## Panel
 
-The side dock's Macros panel (doc 01 §Side dock): Record at the top, the macros by
-name (case-insensitive) with each one's summary, and Play, Edit and
-Delete for the selected one. Record arms the current tab's tap and moves
-focus to its terminal; it becomes Stop, and stopping opens the editor
-(nothing recorded → a note instead). Play becomes Stop while playing;
-double-click or Enter on a macro plays it. On a tab without a terminal
-— Home, RDP, VNC, a tab not yet connected — Record and Play explain
-instead of acting. Buttons never take keyboard focus, so it stays in the
-terminal being recorded or played into.
+The side dock's Macros panel (doc 01 §Side dock): Record at the top, the
+macros by name (case-insensitive) with each one's summary, and Play, Edit
+and Delete for the selected one. Record arms the current tab's tap and
+moves focus to its terminal; it becomes Stop, and stopping opens the
+editor (nothing recorded → a note instead). Play becomes Stop while
+playing; double-click or Enter on a macro plays it. Playing moves focus to
+the terminal too, so Enter or Space answers what the macro ran rather than
+playing it again. On a tab without a terminal — Home, RDP, VNC, a tab not
+yet connected — Record and Play explain instead of acting. Buttons never
+take keyboard focus, so it stays in the terminal being recorded or played
+into.
 
 ## Storage
 

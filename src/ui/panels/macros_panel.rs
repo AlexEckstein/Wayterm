@@ -193,6 +193,26 @@ impl PanelInner {
                 inner.toggle_play();
             }
         });
+        // A double-click plays on its second press, and the list takes the
+        // focus back on the release: hand it on again after that.
+        let click = gtk4::GestureClick::new();
+        let weak = Rc::downgrade(self);
+        click.connect_released(move |_, presses, _, y| {
+            if presses > 1
+                && let Some(inner) = weak.upgrade()
+                && inner.list.row_at_y(y as i32).is_some()
+            {
+                // From idle: the list handles this release after we do.
+                glib::idle_add_local_once(move || inner.focus_terminal());
+            }
+        });
+        self.list.add_controller(click);
+    }
+
+    fn focus_terminal(&self) {
+        if let Some(terminal) = SessionTab::active_terminal(&self.notebook) {
+            terminal.widget().grab_focus();
+        }
     }
 
     fn refresh(&self, select: Option<i64>) {
@@ -265,9 +285,7 @@ impl PanelInner {
         *self.recording.borrow_mut() = Some(tap);
         self.set_status("Recording. Type in the terminal, then press Stop.");
         self.update_buttons();
-        if let Some(terminal) = SessionTab::active_terminal(&self.notebook) {
-            terminal.widget().grab_focus();
-        }
+        self.focus_terminal();
         true
     }
 
@@ -332,6 +350,9 @@ impl PanelInner {
             },
         );
         *self.playing.borrow_mut() = Some(playback);
+        // What is typed next, Enter above all, is for the terminal; on the
+        // list it would play the macro again.
+        terminal.widget().grab_focus();
         self.set_status(&format!("Playing “{}”…", m.name));
         self.update_buttons();
     }
@@ -500,6 +521,101 @@ pub(in crate::ui) mod gtk_tests {
         panel.toggle_play();
         assert_eq!(inner.status.text(), NEEDS_TERMINAL);
         assert!(inner.playing.borrow().is_none());
+    }
+
+    /// Playing moves the keyboard to the terminal, so that Enter or Space
+    /// answers what the macro ran instead of playing it again.
+    pub(in crate::ui) fn playing_moves_the_focus_to_the_terminal() {
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        let id = store
+            .insert_macro(&Macro {
+                id: 0,
+                name: "uptime".into(),
+                steps: vec![step(0, b"uptime\r")],
+            })
+            .unwrap();
+        let notebook = gtk4::Notebook::new();
+        let terminal = create_terminal();
+        let backend: Arc<dyn TerminalBackend> = terminal.backend.clone();
+        let (mut pump_end, tap) = InputTap::wrap(terminal, &glib::MainContext::default());
+        let shown = backend.widget();
+        shown.set_hexpand(true);
+        let page = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        page.append(&shown);
+        notebook.append_page(&page, None::<&gtk4::Widget>);
+        SessionTab::set_terminal_for_page(page.upcast_ref(), backend, tap);
+        let panel = MacrosPanel::new(store, &notebook);
+        let both = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        both.append(panel.widget());
+        both.append(&notebook);
+        let window = gtk4::Window::new();
+        window.set_child(Some(&both));
+        window.present();
+        panel.refresh(Some(id));
+        let row = panel.inner.list.row_at_index(0).unwrap();
+        let in_terminal = || {
+            gtk4::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|focus| focus == shown || focus.is_ancestor(&shown))
+        };
+        let mut played = Vec::new();
+        let mut finish = |count| {
+            spin_until(|| {
+                played.extend(drain(&mut pump_end));
+                panel.inner.playing.borrow().is_none() && played.len() >= count
+            });
+        };
+
+        // The Play button, and then Enter or double-click on the row.
+        row.grab_focus();
+        assert!(!in_terminal());
+        panel.toggle_play();
+        assert!(in_terminal(), "after Play");
+        finish(7);
+
+        row.grab_focus();
+        row.activate();
+        assert!(in_terminal(), "after activating the row");
+        finish(14);
+
+        // A real one: the list takes the focus back on release.
+        row.grab_focus();
+        spin_until(|| row.width() > 0);
+        double_click(&window, &row);
+        finish(21);
+        spin_until(in_terminal);
+        window.destroy();
+    }
+
+    /// Click `widget` in `window` twice, as the pointer would.
+    fn double_click(window: &gtk4::Window, widget: &impl IsA<gtk4::Widget>) {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt, MOTION_NOTIFY_EVENT,
+        };
+        use x11rb::protocol::xtest::ConnectionExt as _;
+
+        let (conn, screen) = x11rb::connect(None).expect("x11rb connect under xvfb");
+        let root = conn.setup().roots[screen].root;
+        let surface = window.surface().unwrap();
+        let surface = surface.downcast::<gdk4_x11::X11Surface>().unwrap();
+        let xid = u32::try_from(surface.xid()).unwrap();
+        let bounds = widget.compute_bounds(window).unwrap();
+        let (left, top) = window.surface_transform();
+        let x = f64::from(bounds.x() + bounds.width() / 2.0) + left;
+        let y = f64::from(bounds.y() + bounds.height() / 2.0) + top;
+        let at = conn.translate_coordinates(xid, root, x as i16, y as i16);
+        let at = at.unwrap().reply().unwrap();
+        let fake = |kind, detail| {
+            conn.xtest_fake_input(kind, detail, 0, root, at.dst_x, at.dst_y, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        fake(MOTION_NOTIFY_EVENT, 0);
+        for _ in 0..2 {
+            fake(BUTTON_PRESS_EVENT, 1);
+            fake(BUTTON_RELEASE_EVENT, 1);
+        }
     }
 
     /// What a terminal answers when a program asks it something (vim, fzf
