@@ -127,6 +127,11 @@ keyed by uuid; `_is_group` marks a folder and `parent` names its parent's
 uuid (`__PAC__ROOT__` is the root). Any field naming a password or
 passphrase is never copied.
 
+A file with a line indented more than 128 columns, the `- `, `? ` and `: `
+before its content included, is a parse error. The YAML reader calls itself
+for every level of nesting, and the check keeps that bounded before it
+starts.
+
 ## JSON export
 
 ```json
@@ -185,3 +190,6 @@ The JSON import is also how fields the session dialog does not edit
   separately) are not part of the session export.
 - An export needs a directory it can create files in, even to replace a
   file that is itself writable.
+- The Asbru depth check counts the columns of every line, those inside a
+  multi-line value included, so such a value indented past 128 columns
+  refuses the whole file.

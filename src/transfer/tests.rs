@@ -1015,6 +1015,45 @@ fn asbru_fixture() {
 }
 
 #[test]
+fn asbru_nested_too_deeply_is_a_parse_error() {
+    let chain = "- ".repeat(200_000) + "x\n";
+    let steps: String = (0..5_000).map(|i| " ".repeat(i) + "a:\n").collect();
+    for text in [
+        chain.clone(),
+        "? ".repeat(200_000) + "x\n",
+        format!("\u{feff}{chain}"),
+        format!("a:\r {chain}"),
+        " ".repeat(asbru::MAX_INDENT + 1) + "a: b\n",
+        steps,
+    ] {
+        assert!(matches!(
+            parse_source(ImportSource::Asbru, &text, None),
+            Err(ImportError::Parse(_))
+        ));
+    }
+}
+
+#[test]
+fn asbru_deepest_accepted_nesting_still_loads() {
+    // Two levels for each column (a mapping and its sequence), then flow
+    // collections as far as the YAML reader lets them go, two levels each.
+    let mut text: String = (0..asbru::MAX_INDENT)
+        .map(|i| format!("{pad}a:\n{pad}-\n", pad = " ".repeat(i)))
+        .collect();
+    text += &" ".repeat(asbru::MAX_INDENT);
+    text += &("[a: ".repeat(255) + "x" + &"]".repeat(255) + "\n");
+    // A line with nothing on it may be as long as it likes.
+    text += &(" ".repeat(1_000) + "\n");
+    // The app reads the file on its main thread, which has 8 MiB of stack.
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || assert!(parse_source(ImportSource::Asbru, &text, None).is_ok()))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn read_source_reads_regular_files_only() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config");

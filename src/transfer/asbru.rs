@@ -13,6 +13,11 @@ use crate::store::model::{AuthMethod, SessionConfig, SessionType};
 /// The `parent` of a top-level entry.
 const ROOT: &str = "__PAC__ROOT__";
 
+/// The furthest column a line may start a block indicator or its content
+/// at. The YAML reader calls itself for every level of block nesting with no
+/// bound of its own, and nesting deeper takes a further column.
+pub(super) const MAX_INDENT: usize = 128;
+
 /// Fields read here (or deliberately structural).
 const KNOWN_FIELDS: [&str; 10] = [
     "_is_group",
@@ -27,7 +32,34 @@ const KNOWN_FIELDS: [&str; 10] = [
     "public key",
 ];
 
+/// Whether `line` has a block indicator (`- `, `? `, `: `) or its content
+/// past [`MAX_INDENT`].
+fn indented_too_far(line: &str) -> bool {
+    let mut chars = line.chars().peekable();
+    let mut column = 0;
+    while let Some(c) = chars.next() {
+        if !matches!(c, ' ' | '\t' | '\u{feff}') {
+            if column > MAX_INDENT {
+                return true;
+            }
+            let indicator =
+                matches!(c, '-' | '?' | ':') && matches!(chars.peek(), None | Some(' ' | '\t'));
+            if !indicator {
+                break;
+            }
+        }
+        column += 1;
+    }
+    false
+}
+
 pub fn parse(text: &str) -> Result<Parsed, ImportError> {
+    // The YAML reader ends a line at either character.
+    if text.split(['\n', '\r']).any(indented_too_far) {
+        return Err(ImportError::Parse(format!(
+            "a line is indented more than {MAX_INDENT} columns"
+        )));
+    }
     let docs = Yaml::load_from_str(text).map_err(|e| ImportError::Parse(e.to_string()))?;
     let top = match docs.as_slice() {
         [doc] if doc.is_mapping() => doc,
