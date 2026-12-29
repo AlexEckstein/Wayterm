@@ -770,8 +770,10 @@ The SSH tab's connect flow owns one `ForwardEngine` per live connection
   `localhost` is served on 127.0.0.1 and ::1 alike. A rule is listening
   once one of them is bound, and fails only when none can be. Every
   accepted connection opens one direct-tcpip channel to the rule's remote
-  and pipes both directions with `copy_bidirectional`. A refused remote
-  closes only that socket; the listeners keep serving.
+  and pipes both directions until both have ended. A server that closes
+  the channel ends the connection as soon as what it had sent is written
+  to the local socket, so an upload still in progress fails there. A
+  refused remote closes only that socket; the listeners keep serving.
 - `set_enabled` toggles one rule live; `stop` closes listeners and aborts
   the per-connection tasks. Both close the rule's listening sockets before
   they return and report `Stopped`, so the next engine can bind the same
