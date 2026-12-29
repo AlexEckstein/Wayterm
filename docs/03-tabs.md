@@ -135,7 +135,8 @@ back if nothing else holds it, so it never pulls focus out of the SFTP
 sidebar or the session tree. Moving to a tab with `next_tab`,
 `prev_tab` or `goto_tab_N` (doc 11 §Handlers) puts focus in its terminal
 too, since the user asked for that tab; left alone, GTK parks it on the
-tab bar.
+tab bar. On a VNC page it goes to the desktop (doc 08 §Tabs), both there
+and when closing another tab leaves that one current.
 
 Every page shows one of the shared status views (`src/ui/tabs/views.rs`):
 connecting (with Cancel), disconnected, or an error with Retry and Close

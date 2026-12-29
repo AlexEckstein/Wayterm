@@ -242,8 +242,9 @@ pub(super) fn focus_after_close(notebook: &gtk4::Notebook) {
 
 /// Give the page's terminal keyboard focus, so typing reaches the shell
 /// instead of whatever opened the tab (the session tree, whose type-ahead
-/// search would take the keys). Only on the current page: a background
-/// tab's connect or redial must not take focus from the tab in use.
+/// search would take the keys); on a VNC page, its desktop. Only on the
+/// current page: a background tab's connect or redial must not take focus
+/// from the tab in use.
 pub(super) fn focus_terminal(notebook: &gtk4::Notebook, page: &gtk4::Widget) {
     if current_page(notebook).as_ref() != Some(page) {
         return;
@@ -251,6 +252,9 @@ pub(super) fn focus_terminal(notebook: &gtk4::Notebook, page: &gtk4::Widget) {
     let terminal = existing_terminal_state(page).and_then(|t| t.terminal.borrow().clone());
     if let Some(backend) = terminal {
         backend.widget().grab_focus();
+    } else if let Some(desktop) = page.first_child().and_downcast::<gtk4::DrawingArea>() {
+        // A VNC page holds its framebuffer directly (doc 08 §VNC).
+        desktop.grab_focus();
     }
 }
 

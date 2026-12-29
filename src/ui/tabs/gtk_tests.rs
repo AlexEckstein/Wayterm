@@ -189,24 +189,23 @@ pub(in crate::ui) fn closing_a_tab_focuses_the_next_terminal() {
     let window = gtk4::Window::new();
     window.set_child(Some(&root));
 
-    let terminals: Vec<_> = (1..=3)
-        .map(|id| {
-            let session = SessionConfig {
-                id,
-                name: format!("local-{id}"),
-                session_type: SessionType::LocalShell,
-                ..Default::default()
-            };
-            let page = page_content(&Rc::new(session));
-            let backend = create_terminal().backend;
-            set_terminal_area(&page, &backend.widget());
-            terminal_state(&page)
-                .terminal
-                .replace(Some(backend.clone()));
-            notebook.append_page(&page, None::<&gtk4::Widget>);
-            backend.widget()
-        })
-        .collect();
+    let open_shell = |id| {
+        let session = SessionConfig {
+            id,
+            name: format!("local-{id}"),
+            session_type: SessionType::LocalShell,
+            ..Default::default()
+        };
+        let page = page_content(&Rc::new(session));
+        let backend = create_terminal().backend;
+        set_terminal_area(&page, &backend.widget());
+        terminal_state(&page)
+            .terminal
+            .replace(Some(backend.clone()));
+        notebook.append_page(&page, None::<&gtk4::Widget>);
+        backend.widget()
+    };
+    let terminals: Vec<_> = (1..=3).map(open_shell).collect();
     install_teardown_on_remove(&notebook);
     window.present();
     for _ in 0..10 {
@@ -223,6 +222,28 @@ pub(in crate::ui) fn closing_a_tab_focuses_the_next_terminal() {
     notebook.remove_page(Some(1));
     assert!(focus_within(&tree), "a close stole focus from the tree");
     assert!(!focus_within(&terminals[0]));
+
+    // A VNC tab left current gets it too, on its desktop.
+    let desk = page_content(&Rc::new(SessionConfig {
+        id: 4,
+        name: "desk".into(),
+        session_type: SessionType::VNC,
+        ..Default::default()
+    }));
+    let pixels = Arc::new(std::sync::Mutex::new(crate::vnc::VncPixels::new(4, 2)));
+    let view = vnc::View::new(pixels, Box::new(|_| true), false, false);
+    let desktop = vnc::build_area(&view);
+    set_terminal_area(&desk, &desktop);
+    notebook.append_page(&desk, None::<&gtk4::Widget>);
+    let shell = open_shell(5);
+    for _ in 0..10 {
+        glib::MainContext::default().iteration(false);
+    }
+    notebook.set_current_page(Some(2));
+    shell.grab_focus();
+    notebook.remove_page(Some(2));
+    assert_eq!(notebook.current_page(), Some(1));
+    assert!(focus_within(&desktop), "the VNC tab's desktop");
     window.destroy();
 }
 
