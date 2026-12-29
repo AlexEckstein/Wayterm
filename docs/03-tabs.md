@@ -170,10 +170,13 @@ current.
 
 The reader emits `ConnectionLost` (over SSH, a silently dead link is
 caught by keepalives, doc 04 §Keepalives) and a tray alert is posted
-(§Tray). With `reconnect_on_drop` on (the default) the reconnect driver
-retries on its own; off, it asks before each attempt ("Reconnect to
-`host`? (attempt N)", No / Reconnect). Every attempt is a fresh connect
-through the supervisor, so a tmux session reattaches.
+(§Tray). The drop starts a reconnect run. With `reconnect_on_drop` on
+(the default) it retries on its own; off, it asks before each attempt
+("Reconnect to `host`? (attempt N)", No / Reconnect), the first time once
+the first backoff is over. The dialog sits over the window and names the
+tab's host, or a serial line's `device@baud`, as several tabs can drop at
+once. Every attempt is a fresh connect through the supervisor, so a tmux
+session reattaches.
 
 - **Backoff:** 1 s, 2 s, 5 s, 10 s, then every 60 s, applied before every
   attempt, the first included. Attempts go on while the tab is open, up
@@ -199,14 +202,14 @@ through the supervisor, so a tmux session reattaches.
 - The `reconnect` action starts a run on the current tab (a second press
   while one runs does nothing); `disconnect` cancels its token.
 
-Disconnect, a lost connection (whether or not a run starts), the shell's
-exit (§Session end) and a transport that fails to connect (§Wiring) all
-release the tab's hold on its connection: the forward engine stops
-(doc 04 §Port forwarding), the terminal's transport closes and the
-sidebar ends its SFTP task, or a local tab's its file task (doc 07
-§Layout). Once no other tab shares the
-connection, the supervisor disconnects it (doc 04 §Connection
-supervisor), and the next attempt dials fresh.
+Disconnect, a lost connection (at once, whatever its run does next), the
+shell's exit (§Session end) and a transport that fails to connect
+(§Wiring) all release the tab's hold on its connection: the forward
+engine stops (doc 04 §Port forwarding), the terminal's transport closes
+and the sidebar ends its SFTP task, or a local tab's its file task (doc
+07 §Layout). Once no other tab shares the connection, the supervisor
+disconnects it (doc 04 §Connection supervisor), and the next attempt
+dials fresh.
 
 `transport::reconnect` holds the policy and driver, display-free and
 tested against paused time; `ui::tabs::resilience` holds the dialogs, the

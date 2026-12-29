@@ -13,8 +13,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use gtk4::gio;
 use gtk4::prelude::*;
+use gtk4::{gio, glib};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -50,6 +50,9 @@ pub struct LiveTab {
     pub cancel: CancellationToken,
     /// The last state seen on the tab's state channel.
     pub state: TransportState,
+    /// Asks "Reconnect?" about this tab, for a run with `reconnect_on_drop`
+    /// off.
+    pub prompt: Option<ConfirmFn>,
 }
 
 impl LiveTab {
@@ -58,6 +61,7 @@ impl LiveTab {
             connect,
             cancel,
             state,
+            prompt: None,
         }
     }
 }
@@ -114,6 +118,14 @@ pub fn register_connected_tab(tab_id: i64, connect: ConnectFn) -> CancellationTo
         LiveTab::new(connect, cancel.clone(), TransportState::Connecting),
     );
     cancel
+}
+
+/// Give a registered tab its "Reconnect?" question. Registering again drops
+/// it, so the connect flow sets it with each registration.
+pub fn set_reconnect_prompt(tab_id: i64, prompt: ConfirmFn) {
+    if let Some(tab) = lock(&LIVE_TABS).get_mut(&tab_id) {
+        tab.prompt = Some(prompt);
+    }
 }
 
 pub fn unregister_live_tab(tab_id: i64) {
@@ -174,7 +186,7 @@ impl DisconnectAction {
 
 /// `reconnect`: run a [`ReconnectDriver`] for the tab on its own token.
 /// `state_tx` (the tab's state channel) sees `Reconnecting { attempt }`;
-/// `confirm` answers prompt mode.
+/// `confirm` answers prompt mode, and without one the tab's own prompt does.
 pub fn activate_reconnect(
     tab_id: Option<i64>,
     state_tx: Option<mpsc::UnboundedSender<TransportEvent>>,
@@ -186,6 +198,7 @@ pub fn activate_reconnect(
     let Some(tab) = live_tab(id) else {
         return ReconnectAction::NoLiveTab { tab_id: Some(id) };
     };
+    let confirm = confirm.or_else(|| tab.prompt.clone());
     let run_id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
     let run_cancel = {
         let mut running = lock(&RUNNING);
@@ -241,14 +254,18 @@ pub fn stop_reconnect(tab_id: i64) {
 }
 
 /// A tab's state channel reported `ConnectionLost` (doc 03 §Lifecycle):
-/// the tab reads as disconnected and, with `reconnect_on_drop` on, a driver
-/// starts on `state_tx`. Prompt mode leaves it to the `reconnect` action.
+/// the tab reads as disconnected and a driver starts on `state_tx`. With
+/// `reconnect_on_drop` off it asks, with the tab's prompt, before each
+/// attempt; for a tab without one there is nothing to ask with, and no
+/// driver starts.
 pub fn on_connection_lost(
     tab_id: i64,
     state_tx: mpsc::UnboundedSender<TransportEvent>,
 ) -> Option<ReconnectAction> {
     set_tab_state(tab_id, TransportState::Disconnected);
-    reconnect_on_drop_setting().then(|| activate_reconnect(Some(tab_id), Some(state_tx), None))
+    let can_ask = live_tab(tab_id).is_some_and(|tab| tab.prompt.is_some());
+    (reconnect_on_drop_setting() || can_ask)
+        .then(|| activate_reconnect(Some(tab_id), Some(state_tx), None))
 }
 
 /// `disconnect`: cancel the tab's token; the tab stays open.
@@ -317,13 +334,18 @@ pub fn request_close(
     }
 }
 
-/// A prompt-mode responder showing an async dialog on the GTK thread and
-/// answering through a oneshot, so the driver never blocks on GTK.
-pub fn reconnect_prompt(host: String) -> ConfirmFn {
+/// A prompt-mode responder showing an async dialog over `parent` on the GTK
+/// thread and answering through a oneshot, so the driver never blocks on
+/// GTK. `host` says which tab is asking: several can drop at once.
+pub fn reconnect_prompt(host: String, parent: Option<&gtk4::Window>) -> ConfirmFn {
+    // Shared, never cloned off the main thread: cloning a weak ref upgrades
+    // it.
+    let parent = parent.map(|window| Arc::new(glib::SendWeakRef::from(window.downgrade())));
     Arc::new(move |attempt: u32| {
-        let host = host.clone();
+        let (host, parent) = (host.clone(), parent.clone());
         let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-        gtk4::glib::MainContext::default().invoke(move || {
+        glib::MainContext::default().invoke(move || {
+            let parent = parent.and_then(|parent| parent.upgrade());
             let dialog = gtk4::AlertDialog::builder()
                 .message("Connection lost")
                 .detail(format!("Reconnect to {host}? (attempt {attempt})"))
@@ -332,7 +354,7 @@ pub fn reconnect_prompt(host: String) -> ConfirmFn {
             dialog.set_buttons(&["No", "Reconnect"]);
             dialog.set_cancel_button(0);
             dialog.set_default_button(1);
-            dialog.choose(gtk4::Window::NONE, gio::Cancellable::NONE, move |answer| {
+            dialog.choose(parent.as_ref(), gio::Cancellable::NONE, move |answer| {
                 let _ = tx.send(matches!(answer, Ok(1)));
             });
         });
@@ -350,8 +372,7 @@ where
     let reconnect = gio::SimpleAction::new(RECONNECT_ACTION, None);
     let current = current_tab_id.clone();
     reconnect.connect_activate(move |_, _| {
-        let prompt = (!reconnect_on_drop_setting()).then(|| reconnect_prompt("the session".into()));
-        if let ReconnectAction::NoLiveTab { .. } = activate_reconnect(current(), None, prompt) {
+        if let ReconnectAction::NoLiveTab { .. } = activate_reconnect(current(), None, None) {
             tracing::info!("reconnect: this tab has no live transport");
         }
     });

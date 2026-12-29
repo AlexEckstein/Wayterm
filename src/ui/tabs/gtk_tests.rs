@@ -569,6 +569,98 @@ pub(in crate::ui) fn a_lost_connection_ends_it_without_auto_reconnect() {
     ssh.assert_released();
 }
 
+/// With `reconnect_on_drop` off, a dropped connection asks there and then,
+/// about the tab's own host, in a dialog over its window.
+pub(in crate::ui) fn a_dropped_connection_asks_before_reconnecting() {
+    resilience::install_settings(true, false);
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    let notebook = gtk4::Notebook::new();
+    let window = gtk4::Window::new();
+    window.set_child(Some(&notebook));
+    window.present();
+    let session = SessionConfig {
+        id: 7_020,
+        name: "local".into(),
+        session_type: SessionType::LocalShell,
+        local_shell: Some("/bin/sh".into()),
+        ..Default::default()
+    };
+    let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+    let page = SessionTab::open(&notebook, &session, &store);
+    wait_connected(&page);
+
+    let session = Rc::new(session);
+    page_events(&notebook, &page, &session, String::new(), 0)
+        .send(TransportEvent::ConnectionLost)
+        .expect("the tab's drain");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let dialog = loop {
+        if let Some(dialog) = dialog_asking("Reconnect to") {
+            break dialog;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "nothing was asked about the dropped connection"
+        );
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let asked = texts(dialog.upcast_ref());
+    assert!(
+        asked.contains("Reconnect to /bin/sh? (attempt 1)"),
+        "{asked}"
+    );
+    assert_eq!(dialog.transient_for().as_ref(), Some(&window));
+
+    button(dialog.upcast_ref(), "No")
+        .expect("a No button")
+        .emit_clicked();
+    settle();
+    close_tab(&notebook, &page);
+    window.destroy();
+    resilience::install_settings(true, true);
+}
+
+/// The visible window whose text holds `question`.
+fn dialog_asking(question: &str) -> Option<gtk4::Window> {
+    gtk4::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|toplevel| toplevel.downcast::<gtk4::Window>().ok())
+        .find(|window| window.is_visible() && texts(window.upcast_ref()).contains(question))
+}
+
+/// The text of every label at or below `widget`.
+fn texts(widget: &gtk4::Widget) -> String {
+    let mut text = widget
+        .downcast_ref::<gtk4::Label>()
+        .map(|label| label.text().to_string())
+        .unwrap_or_default();
+    let mut child = widget.first_child();
+    while let Some(node) = child {
+        text.push('\n');
+        text.push_str(&texts(&node));
+        child = node.next_sibling();
+    }
+    text
+}
+
+/// The button labelled `label` at or below `widget`.
+fn button(widget: &gtk4::Widget, label: &str) -> Option<gtk4::Button> {
+    let own = widget.downcast_ref::<gtk4::Button>();
+    if let Some(button) = own.filter(|button| button.label().as_deref() == Some(label)) {
+        return Some(button.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(node) = child {
+        if let Some(found) = button(&node, label) {
+            return Some(found);
+        }
+        child = node.next_sibling();
+    }
+    None
+}
+
 /// A connect the user starts (Retry) ends the tab's reconnect run, so a run
 /// waiting out its backoff never replaces that connection; the driver's own
 /// redial leaves its run going.

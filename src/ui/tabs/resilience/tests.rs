@@ -742,22 +742,35 @@ async fn connection_lost_auto_reconnects_on_the_tabs_state_channel() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn connection_lost_in_prompt_mode_waits_for_the_reconnect_action() {
+async fn connection_lost_in_prompt_mode_asks_after_the_first_backoff() {
     let _guard = fresh_async().await;
     install_settings(true, false);
     let calls = Arc::new(AtomicU32::new(0));
     register_connected_tab(SESSION, counting_connect(calls.clone()));
     set_tab_state(SESSION, TransportState::Connected);
+    let asked = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let seen = asked.clone();
+    set_reconnect_prompt(
+        SESSION,
+        Arc::new(move |attempt| {
+            seen.lock().unwrap().push(attempt);
+            Box::pin(async { false })
+        }),
+    );
     let (state_tx, _state_rx) = mpsc::unbounded_channel();
 
-    assert_eq!(on_connection_lost(SESSION, state_tx), None);
+    let action = on_connection_lost(SESSION, state_tx);
+    assert_eq!(action, Some(ReconnectAction::Started { tab_id: SESSION }));
     assert_eq!(tab_state(SESSION), TransportState::Disconnected);
 
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(asked.lock().unwrap().is_empty(), "asked before the backoff");
     tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(*asked.lock().unwrap(), vec![1]);
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
-        "prompt mode never redials alone"
+        "nothing redials without a yes"
     );
     assert!(
         activate_reconnect(Some(SESSION), None, None).started(),

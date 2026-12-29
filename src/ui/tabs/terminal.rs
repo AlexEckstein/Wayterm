@@ -169,6 +169,8 @@ pub(super) async fn finish_connect(
     SessionTab::set_terminal_for_page(page, backend, input_tap);
     let tab_id = state(page).tab_id.get();
     let cancel = resilience::register_connected_tab(tab_id, redial_fn(notebook, page, tab_id));
+    let prompt = resilience::reconnect_prompt(host.clone(), window_of(page).as_ref());
+    resilience::set_reconnect_prompt(tab_id, prompt);
     let events = page_events(notebook, page, session, host, port);
     spawn_state_forward(notebook, page, generation, cancel, state_rx, events);
     let app = window_of(page).and_then(|window| window.application());
