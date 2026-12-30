@@ -415,9 +415,17 @@ impl Engine {
 
     /// One key press, encoded for the terminal's current modes; empty when
     /// the key produces nothing.
-    pub fn encode_key(&self, keysym: u32, unshifted: u32, mods: u32, text: &str) -> Vec<u8> {
+    pub fn encode_key(
+        &self,
+        keysym: u32,
+        keycode: u32,
+        unshifted: u32,
+        mods: u32,
+        text: &str,
+    ) -> Vec<u8> {
         let key = ffi::WtKey {
             keysym,
+            keycode,
             unshifted,
             mods,
             utf8: text.as_ptr().cast(),

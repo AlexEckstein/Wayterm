@@ -432,7 +432,11 @@ says so (§Backend selection).
   focus starts the blink over with the cursor on.
 - **Input.** Keys go to the input method first (§Input methods), then
   through libghostty-vt's key encoder, so cursor-key
-  and Kitty keyboard modes apply. Shift+PageUp/PageDown scroll a page and
+  and Kitty keyboard modes apply. The encoder is told which key it was by
+  what the key types, so Latin layouts keep their own letters; a key that
+  types another script (Cyrillic, Greek, Hebrew, …: anything past the
+  Latin blocks) is told by its position, as a US keyboard labels it, so
+  Ctrl chords work there too. Shift+PageUp/PageDown scroll a page and
   Shift+Home/End jump to the top and bottom, as in VTE, instead of
   reaching the remote side. Ctrl+Shift+Up/Down jump between shell prompts
   and Ctrl+Shift+O selects a command's output (§Prompt marks and command

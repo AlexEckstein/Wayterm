@@ -80,12 +80,12 @@ fn view_draws_sizes_and_types() {
     view.fit_grid(view.width(), view.height());
     while rx.try_recv().is_ok() {}
 
-    assert!(view.key(gdk::Key::a, gdk::ModifierType::empty()));
+    assert!(view.key(gdk::Key::a, 0, gdk::ModifierType::empty()));
     assert_eq!(
         rx.try_recv().unwrap(),
         TerminalEvent::DataOut(b"a".to_vec())
     );
-    assert!(!view.key(gdk::Key::Shift_L, gdk::ModifierType::empty()));
+    assert!(!view.key(gdk::Key::Shift_L, 0, gdk::ModifierType::empty()));
 
     // Shift+PageUp scrolls the viewport and sends nothing.
     for line in 0..200 {
@@ -97,9 +97,9 @@ fn view_draws_sizes_and_types() {
         frame.row_text(0)
     };
     let bottom = top_row();
-    assert!(view.key(gdk::Key::Page_Up, gdk::ModifierType::SHIFT_MASK));
+    assert!(view.key(gdk::Key::Page_Up, 0, gdk::ModifierType::SHIFT_MASK));
     assert_ne!(top_row(), bottom);
-    assert!(view.key(gdk::Key::End, gdk::ModifierType::SHIFT_MASK));
+    assert!(view.key(gdk::Key::End, 0, gdk::ModifierType::SHIFT_MASK));
     assert!(
         !std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(e, TerminalEvent::DataOut(_))),
         "scroll keys stay local"
@@ -479,7 +479,7 @@ fn shell_watchers(backend: &GhosttyBackend, view: &GhosttyView) {
     view.connect_directory(move |uri| log.borrow_mut().push(format!("directory {uri}")));
 
     backend.send_input(b"cd /tmp\r");
-    assert!(view.key(gdk::Key::a, gdk::ModifierType::empty()));
+    assert!(view.key(gdk::Key::a, 0, gdk::ModifierType::empty()));
     backend.write(b"\x1b]7;file://box/tmp\x07");
     assert_eq!(
         *seen.borrow(),
@@ -1054,7 +1054,7 @@ fn search_highlight(backend: &GhosttyBackend, view: &GhosttyView) {
     assert_eq!(color(0), background());
 
     backend.search("one", false);
-    assert!(view.key(gdk::Key::a, gdk::ModifierType::empty()));
+    assert!(view.key(gdk::Key::a, 0, gdk::ModifierType::empty()));
     assert_eq!(color(0), background());
 
     let popover = gtk4::Popover::new();
@@ -1719,8 +1719,8 @@ fn shell_marks(
     backend.reset();
     view.primary_clipboard().set_text("before");
     backend.write(b"plain\r\nbash");
-    assert!(view.key(gdk::Key::O, keys));
-    assert!(view.key(gdk::Key::Up, keys));
+    assert!(view.key(gdk::Key::O, 0, keys));
+    assert!(view.key(gdk::Key::Up, 0, keys));
     assert_eq!(backend.selected_text(), None);
     assert_eq!(top_row(), "plain");
     assert_eq!(primary().as_deref(), Some("before"));
@@ -1736,14 +1736,14 @@ fn shell_marks(
         backend.write(b"\x1b]133;D;0\x07");
     }
     backend.write(b"\x1b]133;A\x07$ \x1b]133;B\x07");
-    assert!(view.key(gdk::Key::Up, keys));
+    assert!(view.key(gdk::Key::Up, 0, keys));
     assert_eq!(top_row(), "$ second");
-    assert!(view.key(gdk::Key::Up, keys));
+    assert!(view.key(gdk::Key::Up, 0, keys));
     assert_eq!(top_row(), "$ first");
-    assert!(view.key(gdk::Key::Down, keys));
+    assert!(view.key(gdk::Key::Down, 0, keys));
     assert_eq!(top_row(), "$ second");
 
-    assert!(view.key(gdk::Key::O, keys));
+    assert!(view.key(gdk::Key::O, 0, keys));
     let selected = backend.selected_text().expect("the command's output");
     assert!(selected.starts_with("second 0\n"), "{selected:?}");
     assert_eq!(primary().as_deref(), Some(selected.as_str()));
@@ -1843,7 +1843,7 @@ fn input_method(
     // Plain typing: the committed text rides on the key. Kitty's mode 8
     // shows it went through the encoder, not out as text.
     let typed = |im: &FakeIm, key, text: &'static str| {
-        assert!(view.key_event(key, none, || {
+        assert!(view.key_event(key, 0, none, || {
             im.commit(text);
             true
         }));
@@ -1852,7 +1852,7 @@ fn input_method(
     assert_eq!(sent(), [b"a".to_vec()]);
     backend.write(b"\x1b[>8u");
     typed(&im, gdk::Key::a, "a");
-    assert!(view.key(gdk::Key::a, none));
+    assert!(view.key(gdk::Key::a, 0, none));
     let reports = sent();
     assert_eq!(reports.len(), 2);
     assert_eq!(reports[0], reports[1]);
@@ -1860,12 +1860,12 @@ fn input_method(
 
     // A dead key shows and sends nothing; its letter sends the composed
     // text as text, under Kitty's mode too.
-    assert!(view.key_event(gdk::Key::dead_acute, none, || {
+    assert!(view.key_event(gdk::Key::dead_acute, 0, none, || {
         im.compose("\u{b4}", None);
         true
     }));
     assert_eq!(sent(), [] as [Vec<u8>; 0]);
-    assert!(view.key_event(gdk::Key::e, none, || {
+    assert!(view.key_event(gdk::Key::e, 0, none, || {
         im.compose("", None);
         im.commit("é");
         true
@@ -1879,7 +1879,7 @@ fn input_method(
 
     // A composed syllable and the Enter the input method declined.
     im.compose("하", None);
-    assert!(view.key_event(gdk::Key::Return, none, || {
+    assert!(view.key_event(gdk::Key::Return, 0, none, || {
         im.compose("", None);
         im.commit("하");
         false
@@ -1889,18 +1889,22 @@ fn input_method(
     // A key the input method declines reaches the program mid-composition.
     im.compose("ni", None);
     let ctrl = gdk::ModifierType::CONTROL_MASK;
-    assert!(view.key_event(gdk::Key::c, ctrl, || false));
+    assert!(view.key_event(gdk::Key::c, 0, ctrl, || false));
     assert_eq!(sent(), [b"\x03".to_vec()]);
     im.compose("", None);
 
+    // On a Cyrillic layout the chord goes by where the key sits.
+    assert!(view.key_event(gdk::Key::Cyrillic_es, 54, ctrl, || false));
+    assert_eq!(sent(), [b"\x03".to_vec()]);
+
     // An asynchronous answer: the press is kept and the commit comes later.
-    assert!(view.key_event(gdk::Key::a, none, || true));
+    assert!(view.key_event(gdk::Key::a, 0, none, || true));
     assert_eq!(sent(), [] as [Vec<u8>; 0]);
     im.commit("你好");
     assert_eq!(sent(), ["你好".as_bytes().to_vec()]);
 
     // Keys nothing wants still propagate.
-    assert!(!view.key_event(gdk::Key::Shift_L, none, || false));
+    assert!(!view.key_event(gdk::Key::Shift_L, 0, none, || false));
 
     // The unfinished text covers the cell, the cursor included, and goes
     // with the composition; the input method's own attributes apply.

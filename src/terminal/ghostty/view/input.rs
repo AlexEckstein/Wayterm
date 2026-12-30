@@ -36,10 +36,10 @@ impl GhosttyView {
     pub(super) fn install_input(&self) {
         let keys = gtk4::EventControllerKey::new();
         let view = self.downgrade();
-        keys.connect_key_pressed(move |keys, keyval, _, state| {
-            let handled = view
-                .upgrade()
-                .is_some_and(|view| view.key_event(keyval, state, || view.im_filter(keys)));
+        keys.connect_key_pressed(move |keys, keyval, keycode, state| {
+            let handled = view.upgrade().is_some_and(|view| {
+                view.key_event(keyval, keycode, state, || view.im_filter(keys))
+            });
             if handled {
                 glib::Propagation::Stop
             } else {
@@ -391,7 +391,7 @@ impl GhosttyView {
             }
             Route::Arrows => {
                 let keysym = if rows < 0 { ARROW_UP } else { ARROW_DOWN };
-                shared.input(shared.engine.encode_key(keysym, 0, 0, "").repeat(count));
+                shared.input(shared.engine.encode_key(keysym, 0, 0, 0, "").repeat(count));
             }
         }
         self.queue_draw();
@@ -492,20 +492,21 @@ impl GhosttyView {
     }
 
     /// Encode a key press with the text its keyval stands for.
-    pub(super) fn key(&self, keyval: gdk::Key, state: gdk::ModifierType) -> bool {
+    pub(super) fn key(&self, keyval: gdk::Key, keycode: u32, state: gdk::ModifierType) -> bool {
         let text: String = keyval
             .to_unicode()
             .filter(|c| !c.is_control())
             .map(String::from)
             .unwrap_or_default();
-        self.key_with_text(keyval, state, &text)
+        self.key_with_text(keyval, keycode, state, &text)
     }
 
     /// Encode a key press producing `text`; `false` lets it propagate
-    /// (modifier-only keys).
+    /// (modifier-only keys). `keycode` is the physical key.
     pub(super) fn key_with_text(
         &self,
         keyval: gdk::Key,
+        keycode: u32,
         state: gdk::ModifierType,
         text: &str,
     ) -> bool {
@@ -528,7 +529,7 @@ impl GhosttyView {
         let unshifted = keyval.to_lower().to_unicode().map_or(0, u32::from);
         let bytes = shared
             .engine
-            .encode_key(keyval.into_glib(), unshifted, mods, text);
+            .encode_key(keyval.into_glib(), keycode, unshifted, mods, text);
         if bytes.is_empty() {
             return false;
         }

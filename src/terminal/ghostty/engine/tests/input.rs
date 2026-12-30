@@ -4,18 +4,44 @@ use super::*;
 fn keys_follow_terminal_modes() {
     let engine = engine();
     assert_eq!(
-        engine.encode_key(u32::from('a'), u32::from('a'), 0, "a"),
+        engine.encode_key(u32::from('a'), 0, u32::from('a'), 0, "a"),
         b"a"
     );
-    assert_eq!(engine.encode_key(0xff0d, 0, 0, "\r"), b"\r");
+    assert_eq!(engine.encode_key(0xff0d, 0, 0, 0, "\r"), b"\r");
     assert_eq!(
-        engine.encode_key(u32::from('c'), u32::from('c'), ffi::MOD_CTRL, "c"),
+        engine.encode_key(u32::from('c'), 0, u32::from('c'), ffi::MOD_CTRL, "c"),
         b"\x03"
     );
-    assert_eq!(engine.encode_key(0xff52, 0, 0, ""), b"\x1b[A");
+    assert_eq!(engine.encode_key(0xff52, 0, 0, 0, ""), b"\x1b[A");
     // DECCKM (application cursor keys) switches arrows to SS3.
     engine.write(b"\x1b[?1h");
-    assert_eq!(engine.encode_key(0xff52, 0, 0, ""), b"\x1bOA");
+    assert_eq!(engine.encode_key(0xff52, 0, 0, 0, ""), b"\x1bOA");
+}
+
+#[test]
+fn ctrl_chords_work_on_a_non_latin_layout() {
+    let engine = engine();
+    // Russian layout: the physical C key (keycode 54) types a Cyrillic es.
+    let es = |mods| engine.encode_key(0x06d3, 54, 0x0441, mods, "с");
+    assert_eq!(es(ffi::MOD_CTRL), b"\x03");
+    assert_eq!(es(0), "с".as_bytes());
+    // Ctrl+Alt keeps its escape prefix.
+    assert_eq!(es(ffi::MOD_CTRL | ffi::MOD_ALT), b"\x1b\x03");
+    // The Kitty protocol names the key by what the layout types.
+    engine.write(b"\x1b[>1u");
+    assert_eq!(es(ffi::MOD_CTRL), b"\x1b[1089;5u");
+}
+
+#[test]
+fn ctrl_chords_go_by_what_a_latin_layout_types() {
+    let engine = engine();
+    // Dvorak: the key where QWERTY has I types c.
+    let c = engine.encode_key(u32::from('c'), 31, u32::from('c'), ffi::MOD_CTRL, "c");
+    assert_eq!(c, b"\x03");
+    // AZERTY: e-acute sits on the US 2, whose Ctrl chord is NUL; the letter
+    // stays itself.
+    let e_acute = engine.encode_key(0xe9, 11, 0xe9, ffi::MOD_CTRL, "é");
+    assert_eq!(e_acute, b"\x1b[233;5u");
 }
 
 #[test]

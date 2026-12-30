@@ -69,6 +69,7 @@ _Static_assert(WT_FORMAT_RGB == GHOSTTY_KITTY_IMAGE_FORMAT_RGB &&
 /* One key press for wt_ghostty_encode_key. */
 typedef struct {
   uint32_t keysym;    /* GDK keyval = X11 keysym */
+  uint32_t keycode;   /* the physical key, as X11 numbers it; 0 if unknown */
   uint32_t unshifted; /* codepoint without Shift, 0 if none */
   uint32_t mods;      /* WT_MOD_* */
   const char *utf8;   /* the text the key produces; not NUL-terminated */
@@ -1138,6 +1139,38 @@ static GhosttyKey key_from_keysym(uint32_t sym) {
   }
 }
 
+/* The character a US keyboard has on the physical key `code` of its four
+ * writing rows (X11 and Wayland keycodes), else 0. */
+static uint32_t us_keysym(uint32_t code) {
+  static const struct {
+    uint32_t first;
+    const char *keys;
+  } rows[] = {{10, "1234567890-="},
+              {24, "qwertyuiop[]"},
+              {38, "asdfghjkl;'`"},
+              {51, "\\zxcvbnm,./"}};
+  for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    if (code >= rows[i].first && code - rows[i].first < strlen(rows[i].keys))
+      return (uint32_t)rows[i].keys[code - rows[i].first];
+  }
+  return 0;
+}
+
+/* The first codepoint past the Latin blocks (Latin-1, Extended-A and -B). A
+ * key that types something from there on is not on a Latin layout, and its
+ * keysym names no key the encoder knows. */
+#define WT_PAST_LATIN 0x250
+
+/* The key the press stands for: the one its keysym names, so Latin layouts
+ * other than QWERTY keep their letters, and on another script the one at its
+ * position, so that Ctrl chords work there too. */
+static GhosttyKey physical_key(const WtKey *key) {
+  GhosttyKey named = key_from_keysym(key->keysym);
+  if (named != GHOSTTY_KEY_UNIDENTIFIED || key->unshifted < WT_PAST_LATIN)
+    return named;
+  return key_from_keysym(us_keysym(key->keycode));
+}
+
 /* Encode one key press for the terminal's current modes (cursor keys,
  * Kitty keyboard flags, …). */
 int wt_ghostty_encode_key(WtGhostty *g, const WtKey *key, char *out,
@@ -1146,7 +1179,7 @@ int wt_ghostty_encode_key(WtGhostty *g, const WtKey *key, char *out,
 
   ghostty_key_encoder_set_from_terminal(g->encoder, g->terminal);
   ghostty_key_event_set_action(g->key_event, GHOSTTY_KEY_ACTION_PRESS);
-  ghostty_key_event_set_key(g->key_event, key_from_keysym(key->keysym));
+  ghostty_key_event_set_key(g->key_event, physical_key(key));
   ghostty_key_event_set_mods(g->key_event, m);
   ghostty_key_event_set_consumed_mods(g->key_event, 0);
   ghostty_key_event_set_composing(g->key_event, false);
