@@ -42,8 +42,9 @@ use crate::store::model::{SessionConfig, VncOptions};
 use crate::transport::credentials::CredentialManager;
 use crate::transport::types::TransportState;
 use crate::ui::tabs::{
-    NO_HOST, credential_manager, current_gen, filled, page_store, publish_status,
+    NO_HOST, credential_manager, current_gen, current_page, filled, page_store, publish_status,
     set_terminal_area, show_connecting_view, show_disconnected, show_error_view, show_failure,
+    state,
 };
 use crate::ui::widgets::set_data;
 use crate::vnc::{
@@ -502,7 +503,12 @@ fn attach(
     );
     let area = build_area(&view);
     set_terminal_area(page, &area);
-    area.grab_focus();
+    // As `focus_after_connect` does for terminals: the keyboard moves only
+    // for a connect the user asked for, and only onto the tab in view.
+    let requested = state(page).focus_on_connect.replace(false);
+    if requested && current_page(notebook).as_ref() == Some(page) {
+        area.grab_focus();
+    }
 
     // The slot keeps the handle (and with it, cancel-on-drop); the receiver
     // moves to the pump, leaving a closed placeholder behind.
@@ -547,10 +553,127 @@ fn attach(
     });
 }
 
+/// The loopback RFB server of the wire tests, so checks here can connect a
+/// real engine.
+#[cfg(test)]
+#[path = "../../../tests/common/vnc.rs"]
+mod vnc_mock;
+
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
 #[cfg(test)]
 pub(in crate::ui) mod gtk_tests {
+    use std::time::{Duration, Instant};
+
+    use super::vnc_mock::{MockConfig, MockServer};
     use super::*;
+    use crate::hotkeys::engine::focus_within;
+    use crate::store::model::SessionType;
+    use crate::ui::tabs::{SessionTab, page_content};
+
+    /// A VNC tab for `host`:`port` added to `notebook`, not connected yet.
+    fn vnc_page(
+        notebook: &gtk4::Notebook,
+        host: &str,
+        port: u16,
+    ) -> (gtk4::Widget, Rc<SessionConfig>) {
+        let session = Rc::new(SessionConfig {
+            id: 1,
+            name: "desk".into(),
+            session_type: SessionType::VNC,
+            host: Some(host.into()),
+            port: Some(port),
+            ..Default::default()
+        });
+        let page = page_content(&session);
+        notebook.append_page(&page, None::<&gtk4::Widget>);
+        (page, session)
+    }
+
+    /// A running engine, as `dial` hands one to `attach`.
+    fn connect(runtime: &tokio::runtime::Runtime, server: &MockServer) -> VncEngine {
+        runtime.block_on(async {
+            let session = VncSession::connect("127.0.0.1", server.port(), None).await;
+            session.expect("connect").spawn()
+        })
+    }
+
+    /// Run what the main loop already has queued.
+    fn settle() {
+        let context = glib::MainContext::default();
+        while context.iteration(false) {}
+    }
+
+    /// Run the main loop until `done`, for what arrives from elsewhere.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "no sign of {what}");
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// End the pages' engines and let their event pumps finish.
+    fn retire(pages: &[&gtk4::Widget]) {
+        pages.iter().for_each(|page| retire_engine(page));
+        wait_until("the engines ending", || {
+            pages.iter().all(|page| {
+                SessionTab::page_status(page)
+                    .is_some_and(|status| status.state == TransportState::Disconnected)
+            })
+        });
+    }
+
+    /// A connect takes the keyboard for its desktop only on the current tab:
+    /// one that finishes in the background leaves it where the user types.
+    pub(in crate::ui) fn a_background_connect_leaves_the_keyboard_alone() {
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _entered = runtime.enter();
+        let server = runtime.block_on(MockServer::start(MockConfig::default()));
+
+        let notebook = gtk4::Notebook::new();
+        // Stands in for the session tree, which holds focus after a
+        // double-click.
+        let tree = gtk4::Entry::new();
+        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        root.append(&tree);
+        root.append(&notebook);
+        let window = gtk4::Window::new();
+        window.set_child(Some(&root));
+        // Stands in for the terminal of the tab in use.
+        let shell = gtk4::Entry::new();
+        notebook.append_page(&shell, None::<&gtk4::Widget>);
+        let (background, background_session) = vnc_page(&notebook, "127.0.0.1", server.port());
+        let (current, current_session) = vnc_page(&notebook, "127.0.0.1", server.port());
+        window.present();
+        settle();
+
+        let finish = |page: &gtk4::Widget, session: &Rc<SessionConfig>| {
+            // As `start_connect` leaves it for a connect the user asked for.
+            state(page).focus_on_connect.set(true);
+            let engine = connect(&runtime, &server);
+            attach(&notebook, page, session, engine, current_gen(page));
+        };
+
+        notebook.set_current_page(Some(0));
+        shell.grab_focus();
+        finish(&background, &background_session);
+        assert!(
+            focus_within(&shell),
+            "a background connect took the keyboard"
+        );
+
+        notebook.set_current_page(Some(2));
+        tree.grab_focus();
+        finish(&current, &current_session);
+        let desktop = current.first_child().expect("the desktop");
+        assert!(focus_within(&desktop), "the current tab's desktop");
+
+        retire(&[&background, &current]);
+        window.destroy();
+    }
 
     fn spy_view(
         view_only: bool,

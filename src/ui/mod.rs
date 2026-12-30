@@ -151,6 +151,7 @@ mod gtk_tests {
         super::appearance::gtk_tests::the_chrome_follows_the_desktop_preference();
         super::translucency::gtk_tests::a_translucent_terminal_clears_the_window_under_it();
         super::tabs::vnc::gtk_tests::vnc_view_draws_and_routes_input();
+        super::tabs::vnc::gtk_tests::a_background_connect_leaves_the_keyboard_alone();
         super::tabs::rdp::gtk_tests::the_certificate_dialogs_open_with_no_text_selected();
         super::tabs::rdp::gtk_tests::rdp_embed_builds_and_tracks();
         super::tabs::rdp::gtk_tests::rdp_child_follows_the_area_and_dies_with_the_page();
