@@ -29,7 +29,8 @@ of a host.
 - **I/O:** an `AsyncFd` reader on the master pushes `DataReceived`, the
   same push model as SSH. `resize` sets `TIOCSWINSZ`; the kernel delivers
   `SIGWINCH` to the child's foreground process group. The PTY opens at the
-  terminal's measured grid.
+  terminal's measured grid, with `IUTF8` set, so that Backspace in
+  canonical mode erases a whole UTF-8 character.
 - **Ending:** the reader watches the shell's process as well as the PTY. A
   shell that exits ends the session even while a job it left behind still
   holds the PTY: what is queued on the master is forwarded first (at most

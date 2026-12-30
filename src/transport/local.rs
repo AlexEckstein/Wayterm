@@ -206,6 +206,13 @@ fn spawn_shell(
             for signal in 1..32 {
                 libc::signal(signal, libc::SIG_DFL);
             }
+            // The terminal sends UTF-8: in canonical mode, Backspace must
+            // erase a whole character, not its last byte.
+            let mut modes: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut modes) == 0 {
+                modes.c_iflag |= libc::IUTF8;
+                libc::tcsetattr(0, libc::TCSANOW, &modes);
+            }
             // The status pipe moves below the descriptors about to close.
             if status_tx.as_raw_fd() != STATUS_FD {
                 libc::dup2(status_tx.as_raw_fd(), STATUS_FD);

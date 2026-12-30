@@ -205,6 +205,24 @@ async fn exit_reports_session_ended_and_reaps_the_child() {
     t.disconnect().await.expect("disconnect after exit");
 }
 
+/// The terminal sends UTF-8, and the line discipline has to be told, or a
+/// Backspace in canonical mode erases one byte of a character.
+#[tokio::test]
+async fn the_pty_takes_its_input_as_utf8() {
+    let (mut t, mut rx) = shell_on("/bin/sh", 256);
+    t.connect().await.expect("connect");
+
+    t.write(b"stty -a; echo end-'of'-settings\n")
+        .await
+        .expect("write");
+    let seen = output_until(&mut rx, |s| s.contains("end-of-settings")).await;
+    assert!(
+        seen.split_whitespace().any(|word| word == "iutf8"),
+        "output: {seen:?}"
+    );
+    t.disconnect().await.expect("disconnect");
+}
+
 /// A job left on the PTY keeps the slave open, so the master never reports
 /// `EIO`: the shell's own exit ends the session.
 #[tokio::test]
