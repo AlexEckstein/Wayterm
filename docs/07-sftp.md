@@ -238,8 +238,8 @@ A task runs four transfers at a time (`MAX_TRANSFERS`). Each holds its
 local file open, so a large drop run all at once would use up the
 process's file descriptors. The rest wait for a turn, and a place that
 frees goes to the one asked for last: an opened file's download or save
-(§Opening files) does not wait behind a long queue, and the files of a
-drop go last first. Cancel, and the end of the session, stop a waiting
+(§Opening files) goes ahead of a drop's waiting files, which themselves
+go last first. Cancel, and the end of the session, stop a waiting
 transfer as they do a running one.
 
 A request to the server may wait 120 s for its reply (`new_session`).
@@ -371,8 +371,8 @@ system to browse. On their tabs the SFTP panel shows its placeholder and
   17 KiB/s for a download and 4 KiB/s for an upload, and up to four times
   those rates while four run at once. A server that stops answering leaves
   a listing pending that long before it shows as an error.
-- An opened file's download or save still waits for one of four running
-  transfers to end, however large they are.
+- While four transfers run, an opened file's download or save waits for
+  one of them to end, however large they are.
 - Opened files: a save overwrites the remote file as it is then, without
   checking whether it changed on the server since it was opened, and
   writes it in place, so a failed upload can leave it incomplete until

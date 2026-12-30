@@ -162,9 +162,9 @@ impl Transfers {
 #[derive(Default)]
 struct Places {
     taken: usize,
-    /// The one asked for last is last. A freed place goes to it, so that it
-    /// does not wait behind a long queue: the transfers of an opened file are
-    /// asked for one at a time, whatever was dropped before.
+    /// The one asked for last is last, and a freed place goes to it, so that
+    /// an opened file's download or save goes ahead of a drop's waiting
+    /// files.
     waiting: Vec<oneshot::Sender<Place>>,
 }
 
