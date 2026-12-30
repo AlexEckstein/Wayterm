@@ -198,3 +198,34 @@ fn the_plain_shell_walk_parses_as_sh() {
         .expect("write");
     assert!(sh.wait().expect("sh exits").success());
 }
+
+/// The start directory is answered physically, with `$HOME` as a second
+/// name only when it leads to the same directory through a link.
+#[test]
+fn a_login_tells_where_it_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().canonicalize().unwrap().join("real");
+    let link = real.with_file_name("link");
+    std::fs::create_dir(&real).unwrap();
+    symlink(&real, &link).unwrap();
+    let start = |home: &std::path::Path| {
+        let output = Command::new("sh")
+            .args(["-c", START_SCRIPT])
+            .current_dir(&real)
+            .env("HOME", home)
+            .output()
+            .expect("sh");
+        parse_start_output(&output.stdout).expect("an answer")
+    };
+    let text = |path: &std::path::Path| path.to_str().unwrap().to_string();
+
+    let linked = start(&link);
+    assert_eq!(linked.path, text(&real));
+    assert_eq!(linked.link, Some(text(&link)));
+    assert_eq!(start(&real).link, None, "HOME is the directory itself");
+    assert_eq!(start(tmp.path()).link, None, "HOME is another directory");
+    assert_eq!(
+        parse_start_output(b"banner\n\0wayterm-start:relative\0\0"),
+        None
+    );
+}

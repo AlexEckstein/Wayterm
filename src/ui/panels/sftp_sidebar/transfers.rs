@@ -163,7 +163,7 @@ impl SidebarInner {
     /// machine's files, as downloads do.
     fn writes(&self, transfer: &Transfer) -> Target {
         match transfer {
-            Transfer::Upload { remote, .. } => (!self.local, remote.clone()),
+            Transfer::Upload { remote, .. } => (!self.local, self.key_of(remote)),
             Transfer::Download { local, .. } => (false, local.clone()),
         }
     }

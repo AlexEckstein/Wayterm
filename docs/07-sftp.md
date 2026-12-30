@@ -125,6 +125,13 @@ the progress bar), so saving in the editor saves to the server:
   never downloaded over: if the copy holds a version the server lacks,
   that version is uploaded and shown instead, and a save that lands
   while the download runs is kept and uploaded, the download dropped.
+- One file has one copy however its path is spelled: `./notes.txt` from
+  the first listing is the `/home/u/notes.txt` the shell leads to, and
+  saves go to the path the copy was last read from. To know where `.`
+  is, the sidebar asks the connection once when it attaches: `pwd -P`,
+  by `sh` on an exec channel, as the probe runs (§Following the shell).
+  That is where sshd starts the SFTP server unless the server's settings
+  say otherwise. Transfers are told apart the same way (§Transfers).
 - When the tab lets go of its connection (§Layout) the sidebar that
   replaces the old one takes the opened files over and keeps watching
   them. A save made with no session shows "SFTP needs a live SSH
@@ -387,8 +394,12 @@ system to browse. On their tabs the SFTP panel shows its placeholder and
   of its directory as long.
 - While four transfers run, an opened file's download or save waits for
   one of them to end, however large they are.
-- Which file a transfer writes is told by its path as spelled: two
-  spellings of one file, or a link to it, can be written at once.
+- Two paths are known to be one file only by their spelling and the
+  directory a login starts in (§Opening files): through a link, or a
+  `..` after a name, one file can have two copies and two writers. So
+  can it before the connection has answered, or where it runs no
+  commands. A server that starts SFTP elsewhere (`sftp-server -d`) has
+  a relative path taken for the same name under the login's directory.
 - Opened files: a save overwrites the remote file as it is then, without
   checking whether it changed on the server since it was opened, and
   writes it in place, so a failed upload can leave it incomplete until

@@ -13,7 +13,7 @@ use gtk4::{gio, glib};
 
 use super::transfers::Transfer;
 use super::{
-    EditSync, FileStamp, Reopen, SidebarInner, create_edit_dir, edit_root, file_name,
+    EditSync, FileStamp, Reopen, SidebarInner, create_edit_dir, edit_root, file_key, file_name,
     is_plain_file_name, place_download,
 };
 
@@ -128,6 +128,26 @@ impl OpenFiles {
 }
 
 impl SidebarInner {
+    /// Ask where the connection's logins start: two paths to one file are
+    /// told apart from two files by it.
+    pub(super) fn learn_start_dir(self: &Rc<Self>) {
+        let Some(probe) = self.shell_probe.probe.borrow().clone() else {
+            return;
+        };
+        let reply = probe.spawn_start();
+        let sidebar = Rc::clone(self);
+        glib::MainContext::default().spawn_local(async move {
+            if let Some(dir) = reply.await.ok().flatten() {
+                sidebar.start_dir.replace(Some(dir));
+            }
+        });
+    }
+
+    /// [`file_key`] of a path this sidebar browses.
+    pub(super) fn key_of(&self, path: &str) -> String {
+        file_key(path, self.start_dir.borrow().as_ref())
+    }
+
     /// Open the remote file in its application, or one the user picks
     /// (`ask`), from a local copy. A file opened before is downloaded
     /// again into the copy it has, unless that holds a version the server
@@ -141,9 +161,11 @@ impl SidebarInner {
             return self.launch(Path::new(&remote), ask);
         }
         let name = file_name(&remote);
+        let wanted = self.key_of(&remote);
         let known = {
             let mut files = self.open_files.files.borrow_mut();
-            let file = files.iter_mut().find(|file| file.remote == remote);
+            let mut all = files.iter_mut();
+            let file = all.find(|file| self.key_of(&file.remote) == wanted);
             file.map(|file| {
                 let reopen = file.sync.reopen(FileStamp::of(&file.local));
                 (file.id, reopen, file.local.clone())
@@ -165,20 +187,22 @@ impl SidebarInner {
         let Some(staged) = staged else {
             return;
         };
+        let from = remote.clone();
         let transfer = Transfer::Download {
             remote,
             local: staged.to_string_lossy().into_owned(),
         };
         self.run_transfer(format!("Open {name}"), transfer, move |inner, succeeded| {
-            inner.fetched(id, succeeded, ask)
+            inner.fetched(id, from, succeeded, ask)
         });
     }
 
-    /// The download of an opened file ended: move it over the local
-    /// copy, watch that and show it. A failed download leaves the copy as
-    /// it was, and so does one the editor overtook with a save, which is
-    /// sent instead. A first download that failed leaves nothing to show.
-    fn fetched(self: &Rc<Self>, id: u64, succeeded: bool, ask: bool) {
+    /// The download of an opened file, from the path `from`, ended: move
+    /// it over the local copy, watch that and show it. A failed download
+    /// leaves the copy as it was, and so does one the editor overtook with
+    /// a save, which is sent instead. A first download that failed leaves
+    /// nothing to show.
+    fn fetched(self: &Rc<Self>, id: u64, from: String, succeeded: bool, ask: bool) {
         let mut files = self.open_files.files.borrow_mut();
         let Some(index) = files.iter().position(|file| file.id == id) else {
             return;
@@ -190,6 +214,9 @@ impl SidebarInner {
             .flatten();
         if placed.is_none() {
             let _ = std::fs::remove_file(&file.staged);
+        } else {
+            // Saves go where the copy was read from.
+            file.remote = from;
         }
         let changed = file.sync.fetch_ended(placed) || overtaken;
         let name = file_name(&file.remote);
@@ -232,6 +259,9 @@ impl SidebarInner {
             }
             file.monitor.is_some()
         });
+        // The same server account: what was learned of it holds until
+        // this sidebar has asked again.
+        self.start_dir.replace(old.start_dir.borrow().clone());
         let (mine, theirs) = (&self.open_files, &old.open_files);
         mine.next_id.set(theirs.next_id.get());
         mine.root.replace(theirs.root.borrow().clone());

@@ -811,6 +811,48 @@ pub(in crate::ui) fn a_jumped_tab_keeps_its_notice() {
     assert_eq!(notice(), JUMPED_UNAVAILABLE, "after a drop");
 }
 
+/// Once the panel knows where `.` is, a file opened under a second
+/// spelling of its path goes into the copy it has, and saves go to the
+/// spelling the copy was last read from.
+pub(in crate::ui) fn one_file_has_one_copy_however_it_is_spelled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    inner.start_dir.replace(Some(StartDir {
+        path: "/home/u".into(),
+        link: None,
+    }));
+    let serve = |rx: &mut mpsc::Receiver<SftpCommand>, content: &str| {
+        let (staged, reply) = expect_download(rx);
+        std::fs::write(&staged, content).unwrap();
+        reply.send(Ok(content.len() as u64)).unwrap();
+        settle();
+        staged
+    };
+    inner.open_file("./a".into(), false);
+    let first = serve(&mut rx, "one");
+    inner.open_file("/home/u/a".into(), false);
+    let second = serve(&mut rx, "two");
+    assert_eq!(second, first, "a second copy was made");
+
+    let local = inner.open_files.launched.borrow()[1].0.clone();
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "two");
+    std::fs::write(&local, "edited").unwrap();
+    let (_, remote, reply) = expect_upload(&mut rx);
+    assert_eq!(remote, "/home/u/a");
+    drop(reply);
+
+    // Nor do two transfers write one file under two spellings.
+    settle();
+    inner.queue_uploads(".", vec!["/x/b".into()]);
+    inner.queue_uploads("/home/u", vec!["/y/b".into()]);
+    let (sent, _, _reply) = expect_upload(&mut rx);
+    assert_eq!(sent, Path::new("/x/b"));
+    assert!(rx.try_recv().is_err(), "a second writer of b");
+    sidebar.detach();
+    settle();
+}
+
 /// Dropping the last handle frees the sidebar, and with it the SFTP
 /// task's command sender, so the task ends (doc 07 §Connection model).
 pub(in crate::ui) fn a_dropped_sidebar_is_freed() {

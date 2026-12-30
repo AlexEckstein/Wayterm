@@ -6,7 +6,7 @@
 //! renders a view, so none of it needs a display.
 
 use super::*;
-use crate::sftp::DirEntry;
+use crate::sftp::{DirEntry, StartDir};
 
 fn entry(name: &str, is_dir: bool, size: u64) -> DirEntry {
     DirEntry {
@@ -326,6 +326,30 @@ fn parent_path_goes_above_the_start_path_with_dot_steps() {
     let into = join_path(&above, &rows[1].name);
     assert_eq!(into, "../docs");
     assert_eq!(parent_path(&into), Some(above));
+}
+
+/// The spellings the panel produces for one file compare equal once it
+/// knows where the server's relative paths start.
+#[test]
+fn file_key_is_one_spelling_per_file() {
+    let start = StartDir {
+        path: "/data/u".to_string(),
+        link: Some("/home/u".to_string()),
+    };
+    let key = |path| file_key(path, Some(&start));
+    for spelling in ["a", "./a", "/data/u/a", "/data//u/./a", "/home/u/a"] {
+        assert_eq!(key(spelling), "/data/u/a", "{spelling}");
+    }
+    assert_eq!(key("../a"), "/data/a", "`..` of the start directory");
+    assert_eq!(key("../../../a"), "/a", "nothing is above the root");
+    assert_eq!(key("/home/user2/a"), "/home/user2/a", "only a whole step");
+    // Behind a link `..` does not lead back, so it is kept.
+    assert_eq!(key("/srv/x/../a"), "/srv/x/../a");
+    assert_eq!(key("x/../a"), "/data/u/x/../a");
+
+    assert_eq!(file_key("./a", None), file_key("a", None));
+    assert_ne!(file_key("./a", None), file_key("/data/u/a", None));
+    assert_ne!(file_key("../a", None), file_key("a", None));
 }
 
 #[test]

@@ -33,7 +33,7 @@ use gtk4::{gdk, gio, glib};
 use tokio::sync::oneshot;
 
 use crate::backpressure::IdleSender;
-use crate::sftp::{SftpClient, SftpCommand, ShellCwdProbe};
+use crate::sftp::{SftpClient, SftpCommand, ShellCwdProbe, StartDir};
 use crate::transport::connection::SshConnection;
 use crate::ui::widgets::{confirm, prompt_text, window_of};
 
@@ -71,6 +71,9 @@ struct SidebarInner {
     /// local tab).
     deferred: RefCell<Option<Files>>,
     shell_probe: ShellProbe,
+    /// Where the connection's logins start, once asked: what the server's
+    /// relative paths start from.
+    start_dir: RefCell<Option<StartDir>>,
     open_files: OpenFiles,
     writers: Writers,
 }
@@ -150,6 +153,7 @@ impl SftpSidebar {
             attached: RefCell::new(None),
             deferred: RefCell::new(None),
             shell_probe: ShellProbe::default(),
+            start_dir: RefCell::new(None),
             open_files: OpenFiles::new(),
             writers: Writers::default(),
         });
@@ -191,6 +195,7 @@ impl SftpSidebar {
         inner.send_unsent_edits();
         // A reattached tmux session may be anywhere already.
         inner.probe_shell();
+        inner.learn_start_dir();
     }
 
     /// Attach the newly connected tab's sidebar now, or keep the

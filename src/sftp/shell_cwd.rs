@@ -11,6 +11,9 @@
 //! Linux remote. Two plain tabs on one connection cannot be told apart and
 //! get no answer, and neither does a shell running tmux by hand: tmux's
 //! client is not where the pane is.
+//!
+//! The same connection is asked where a login starts ([`StartDir`]), which
+//! is what the server's relative paths start from.
 
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -23,6 +26,9 @@ use crate::transport::ssh::shell_quote;
 
 /// Prefixes the answer, since login-shell startup files may print too.
 const MARKER: &str = "wayterm-cwd:";
+
+/// Precedes the answer of [`START_SCRIPT`].
+const START_MARKER: &str = "wayterm-start:";
 /// A slower probe is dropped and the sidebar stays where it is.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// More output than this is not a path.
@@ -59,6 +65,24 @@ dir=$(readlink /proc/$fg/cwd 2>/dev/null && echo .) || dir=$(readlink /proc/$she
 printf '\0wayterm-cwd:%s\0' "${dir%??}"
 "#;
 
+/// Prints the directory an exec channel starts in: the login's home,
+/// where sshd starts its SFTP server too unless the server's settings say
+/// otherwise. And `$HOME`, where that names the directory through a link.
+const START_SCRIPT: &str = r#"dir=$(pwd -P && echo .) || exit 0
+link=
+[ "$(cd -P -- "$HOME" 2>/dev/null && pwd -P && echo .)" = "$dir" ] && link=$HOME
+printf '\0wayterm-start:%s\0%s\0' "${dir%??}" "$link"
+"#;
+
+/// Where a login over the connection starts (doc 07 §Opening files).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartDir {
+    /// The physical directory.
+    pub path: String,
+    /// `$HOME`, where it is another name for [`StartDir::path`].
+    pub link: Option<String>,
+}
+
 /// Asks the remote where one tab's shell is. Holds the connection weakly,
 /// so a probe never keeps a released connection alive.
 #[derive(Clone, Debug)]
@@ -88,14 +112,46 @@ impl ShellCwdProbe {
     }
 
     pub async fn run(&self) -> Option<String> {
-        let connection = self.connection.upgrade()?;
         let script = probe_script(self.tmux_session.as_deref());
-        let output =
-            tokio::time::timeout(PROBE_TIMEOUT, run_script(&connection, &script, MAX_OUTPUT))
-                .await
-                .ok()??;
-        parse_probe_output(&output)
+        parse_probe_output(&self.output_of(&script).await?)
     }
+
+    /// Ask where a login starts, as [`ShellCwdProbe::spawn`] asks where
+    /// the shell is.
+    pub fn spawn_start(&self) -> oneshot::Receiver<Option<StartDir>> {
+        let (reply, reply_rx) = oneshot::channel();
+        let probe = self.clone();
+        tokio::spawn(async move {
+            let output = probe.output_of(START_SCRIPT).await;
+            let _ = reply.send(output.and_then(|output| parse_start_output(&output)));
+        });
+        reply_rx
+    }
+
+    async fn output_of(&self, script: &str) -> Option<Vec<u8>> {
+        let connection = self.connection.upgrade()?;
+        tokio::time::timeout(PROBE_TIMEOUT, run_script(&connection, script, MAX_OUTPUT))
+            .await
+            .ok()?
+    }
+}
+
+/// [`START_SCRIPT`]'s answer: the last two strings a NUL ends, the first
+/// of them marked and an absolute path.
+pub fn parse_start_output(output: &[u8]) -> Option<StartDir> {
+    let mut parts = output.strip_suffix(b"\0")?.rsplit(|&byte| byte == 0);
+    let link = String::from_utf8_lossy(parts.next()?);
+    let marked = parts.next()?.strip_prefix(START_MARKER.as_bytes())?;
+    let path = String::from_utf8_lossy(marked);
+    if !path.starts_with('/') {
+        return None;
+    }
+    let link = link.trim_end_matches('/');
+    let link = (link.starts_with('/') && link != path).then(|| link.to_string());
+    Some(StartDir {
+        path: path.into_owned(),
+        link,
+    })
 }
 
 /// The script `sh` reads: tmux's view of the session's active pane, or the
