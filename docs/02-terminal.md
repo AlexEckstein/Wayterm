@@ -439,7 +439,9 @@ says so (§Backend selection).
   Ctrl chords work there too. Shift that only chose the text is spent on
   it, so under the Kitty protocol a typed capital or symbol stays text;
   where a key is reported as a code, it is what the key types unshifted,
-  from the keymap. Shift+PageUp/PageDown scroll a page and
+  from the keymap. With Num Lock off the keypad's navigation keys send
+  what the main ones do (the Kitty protocol names them as keypad keys).
+  Shift+PageUp/PageDown scroll a page and
   Shift+Home/End jump to the top and bottom, as in VTE, instead of
   reaching the remote side. Ctrl+Shift+Up/Down jump between shell prompts
   and Ctrl+Shift+O selects a command's output (§Prompt marks and command

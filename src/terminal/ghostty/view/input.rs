@@ -617,7 +617,8 @@ fn wheel_rows(
 }
 
 /// Shift+PageUp/PageDown scroll a page of `rows`, Shift+Home/End to the
-/// top/bottom, as VTE does; other modifiers let the key reach the remote.
+/// top/bottom, as VTE does, on the keypad too; other modifiers let the key
+/// reach the remote.
 /// The modifiers a local key is told apart by; Caps Lock does not count.
 fn key_mods(state: gdk::ModifierType) -> gdk::ModifierType {
     state
@@ -644,10 +645,10 @@ fn scroll_key(keyval: gdk::Key, state: gdk::ModifierType, rows: u16) -> Option<S
     }
     let page = isize::try_from(rows.max(1)).unwrap_or(isize::MAX);
     match keyval {
-        gdk::Key::Page_Up => Some(Scroll::By(-page)),
-        gdk::Key::Page_Down => Some(Scroll::By(page)),
-        gdk::Key::Home => Some(Scroll::Top),
-        gdk::Key::End => Some(Scroll::Bottom),
+        gdk::Key::Page_Up | gdk::Key::KP_Page_Up => Some(Scroll::By(-page)),
+        gdk::Key::Page_Down | gdk::Key::KP_Page_Down => Some(Scroll::By(page)),
+        gdk::Key::Home | gdk::Key::KP_Home => Some(Scroll::Top),
+        gdk::Key::End | gdk::Key::KP_End => Some(Scroll::Bottom),
         _ => None,
     }
 }
@@ -779,6 +780,11 @@ mod tests {
         assert_eq!(page(gdk::Key::Home), Some(Scroll::Top));
         assert_eq!(page(gdk::Key::End), Some(Scroll::Bottom));
         assert_eq!(page(gdk::Key::A), None);
+        // The keypad's, too.
+        assert_eq!(page(gdk::Key::KP_Page_Up), Some(Scroll::By(-24)));
+        assert_eq!(page(gdk::Key::KP_Page_Down), Some(Scroll::By(24)));
+        assert_eq!(page(gdk::Key::KP_Home), Some(Scroll::Top));
+        assert_eq!(page(gdk::Key::KP_End), Some(Scroll::Bottom));
         // Caps Lock does not count; no Shift or more modifiers go remote.
         let caps = shift | gdk::ModifierType::LOCK_MASK;
         assert!(scroll_key(gdk::Key::Page_Up, caps, 24).is_some());

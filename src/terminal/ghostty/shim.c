@@ -1124,6 +1124,18 @@ static GhosttyKey key_from_keysym(uint32_t sym) {
     case 0xff09: case 0xfe20: return GHOSTTY_KEY_TAB;
     case 0xff0d: return GHOSTTY_KEY_ENTER;
     case 0xff8d: return GHOSTTY_KEY_NUMPAD_ENTER;
+    /* The keypad with Num Lock off. */
+    case 0xff95: return GHOSTTY_KEY_NUMPAD_HOME;
+    case 0xff96: return GHOSTTY_KEY_NUMPAD_LEFT;
+    case 0xff97: return GHOSTTY_KEY_NUMPAD_UP;
+    case 0xff98: return GHOSTTY_KEY_NUMPAD_RIGHT;
+    case 0xff99: return GHOSTTY_KEY_NUMPAD_DOWN;
+    case 0xff9a: return GHOSTTY_KEY_NUMPAD_PAGE_UP;
+    case 0xff9b: return GHOSTTY_KEY_NUMPAD_PAGE_DOWN;
+    case 0xff9c: return GHOSTTY_KEY_NUMPAD_END;
+    case 0xff9d: return GHOSTTY_KEY_NUMPAD_BEGIN;
+    case 0xff9e: return GHOSTTY_KEY_NUMPAD_INSERT;
+    case 0xff9f: return GHOSTTY_KEY_NUMPAD_DELETE;
     case 0xff1b: return GHOSTTY_KEY_ESCAPE;
     case 0xffff: return GHOSTTY_KEY_DELETE;
     case 0xff63: return GHOSTTY_KEY_INSERT;

@@ -64,6 +64,32 @@ fn shift_that_made_the_text_is_not_a_modifier_under_kitty_keys() {
 }
 
 #[test]
+fn the_keypad_navigates_with_num_lock_off() {
+    let engine = engine();
+    // KP_Home through KP_Delete, in keysym order.
+    let sent: Vec<Vec<u8>> = (0xff95..=0xff9f)
+        .map(|keysym| engine.encode_key(keysym, 0, 0, 0, ""))
+        .collect();
+    let expected: [&[u8]; 11] = [
+        b"\x1b[H",  // Home
+        b"\x1b[D",  // Left
+        b"\x1b[A",  // Up
+        b"\x1b[C",  // Right
+        b"\x1b[B",  // Down
+        b"\x1b[5~", // Page Up
+        b"\x1b[6~", // Page Down
+        b"\x1b[F",  // End
+        b"\x1b[E",  // Begin, the 5
+        b"\x1b[2~", // Insert
+        b"\x1b[3~", // Delete
+    ];
+    assert_eq!(sent, expected);
+    // Application cursor keys apply, as on the main keys.
+    engine.write(b"\x1b[?1h");
+    assert_eq!(engine.encode_key(0xff97, 0, 0, 0, ""), b"\x1bOA");
+}
+
+#[test]
 fn paste_is_bracketed_only_when_the_program_asks() {
     let engine = engine();
     assert_eq!(engine.encode_paste("a\nb"), b"a\rb");
