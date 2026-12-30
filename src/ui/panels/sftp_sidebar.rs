@@ -71,8 +71,8 @@ struct SidebarInner {
     /// local tab).
     deferred: RefCell<Option<Files>>,
     shell_probe: ShellProbe,
-    /// Where the connection's logins start, once asked: what the server's
-    /// relative paths start from.
+    /// Where the connection's logins start, once asked (doc 07 §Opening
+    /// files). The SFTP server's own answer overrides it.
     start_dir: RefCell<Option<StartDir>>,
     open_files: OpenFiles,
     writers: Writers,

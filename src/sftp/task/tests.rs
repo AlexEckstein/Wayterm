@@ -888,3 +888,36 @@ async fn a_cancel_does_not_wait_for_the_session_to_open() {
     shutdown.cancel();
     task.await.unwrap();
 }
+
+/// A server started with `sftp-server -d /srv/data`, as far as `REALPATH`.
+struct StartedElsewhere;
+
+impl russh_sftp::server::Handler for StartedElsewhere {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+
+    async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, StatusCode> {
+        assert_eq!(path, ".");
+        let files = vec![File::dummy("/srv/data")];
+        Ok(Name { id, files })
+    }
+}
+
+#[tokio::test]
+async fn the_client_learns_where_the_server_starts() {
+    let client = SftpClient::over(|| async { Ok(session_with(StartedElsewhere).await) });
+    assert_eq!(client.start_dir(), None, "before any command");
+
+    let (reply, reply_rx) = oneshot::channel();
+    let made = SftpCommand::Mkdir {
+        path: "d".into(),
+        reply,
+    };
+    client.request(made).await.unwrap();
+    expect_err(reply_rx).await;
+    assert_eq!(client.start_dir(), Some("/srv/data"));
+    client.shutdown();
+}

@@ -16,6 +16,7 @@ use super::{
     EditSync, FileStamp, Reopen, SidebarInner, create_edit_dir, edit_root, file_key, file_name,
     is_plain_file_name, place_download,
 };
+use crate::sftp::StartDir;
 
 /// How long a local copy must stay untouched before it is looked at: an
 /// editor's save is several writes.
@@ -169,7 +170,23 @@ impl SidebarInner {
 
     /// [`file_key`] of a path this sidebar browses.
     pub(super) fn key_of(&self, path: &str) -> String {
-        file_key(path, self.start_dir.borrow().as_ref())
+        file_key(path, self.server_start().as_ref())
+    }
+
+    /// Where the server's relative paths start. The SFTP server's own
+    /// answer wins over the login's, which still adds the name `$HOME`
+    /// has for the same directory.
+    fn server_start(&self) -> Option<StartDir> {
+        let login = self.start_dir.borrow().clone();
+        let client = self.client();
+        let Some(path) = client.as_ref().and_then(|client| client.start_dir()) else {
+            return login;
+        };
+        let agreed = login.filter(|login| login.path == path);
+        Some(agreed.unwrap_or_else(|| StartDir {
+            path: path.to_string(),
+            link: None,
+        }))
     }
 
     /// Open the remote file in its application, or one the user picks

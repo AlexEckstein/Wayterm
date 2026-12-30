@@ -13,7 +13,7 @@
 //! client is not where the pane is.
 //!
 //! The same connection is asked where a login starts ([`StartDir`]), which
-//! is what the server's relative paths start from.
+//! is normally what the server's relative paths start from.
 
 use std::sync::{Arc, Weak};
 use std::time::Duration;

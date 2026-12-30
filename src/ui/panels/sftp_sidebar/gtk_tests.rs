@@ -853,6 +853,32 @@ pub(in crate::ui) fn one_file_has_one_copy_however_it_is_spelled() {
     settle();
 }
 
+/// A server that starts SFTP elsewhere than the login's directory has two
+/// files where the names alone say one.
+pub(in crate::ui) fn the_server_says_where_relative_paths_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    inner.start_dir.replace(Some(StartDir {
+        path: "/home/u".into(),
+        link: None,
+    }));
+    inner.client().unwrap().tell_start_dir("/srv/data");
+    let mut open = |path: &str| {
+        inner.open_file(path.into(), false);
+        let (staged, reply) = expect_download(&mut rx);
+        std::fs::write(&staged, "text").unwrap();
+        reply.send(Ok(4)).unwrap();
+        settle();
+        staged
+    };
+    let relative = open("./a");
+    assert_ne!(open("/home/u/a"), relative, "two files share a copy");
+    assert_eq!(open("/srv/data/a"), relative, "one file got a second copy");
+    sidebar.detach();
+    settle();
+}
+
 /// A copy that cannot be watched once a new sidebar takes it over is
 /// kept, and the panel says its saves are no longer uploaded until the
 /// file is opened again and can be watched.

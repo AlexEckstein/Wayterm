@@ -111,6 +111,7 @@ mod gtk_tests {
         super::panels::sftp_sidebar::gtk_tests::an_unedited_name_is_not_renamed();
         super::panels::sftp_sidebar::gtk_tests::a_jumped_tab_keeps_its_notice();
         super::panels::sftp_sidebar::gtk_tests::one_file_has_one_copy_however_it_is_spelled();
+        super::panels::sftp_sidebar::gtk_tests::the_server_says_where_relative_paths_start();
         super::panels::sftp_sidebar::gtk_tests::a_copy_that_cannot_be_watched_is_kept();
         super::panels::sftp_sidebar::gtk_tests::finished_transfers_share_a_listing();
         super::panels::sftp_sidebar::gtk_tests::cancel_stops_the_transfer_the_bar_names();

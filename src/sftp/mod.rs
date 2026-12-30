@@ -24,4 +24,4 @@ mod transfer;
 
 pub use commands::{DirEntry, Progress, SftpCommand};
 pub use shell_cwd::{ShellCwdProbe, StartDir};
-pub use task::{SftpClient, sftp_task};
+pub use task::SftpClient;
