@@ -451,7 +451,8 @@ says so (§Backend selection).
   output). Each mouse event goes one of three ways
   (`route` in `view/input.rs`, read from the terminal's modes per event):
   - **Reported** while the program tracks the mouse (mode 9, 1000, 1002
-    or 1003): presses, drags and releases of the primary, middle and
+    or 1003; the one set last counts, and resetting any of them ends
+    tracking, as in xterm): presses, drags and releases of the primary, middle and
     right buttons, motion, and the wheel (vertical as buttons 4 and 5,
     horizontal as 6 and 7) go through libghostty-vt's mouse encoder,
     which the terminal's modes also give its format — X10 bytes unless

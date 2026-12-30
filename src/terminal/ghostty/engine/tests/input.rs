@@ -153,6 +153,21 @@ fn mouse_modes_report_tracking_alt_scroll_and_the_alt_screen() {
 }
 
 #[test]
+fn resetting_one_of_two_tracking_modes_ends_tracking() {
+    let engine = engine();
+    engine.write(b"\x1b[?1002h\x1b[?1000h\x1b[?1000l");
+    // Nothing is reported, so the mouse is the view's again.
+    let press = mouse(ffi::MOUSE_PRESS, ffi::BUTTON_LEFT, 0, (1, 1));
+    assert_eq!(engine.encode_mouse(&press), b"");
+    assert_eq!(engine.mouse_modes().tracking, None);
+    // The mode set last decides what is tracked, not the widest one set.
+    engine.write(b"\x1b[?1003h\x1b[?1000h");
+    assert_eq!(engine.mouse_modes().tracking, Some(Tracking::Normal));
+    engine.write(b"\x1b[?9h");
+    assert_eq!(engine.mouse_modes().tracking, Some(Tracking::X10));
+}
+
+#[test]
 fn sgr_mouse_reports_press_release_wheel_and_modifiers() {
     let engine = engine();
     engine.write(b"\x1b[?1000h\x1b[?1006h");
