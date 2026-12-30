@@ -652,12 +652,21 @@ async fn an_upload_asks_for_the_mode_of_its_source() {
     let sftp = serve(OpenRecorder(Arc::clone(&asked))).await;
     let (progress, _keep) = mpsc::channel(4);
 
-    for (source, wanted) in [(0o600, 0o600), (0o755, 0o755), (0o4750, 0o750), (0o444, 0o644)] {
+    for (source, wanted) in [
+        (0o600, 0o600),
+        (0o755, 0o755),
+        (0o4750, 0o750),
+        (0o444, 0o644),
+    ] {
         let local = tmp.path().join(format!("{source:o}"));
         std::fs::write(&local, b"secret").unwrap();
         std::fs::set_permissions(&local, PermissionsExt::from_mode(source)).unwrap();
         let done = upload_file(&sftp, &local.to_string_lossy(), "/remote", &progress).await;
         assert_eq!(done, Ok(6), "{source:o}");
-        assert_eq!(asked.lock().unwrap().pop(), Some(Some(wanted)), "{source:o}");
+        assert_eq!(
+            asked.lock().unwrap().pop(),
+            Some(Some(wanted)),
+            "{source:o}"
+        );
     }
 }
