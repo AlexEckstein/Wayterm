@@ -168,6 +168,22 @@ fn resetting_one_of_two_tracking_modes_ends_tracking() {
 }
 
 #[test]
+fn only_sgr_pixels_reports_positions_in_pixels() {
+    let engine = engine();
+    engine.write(b"\x1b[?1000h");
+    assert!(!engine.reports_pixels(), "X10 bytes");
+    for format in [1005, 1006, 1015] {
+        engine.write(format!("\x1b[?{format}h").as_bytes());
+        assert!(!engine.reports_pixels(), "{format}");
+    }
+    engine.write(b"\x1b[?1016h");
+    assert!(engine.reports_pixels());
+    // The format set last counts.
+    engine.write(b"\x1b[?1006h");
+    assert!(!engine.reports_pixels());
+}
+
+#[test]
 fn sgr_mouse_reports_press_release_wheel_and_modifiers() {
     let engine = engine();
     engine.write(b"\x1b[?1000h\x1b[?1006h");

@@ -476,7 +476,8 @@ impl GhosttyView {
         self.queue_draw();
     }
 
-    /// Send motion to the program once per cell entered.
+    /// Send motion to the program: once per cell entered, or every move
+    /// where it is told pixels.
     fn report_motion(
         &self,
         shared: &Shared,
@@ -485,7 +486,7 @@ impl GhosttyView {
         at: (f64, f64),
     ) {
         let cell = Some(self.cell_at(at.0, at.1));
-        if self.imp().motion_cell.replace(cell) != cell {
+        if self.imp().motion_cell.replace(cell) != cell || shared.engine.reports_pixels() {
             let event = self.mouse_event(ffi::MOUSE_MOTION, button, state, at);
             shared.report(shared.engine.encode_mouse(&event));
         }

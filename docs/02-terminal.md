@@ -457,7 +457,8 @@ says so (§Backend selection).
     horizontal as 6 and 7) go through libghostty-vt's mouse encoder,
     which the terminal's modes also give its format — X10 bytes unless
     the program picked SGR (1006), UTF-8, urxvt or SGR-pixels — and which
-    drops what the tracking mode does not report. A reported press
+    drops what the tracking mode does not report. Motion is reported once
+    per cell entered, and every move under SGR-pixels. A reported press
     selects nothing and ends any click sequence. A press decides for its
     whole drag, so a reported press always gets its release and a local
     one never does. Each report is a `DataOut` chunk of its own, so macro

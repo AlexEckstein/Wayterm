@@ -474,6 +474,27 @@ impl Engine {
         }
     }
 
+    /// Whether reports give the position in pixels (SGR-Pixels), so that
+    /// motion within a cell is news: two pixels of one cell then encode
+    /// differently. Meaningful while the mouse is tracked.
+    pub fn reports_pixels(&self) -> bool {
+        let press = |x| {
+            self.encode_mouse(&MouseEvent {
+                action: ffi::MOUSE_PRESS,
+                button: ffi::BUTTON_LEFT,
+                mods: 0,
+                x,
+                y: 0.0,
+                width: 2,
+                height: 1,
+                cell_w: 2,
+                cell_h: 1,
+                any_pressed: 1,
+            })
+        };
+        press(0.0) != press(1.0)
+    }
+
     /// The program's mouse modes.
     pub fn mouse_modes(&self) -> MouseModes {
         MouseModes {

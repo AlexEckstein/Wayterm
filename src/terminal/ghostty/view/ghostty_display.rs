@@ -113,6 +113,7 @@ fn view_draws_sizes_and_types() {
     );
     mouse_routing(&backend, &view, &mut rx);
     reports_leave_the_viewport(&backend, &view, &mut rx);
+    motion_within_a_cell(&backend, &view, &mut rx);
     other_buttons(&backend, &view, &mut rx);
     sideways_wheel(&backend, &view, &mut rx);
     glyphs_on_the_grid(&backend, &view);
@@ -285,6 +286,44 @@ fn reports_leave_the_viewport(
     assert_ne!(top_row(), "line 0", "typing returns to the cursor");
     backend.write(b"\x1b[?1004l\x1b[?1003l\x1b[?1006l");
     chunks();
+}
+
+/// A format that counts cells reports the pointer once per cell; SGR-Pixels
+/// (1016) reports every move.
+fn motion_within_a_cell(
+    backend: &GhosttyBackend,
+    view: &GhosttyView,
+    rx: &mut mpsc::Receiver<TerminalEvent>,
+) {
+    let mut chunks = || {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|e| matches!(e, TerminalEvent::DataOut(_)))
+            .count()
+    };
+    let none = gdk::ModifierType::empty();
+    let (cell_w, cell_h) = view.cell_size();
+    let at = |col: i32, dx: i32| {
+        (
+            f64::from(col * cell_w + 1 + dx),
+            f64::from(cell_h + cell_h / 2),
+        )
+    };
+    backend.reset();
+    chunks();
+    for (modes, moves) in [
+        ("\x1b[?1006h", 1),
+        ("\x1b[?1016h", 2),
+        // The format set last counts.
+        ("\x1b[?1016h\x1b[?1006h", 1),
+    ] {
+        backend.write(format!("\x1b[?1003h{modes}").as_bytes());
+        view.hover(none, at(0, 0));
+        chunks();
+        view.hover(none, at(2, 0));
+        view.hover(none, at(2, 2));
+        assert_eq!(chunks(), moves, "{modes:?}");
+        backend.write(b"\x1b[?1003l\x1b[?1006l\x1b[?1016l");
+    }
 }
 
 /// The middle and right buttons reach a tracking program as the
