@@ -256,8 +256,12 @@ the owner can always read and write the new file, whatever the source's
 mode, since a retry has to reopen it and an editor to save it (§Opening
 files). Setuid, setgid and sticky bits are not taken over. A file already
 there is replaced in place and keeps its own mode. Every successful
-operation refreshes the listing. Cancel takes effect at whatever step a
-transfer is on, even one waiting on a stalled server. Ending the tab's
+operation refreshes the listing. A drop of many files ends many transfers,
+so while a listing is unanswered the ones that end only note that another
+is due: it is sent once, when no listing is left on its way. Refresh, a
+change of folder, and the listing after Delete, Rename and New folder are
+sent at once. Cancel takes effect at whatever step a transfer is on, even
+one waiting on a stalled server. Ending the tab's
 session, or closing the tab, cancels every running transfer, as Cancel
 does (§Layout).
 

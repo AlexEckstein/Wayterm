@@ -128,9 +128,16 @@ impl SidebarInner {
         );
     }
 
-    /// A finished transfer changed what the listing shows.
+    /// A finished transfer changed what the listing shows. A drop of many
+    /// files ends many, and the task answers in order: while a listing is
+    /// on its way, only the need for one more is noted.
     pub(super) fn refresh_after(self: &Rc<Self>, succeeded: bool) {
-        if succeeded {
+        if !succeeded {
+            return;
+        }
+        if self.listings_pending.get() > 0 {
+            self.relist_wanted.set(true);
+        } else {
             self.refresh();
         }
     }

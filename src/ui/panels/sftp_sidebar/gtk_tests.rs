@@ -925,6 +925,59 @@ pub(in crate::ui) fn a_copy_that_cannot_be_watched_is_kept() {
     settle();
 }
 
+/// The transfers of a drop end one by one. While a listing is on its way
+/// they ask for no more than one more between them.
+pub(in crate::ui) fn finished_transfers_share_a_listing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    show_listing(inner, "/srv", &[]);
+    inner.refresh();
+    let (_, pending) = expect_listing(&mut rx);
+    // Upload `count` files and answer each; what was listed meanwhile.
+    let upload = |count: usize, rx: &mut mpsc::Receiver<SftpCommand>| {
+        let files = (0..count).map(|n| format!("/local/f{n}")).collect();
+        inner.queue_uploads("/srv", files);
+        let mut listings = Vec::new();
+        let mut uploaded = 0;
+        while uploaded < count {
+            match next_command(rx) {
+                SftpCommand::Upload { reply, .. } => {
+                    reply.send(Ok(1)).unwrap();
+                    uploaded += 1;
+                }
+                SftpCommand::Cd { path, reply } => listings.push((path, reply)),
+                _ => panic!("neither an upload nor a listing"),
+            }
+            settle();
+        }
+        while let Ok(command) = rx.try_recv() {
+            match command {
+                SftpCommand::Cd { path, reply } => listings.push((path, reply)),
+                _ => panic!("not a listing"),
+            }
+            settle();
+        }
+        listings
+    };
+
+    let asked = upload(20, &mut rx).len();
+    assert_eq!(asked, 0, "listings asked for while one was pending");
+    pending.send(Ok(Vec::new())).unwrap();
+    let (path, pending) = expect_listing(&mut rx);
+    assert_eq!(path, "/srv");
+    // Transfers that end while that one is pending need one more after it.
+    let asked = upload(2, &mut rx).len();
+    assert_eq!(asked, 0, "listings asked for while one was pending");
+    pending.send(Ok(Vec::new())).unwrap();
+    let (_, pending) = expect_listing(&mut rx);
+    pending.send(Ok(Vec::new())).unwrap();
+    settle();
+    assert!(rx.try_recv().is_err(), "nothing ended since that listing");
+    // With none pending, a transfer that ends is listed at once.
+    assert_eq!(upload(1, &mut rx).len(), 1);
+}
+
 /// Dropping the last handle frees the sidebar, and with it the SFTP
 /// task's command sender, so the task ends (doc 07 §Connection model).
 pub(in crate::ui) fn a_dropped_sidebar_is_freed() {

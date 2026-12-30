@@ -24,7 +24,7 @@
 //! machine's files through the same commands (doc 07 §Local tabs): paths
 //! are absolute, a file opens where it is, and nothing is probed.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -76,6 +76,11 @@ struct SidebarInner {
     start_dir: RefCell<Option<StartDir>>,
     open_files: OpenFiles,
     writers: Writers,
+    /// Listings asked for and not answered yet.
+    listings_pending: Cell<usize>,
+    /// A transfer ended while one was: the directory is listed once more
+    /// when the last of them has answered.
+    relist_wanted: Cell<bool>,
 }
 
 /// One attached SFTP task: its client, and the never-blocking sender its
@@ -156,6 +161,8 @@ impl SftpSidebar {
             start_dir: RefCell::new(None),
             open_files: OpenFiles::new(),
             writers: Writers::default(),
+            listings_pending: Cell::new(0),
+            relist_wanted: Cell::new(false),
         });
         inner.connect_signals();
         inner.connect_drops();
@@ -643,7 +650,8 @@ impl SidebarInner {
             path
         };
         let listed = path.clone();
-        self.request(
+        self.listings_pending.set(self.listings_pending.get() + 1);
+        let unsent = self.request(
             |reply| SftpCommand::Cd { path, reply },
             move |sidebar, listing| {
                 let mut state = sidebar.state.borrow_mut();
@@ -654,8 +662,22 @@ impl SidebarInner {
                 drop(state);
                 sidebar.sync_path_entry();
                 sidebar.render();
+                sidebar.listing_ended();
             },
         );
+        if unsent.is_some() {
+            self.listings_pending.set(self.listings_pending.get() - 1);
+        }
+    }
+
+    /// A listing answered. With none left on its way, send the one that
+    /// transfers ending meanwhile called for.
+    fn listing_ended(self: &Rc<Self>) {
+        self.listings_pending.set(self.listings_pending.get() - 1);
+        if self.listings_pending.get() == 0 && self.relist_wanted.take() && self.client().is_some()
+        {
+            self.refresh();
+        }
     }
 
     /// A file operation answering `()`; refresh on success.
