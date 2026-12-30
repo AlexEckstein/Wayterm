@@ -805,7 +805,8 @@ The SSH tab's connect flow owns one `ForwardEngine` per live connection
 - `set_enabled` toggles one rule live; `stop` closes listeners and aborts
   the per-connection tasks. Both close the rule's listening sockets before
   they return and report `Stopped`, so the next engine can bind the same
-  port.
+  port. A stopped engine takes no more toggles, so a Tunnels dialog still
+  open over a dropped connection cannot bring a listener back.
 - Status flows as `ForwardEvent`s — `Listening`, `Active { conns }`,
   `LastFailed { error }`, `Stopped` — one per transition.
 - Listeners close when their tab closes or lets go of its connection

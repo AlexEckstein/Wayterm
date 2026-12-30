@@ -258,28 +258,30 @@ impl ForwardEngine {
 
     /// Live enable toggle for the Tunnels dialog: starts or stops one
     /// rule's listener without touching the others. Unknown ids are
-    /// ignored; disabling aborts that rule's live connections.
+    /// ignored, as is every id once the engine was stopped; disabling aborts
+    /// that rule's live connections.
     pub fn set_enabled(&self, rule_id: RuleId, enabled: bool) {
-        let rule = {
-            let mut rules = lock(&self.inner.rules);
-            let Some(rule) = rules.get_mut(rule_id) else {
-                return;
-            };
-            rule.enabled = enabled;
-            rule.clone()
+        // Held until the listener is claimed, so a stop cannot come between.
+        let mut rules = lock(&self.inner.rules);
+        let Some(rule) = rules.get_mut(rule_id) else {
+            return;
         };
+        rule.enabled = enabled;
         if enabled {
-            self.start_rule(rule_id, &rule);
+            self.start_rule(rule_id, rule);
         } else {
             self.stop_rule(rule_id, true);
         }
     }
 
     /// Close all listeners and abort all per-connection tasks, emitting
-    /// `Stopped` for every rule that was running. Idempotent. After `stop`,
+    /// `Stopped` for every rule that was running, and forget the rules, so
+    /// that a late toggle cannot start one again. Idempotent. After `stop`,
     /// either drop the engine or `start` it again (on a fresh connection
     /// `Arc`, build a fresh engine instead — see the module docs).
     pub fn stop(&self) {
+        let mut rules = lock(&self.inner.rules);
+        rules.clear();
         self.stop_all(true);
     }
 
