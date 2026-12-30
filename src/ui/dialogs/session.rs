@@ -210,6 +210,7 @@ struct Widgets {
     serial_flow_control: gtk4::DropDown,
     rdp_domain: gtk4::Entry,
     rdp_resolution: gtk4::Entry,
+    resolution_message: gtk4::Label,
     rdp_color_depth: gtk4::DropDown,
     local_shell: gtk4::Entry,
     local_working_dir: gtk4::Entry,
@@ -260,6 +261,23 @@ impl Widgets {
 
     fn apply_auth(&self) {
         show_auth_rows(&self.key_file, &self.secrets, self.auth.selected());
+    }
+
+    /// Show why OK cannot save `fields`, if saving would lose something from
+    /// the selected type's group; `false` when it can.
+    fn refuses(&self, fields: &DialogFields, peers: &[SessionConfig]) -> bool {
+        let refusal = match session_type_from_index(fields.type_index) {
+            SessionType::SSH => jump_save_error(peers, fields.base.id, fields.jump_session_id)
+                .map(|message| (&self.jump_message, message)),
+            SessionType::RDP => resolution_error(&fields.rdp_resolution)
+                .map(|message| (&self.resolution_message, message)),
+            _ => None,
+        };
+        if let Some((label, message)) = &refusal {
+            label.set_text(message);
+            label.set_visible(true);
+        }
+        refusal.is_some()
     }
 
     /// What OK does to the keyring; the auth methods exclude each other,
@@ -391,9 +409,9 @@ impl SessionDialog {
     }
 
     /// Run modally; `None` on cancel. OK only closes on success: an
-    /// invalid forward draft, or an SSH jump host that cannot be one, keeps
-    /// the dialog open with the error inline. A deleted jump host resolves
-    /// to none through [`resolve_jump`] on save.
+    /// invalid forward draft or resolution, or an SSH jump host that cannot
+    /// be one, keeps the dialog open with the error inline. A deleted jump
+    /// host resolves to none through [`resolve_jump`] on save.
     ///
     /// OK saves through `save`, then hands the keyring change, if there is
     /// one, to `secrets` with the saved id, off the UI thread; the dialog
@@ -428,11 +446,7 @@ impl SessionDialog {
                     return;
                 }
                 let fields = widgets.fields(&base);
-                if session_type_from_index(fields.type_index) == SessionType::SSH
-                    && let Some(message) = jump_save_error(&peers, base.id, fields.jump_session_id)
-                {
-                    widgets.jump_message.set_text(&message);
-                    widgets.jump_message.set_visible(true);
+                if widgets.refuses(&fields, &peers) {
                     return;
                 }
                 let mut config = config_from_fields(&fields, &folders, &peers);
@@ -626,6 +640,9 @@ impl SessionDialog {
         let mut rdp = FormGrid::new(6);
         let rdp_domain = rdp.entry("Domain:", "optional");
         let rdp_resolution = rdp.entry("Resolution:", "1024x768 (default)");
+        let resolution_message = error_label();
+        resolution_message.set_visible(false);
+        rdp.span(&resolution_message);
         let rdp_color_depth = rdp.dropdown("Color Depth:", &RDP_COLOR_DEPTHS);
 
         let mut vnc = FormGrid::new(6);
@@ -694,6 +711,7 @@ impl SessionDialog {
             serial_flow_control,
             rdp_domain,
             rdp_resolution,
+            resolution_message,
             rdp_color_depth,
             local_shell,
             local_working_dir,
@@ -952,6 +970,41 @@ pub(in crate::ui) mod gtk_tests {
         assert!(stayed, "saved as {saved:?}");
         let jumps: Vec<_> = saved.iter().map(|c| c.jump_session_id).collect();
         assert_eq!(jumps, [None], "only once None (direct) is picked");
+    }
+
+    /// A resolution that cannot be read keeps the dialog open: saving would
+    /// put 1024×768 in place of the stored one.
+    pub(in crate::ui) fn ok_waits_for_a_readable_resolution() {
+        let stored = SessionConfig {
+            id: 4,
+            session_type: SessionType::RDP,
+            rdp_width: Some(2560),
+            rdp_height: Some(1440),
+            ..Default::default()
+        };
+        let parent = gtk4::Window::new();
+        let dialog = SessionDialog::edit(&parent, &stored, &[], &[]);
+        let (stayed, saved) = drive(
+            dialog,
+            |config| Some(config.id),
+            |w, window| {
+                let mut stayed = Vec::new();
+                for typed in ["1920*1080", "1920×1080", "1920x1080"] {
+                    w.rdp_resolution.set_text(typed);
+                    click_ok(window);
+                    stayed.push(window.is_visible());
+                    if !window.is_visible() {
+                        break;
+                    }
+                    let message = &w.resolution_message;
+                    assert!(message.is_visible() && message.text().contains("WIDTHxHEIGHT"));
+                }
+                stayed
+            },
+        );
+        assert_eq!(stayed, [true, true, false], "saved as {saved:?}");
+        let sizes: Vec<_> = saved.iter().map(|c| (c.rdp_width, c.rdp_height)).collect();
+        assert_eq!(sizes, [(Some(1920), Some(1080))]);
     }
 
     pub(in crate::ui) fn a_saved_secret_shows_and_is_forgotten_on_ok_only() {

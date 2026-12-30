@@ -171,6 +171,13 @@ pub fn parse_resolution(text: &str) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
+/// Why OK must not save the resolution field: it holds something other than
+/// a resolution, which would store as the default.
+pub fn resolution_error(text: &str) -> Option<String> {
+    (!text.trim().is_empty() && parse_resolution(text).is_none())
+        .then(|| "Resolution must be WIDTHxHEIGHT, such as 1920x1080, or empty.".to_string())
+}
+
 pub fn format_resolution(width: Option<u32>, height: Option<u32>) -> String {
     match (width, height) {
         (Some(width), Some(height)) => format!("{width}x{height}"),

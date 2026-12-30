@@ -19,8 +19,8 @@ use super::{
     TYPE_INDEX_RDP, TYPE_INDEX_SERIAL, TYPE_INDEX_SSH, TYPE_INDEX_VNC, auth_index_for,
     backend_picker, collect_folders, collect_peer_sessions, config_from_fields,
     default_tmux_session_name, folder_labels, format_resolution, jump_candidates, jump_error,
-    jump_missing_label, jump_picker_model, parse_resolution, resolve_jump, scheme_picker,
-    session_type_from_index, type_index_for,
+    jump_missing_label, jump_picker_model, parse_resolution, resolution_error, resolve_jump,
+    scheme_picker, session_type_from_index, type_index_for,
 };
 
 /// The key path is the shown one for the key method; any other method hides
@@ -844,6 +844,18 @@ fn resolution_parsing() {
     assert_eq!(parse_resolution("1920"), None);
     assert_eq!(parse_resolution("1920x"), None);
     assert_eq!(parse_resolution("0x1080"), None);
+}
+
+/// OK refuses what would be stored as the default although something else
+/// was typed.
+#[test]
+fn only_a_blank_or_readable_resolution_saves() {
+    for fine in ["", "  ", "1920x1080", " 800 X 600 "] {
+        assert_eq!(resolution_error(fine), None, "{fine:?}");
+    }
+    for bad in ["1920*1080", "1920×1080", "1920", "0x600", "wide"] {
+        assert!(resolution_error(bad).is_some(), "{bad:?}");
+    }
 }
 
 #[test]
