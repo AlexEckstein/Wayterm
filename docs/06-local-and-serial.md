@@ -72,6 +72,9 @@ is off).
   write: a paste down a slow line takes as long as it takes. (The port is
   made non-blocking for this: `serialport` opens it blocking, where a
   write waits in the kernel past any limit.)
+- **Closing:** `disconnect`, or dropping the transport (a tab whose close
+  timed out), stops the reader and a write still under way, so neither
+  keeps the port open and locked for more than 100 ms.
 - **`resize`** is a no-op: a serial line has no window size.
 - **Description:** `device@baud`, shown in the status bar.
 

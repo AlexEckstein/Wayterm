@@ -267,3 +267,47 @@ async fn a_slow_far_end_gets_the_whole_write() {
     assert_eq!(reader.join().expect("far end"), expected);
     transport.disconnect().await.expect("disconnect");
 }
+
+/// Whether another transport can open `path` within a second.
+async fn opens_within_a_second(path: &str) -> Result<(), TransportError> {
+    let (tx, _rx) = mpsc::channel(64);
+    let mut next = SerialTransport::new(&serial_config(path, 115_200), tx);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match next.connect().await {
+            Ok(()) => return next.disconnect().await,
+            Err(e) if Instant::now() >= deadline => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+}
+
+/// Dropped without `disconnect`, as by a tab whose close timed out, the
+/// transport still lets go of the port.
+#[tokio::test]
+async fn a_dropped_transport_releases_the_port() {
+    let pty = openpty();
+    let (tx, _rx) = mpsc::channel(64);
+    let mut transport = SerialTransport::new(&serial_config(&pty.slave_path, 115_200), tx);
+    transport.connect().await.expect("connect");
+    drop(transport);
+    opens_within_a_second(&pty.slave_path)
+        .await
+        .expect("the port is free");
+}
+
+/// The same while a write is still held off.
+#[tokio::test]
+async fn a_transport_dropped_mid_write_releases_the_port() {
+    let pty = openpty();
+    let (tx, _rx) = mpsc::channel(64);
+    let mut transport = SerialTransport::new(&serial_config(&pty.slave_path, 115_200), tx);
+    transport.connect().await.expect("connect");
+    let data = vec![b'x'; 1 << 20];
+    let written = timeout(Duration::from_millis(500), transport.write(&data)).await;
+    assert!(written.is_err(), "the write was not held off: {written:?}");
+    drop(transport);
+    opens_within_a_second(&pty.slave_path)
+        .await
+        .expect("the port is free");
+}

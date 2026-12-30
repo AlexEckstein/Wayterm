@@ -247,10 +247,13 @@ fn write_some(port: RawFd, data: &[u8]) -> io::Result<usize> {
 }
 
 /// Write all of `data`, looping over partial writes, until the port has taken
-/// nothing for [`WRITE_STALL_LIMIT`].
-fn write_all(port: RawFd, mut data: &[u8]) -> io::Result<()> {
+/// nothing for [`WRITE_STALL_LIMIT`] or `cancel` fires.
+fn write_all(port: RawFd, mut data: &[u8], cancel: &CancellationToken) -> io::Result<()> {
     let mut deadline = Instant::now() + WRITE_STALL_LIMIT;
     while !data.is_empty() {
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         match write_some(port, data) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => {
@@ -333,9 +336,10 @@ impl Transport for SerialTransport {
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
         let port = self.port.clone().ok_or(TransportError::Disconnected)?;
         let data = data.to_vec();
+        let cancel = self.cancel_token.clone();
         tokio::task::spawn_blocking(move || {
             let port = port.lock().unwrap_or_else(|e| e.into_inner());
-            write_all(port.as_raw_fd(), &data)
+            write_all(port.as_raw_fd(), &data, &cancel)
         })
         .await
         .map_err(|e| TransportError::ChannelError(e.to_string()))?
@@ -356,6 +360,14 @@ impl Transport for SerialTransport {
 
     fn description(&self) -> String {
         self.description.clone()
+    }
+}
+
+/// A transport dropped without `disconnect` (the tab's close timed out)
+/// still lets go of the port: the reader and a write still under way stop.
+impl Drop for SerialTransport {
+    fn drop(&mut self) {
+        self.cancel_token.cancel();
     }
 }
 
