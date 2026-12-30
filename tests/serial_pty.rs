@@ -206,3 +206,64 @@ async fn hang_up_is_connection_lost() {
     );
     transport.disconnect().await.expect("disconnect");
 }
+
+/// A far end that reads nothing holds a write off, as flow control that is
+/// never released does: the write fails instead of blocking for ever, and
+/// the port can be closed and opened again.
+#[tokio::test]
+async fn a_write_held_off_fails_and_leaves_the_port_usable() {
+    let pty = openpty();
+    let (tx, _rx) = mpsc::channel(64);
+    let mut transport = SerialTransport::new(&serial_config(&pty.slave_path, 115_200), tx);
+    transport.connect().await.expect("connect");
+
+    let started = Instant::now();
+    let data = vec![b'x'; 1 << 20];
+    let Ok(written) = timeout(3 * DEADLINE, transport.write(&data)).await else {
+        drop(pty.master); // ends the stuck write, so the runtime can stop
+        panic!("the write never returned");
+    };
+    assert!(
+        matches!(written, Err(TransportError::IoError(ref e)) if e.kind() == io::ErrorKind::TimedOut),
+        "{written:?}"
+    );
+    assert!(started.elapsed() >= DEADLINE, "{:?}", started.elapsed());
+
+    transport.disconnect().await.expect("disconnect");
+    transport.connect().await.expect("connect again");
+    transport.disconnect().await.expect("disconnect");
+}
+
+/// A line that is only slow keeps taking bytes: a write that lasts longer
+/// than the limit on a stall still arrives whole.
+#[tokio::test]
+async fn a_slow_far_end_gets_the_whole_write() {
+    let pty = openpty();
+    let (tx, _rx) = mpsc::channel(64);
+    let mut transport = SerialTransport::new(&serial_config(&pty.slave_path, 115_200), tx);
+    transport.connect().await.expect("connect");
+
+    // At most 1 KiB every 50 ms: these 128 KiB take over 6 s.
+    let data = vec![b'x'; 128 * 1024];
+    let expected = data.len();
+    let mut far = pty.master.try_clone().expect("clone the master");
+    let reader = std::thread::spawn(move || {
+        let mut received = 0;
+        let mut buf = [0u8; 1024];
+        let deadline = Instant::now() + 6 * DEADLINE;
+        while received < expected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            match far.read(&mut buf) {
+                Ok(n) => received += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+        received
+    });
+    let started = Instant::now();
+    transport.write(&data).await.expect("write");
+    assert!(started.elapsed() > DEADLINE, "{:?}", started.elapsed());
+    assert_eq!(reader.join().expect("far end"), expected);
+    transport.disconnect().await.expect("disconnect");
+}
