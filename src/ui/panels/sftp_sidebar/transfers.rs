@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::{COMMAND_FAILED, SidebarInner, file_name, join_path, parse_uri_list};
 use crate::sftp::{Progress, SftpCommand};
+use crate::ui::icons::chooser_answer;
 
 /// How long a finished transfer's line stays; a failure's stays until the
 /// next transfer.
@@ -257,14 +258,15 @@ impl SidebarInner {
         let sidebar = Rc::clone(self);
         // The files go where the chooser was opened.
         let dir = self.current_dir();
-        // Dismissing the dialog is an error too; like any cancel, it uploads
-        // nothing.
-        move |result| {
-            if let Ok(files) = result {
+        move |result| match chooser_answer(result) {
+            Ok(Some(files)) => {
                 let files = (0..files.n_items()).filter_map(|index| files.item(index));
                 let files = files.filter_map(|object| object.downcast::<gio::File>().ok());
                 sidebar.queue_uploads(&dir, local_paths(files));
             }
+            // Dismissed, like any cancel: nothing is uploaded.
+            Ok(None) => {}
+            Err(message) => sidebar.set_error(&message),
         }
     }
 
@@ -283,10 +285,17 @@ impl SidebarInner {
             .modal(true)
             .build();
         let sidebar = Rc::clone(self);
-        dialog.save(Some(&parent), gio::Cancellable::NONE, move |result| {
-            if let Some(local) = local_paths(result.ok()).pop() {
-                sidebar.download(remote, local);
-            }
-        });
+        dialog.save(
+            Some(&parent),
+            gio::Cancellable::NONE,
+            move |result| match chooser_answer(result) {
+                Ok(file) => {
+                    if let Some(local) = local_paths(file).pop() {
+                        sidebar.download(remote, local);
+                    }
+                }
+                Err(message) => sidebar.set_error(&message),
+            },
+        );
     }
 }

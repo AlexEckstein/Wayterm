@@ -179,3 +179,15 @@ fn import_refuses_anything_but_svg() {
 fn custom_icons_of_a_missing_dir_is_empty() {
     assert!(custom_icons(Path::new("/nonexistent/wayterm/icons")).is_empty());
 }
+
+#[test]
+fn a_chooser_that_fails_says_why_and_a_dismissed_one_says_nothing() {
+    assert_eq!(chooser_answer(Ok(7)), Ok(Some(7)));
+    let dismissed = glib::Error::new(gtk4::DialogError::Dismissed, "Dismissed by user");
+    assert_eq!(chooser_answer::<u8>(Err(dismissed)), Ok(None));
+    let failed = glib::Error::new(gio::IOErrorEnum::Failed, "No such portal");
+    assert_eq!(
+        chooser_answer::<u8>(Err(failed)),
+        Err("The file chooser failed: No such portal".to_string())
+    );
+}

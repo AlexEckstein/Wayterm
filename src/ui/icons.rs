@@ -272,6 +272,20 @@ fn rescan(display: &gdk::Display) {
     theme.set_search_path(&paths);
 }
 
+/// What a file chooser answered: what was picked, or `None` when the user
+/// dismissed it. Any other failure, such as a missing file chooser portal,
+/// is logged and comes back as the message to show.
+pub(crate) fn chooser_answer<T>(answer: Result<T, glib::Error>) -> Result<Option<T>, String> {
+    match answer {
+        Ok(picked) => Ok(Some(picked)),
+        Err(err) if err.matches(gtk4::DialogError::Dismissed) => Ok(None),
+        Err(err) => {
+            tracing::warn!(error = %err, "file dialog failed");
+            Err(format!("The file chooser failed: {}", err.message()))
+        }
+    }
+}
+
 /// An icon chooser: a preview, the icon name (empty = the default), a grid
 /// of built-in and imported icons, "Import SVG…", and a reset button.
 #[derive(Clone)]
@@ -452,10 +466,13 @@ impl IconPicker {
         dialog.open(
             window_of(&self.root).as_ref(),
             gio::Cancellable::NONE,
-            move |file: Result<gio::File, glib::Error>| {
-                if let Some(path) = file.ok().and_then(|file| file.path()) {
-                    picker.import(&path);
+            move |answer: Result<gio::File, glib::Error>| match chooser_answer(answer) {
+                Ok(file) => {
+                    if let Some(path) = file.and_then(|file| file.path()) {
+                        picker.import(&path);
+                    }
                 }
+                Err(message) => picker.show_error(&message),
             },
         );
     }
