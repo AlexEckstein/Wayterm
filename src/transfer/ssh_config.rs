@@ -204,18 +204,20 @@ impl Scanner {
             "identityfile" if !value.eq_ignore_ascii_case("none") => {
                 values.identity_file = Some(expand_tilde(value, self.home.as_deref()));
             }
-            "identitiesonly" => {
-                values.identities_only = match value.to_ascii_lowercase().as_str() {
-                    "yes" => Some(true),
-                    "no" => Some(false),
-                    _ => None,
-                };
-            }
-            "serveraliveinterval" => match value.parse::<u32>() {
-                Ok(interval) => values.keepalive_interval = Some(interval),
-                Err(_) => self.ignored(
+            "identitiesonly" => match value.to_ascii_lowercase().as_str() {
+                "yes" | "true" => values.identities_only = Some(true),
+                "no" | "false" => values.identities_only = Some(false),
+                _ => self.ignored(
                     block,
-                    format!("ServerAliveInterval \"{value}\" is not a number"),
+                    format!("IdentitiesOnly \"{value}\" is not yes or no"),
+                ),
+            },
+            // `none` sets nothing, so a later line still counts.
+            "serveraliveinterval" if value != "none" => match parse_time(value) {
+                Some(seconds) => values.keepalive_interval = Some(seconds),
+                None => self.ignored(
+                    block,
+                    format!("ServerAliveInterval \"{value}\" is not a time"),
                 ),
             },
             "compression" => match value.to_ascii_lowercase().as_str() {
@@ -513,8 +515,8 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
     Some((key.to_ascii_lowercase(), split_args(rest)))
 }
 
-/// Whitespace-separated arguments; `"…"` or `'…'` quote spaces; `#`
-/// outside quotes starts a comment.
+/// Whitespace-separated arguments; `"…"` or `'…'` quote spaces; a `#`
+/// outside quotes that starts a word starts a comment.
 fn split_args(text: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
@@ -528,7 +530,7 @@ fn split_args(text: &str) -> Vec<String> {
                 quote = Some(c);
                 in_arg = true;
             }
-            None if c == '#' => break,
+            None if c == '#' && !in_arg => break,
             None if c.is_whitespace() => {
                 if in_arg {
                     args.push(std::mem::take(&mut current));
@@ -545,6 +547,32 @@ fn split_args(text: &str) -> Vec<String> {
         args.push(current);
     }
     args
+}
+
+/// Seconds in an ssh_config(5) time: numbers, each with an optional unit
+/// `s`, `m`, `h`, `d` or `w`, added up; at most `i32::MAX`.
+fn parse_time(text: &str) -> Option<u32> {
+    let mut total = 0u32;
+    let mut rest = text;
+    loop {
+        let digits = rest.find(|c: char| !c.is_ascii_digit());
+        let (number, tail) = rest.split_at(digits.unwrap_or(rest.len()));
+        let mut tail = tail.chars();
+        let unit = match tail.next().map(|c| c.to_ascii_lowercase()) {
+            None | Some('s') => 1,
+            Some('m') => 60,
+            Some('h') => 60 * 60,
+            Some('d') => 24 * 60 * 60,
+            Some('w') => 7 * 24 * 60 * 60,
+            Some(_) => return None,
+        };
+        let seconds = number.parse::<u32>().ok()?.checked_mul(unit)?;
+        total = total.checked_add(seconds)?;
+        rest = tail.as_str();
+        if rest.is_empty() {
+            return (total <= i32::MAX as u32).then_some(total);
+        }
+    }
 }
 
 /// A `HostName` with `%h` as `alias` and `%%` as `%`, or `None` if it holds
@@ -638,6 +666,10 @@ mod tests {
             ),
             ("Host a b  c", Some(("host", &["a", "b", "c"]))),
             ("User 'x # y'", Some(("user", &["x # y"]))),
+            ("User ada#1 # trailing", Some(("user", &["ada#1"]))),
+            ("User \"a\"#b", Some(("user", &["a#b"]))),
+            ("User \"\"#b", Some(("user", &["#b"]))),
+            ("User #none", Some(("user", &[]))),
             ("Host", Some(("host", &[]))),
         ];
         for (line, want) in cases {
@@ -658,6 +690,37 @@ mod tests {
             logical_lines("Host a \\\n  b\nUser x\n"),
             vec!["Host a    b".to_string(), "User x".to_string()]
         );
+    }
+
+    #[test]
+    fn parse_time_table() {
+        let cases = [
+            ("0", Some(0)),
+            ("30", Some(30)),
+            ("90s", Some(90)),
+            ("1m", Some(60)),
+            ("1m30", Some(90)),
+            ("1h30m", Some(5400)),
+            ("1H", Some(3600)),
+            ("2d", Some(172_800)),
+            ("1w", Some(604_800)),
+            ("2m1h", Some(3720)),
+            ("1m1m", Some(120)),
+            ("2147483647", Some(2_147_483_647)),
+            ("2147483648", None),
+            ("4000000000", None),
+            ("9999999w", None),
+            ("", None),
+            ("m", None),
+            ("1.5m", None),
+            ("5x", None),
+            ("-1", None),
+            ("+5", None),
+            ("1 m", None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(parse_time(text), want, "{text:?}");
+        }
     }
 
     #[test]

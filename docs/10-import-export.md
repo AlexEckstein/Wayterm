@@ -110,10 +110,13 @@ source, though only the JSON reader sets more than a key path:
   token is a warning and kept as written), `Port`, `User`, `IdentityFile`
   (the key path, and with it the key method unless the path holds a `%`
   token or a `${…}` variable, §Limitations; `none` ignored),
-  `IdentitiesOnly yes` (the key method), `ServerAliveInterval` (the stored
-  keepalive interval), `Compression yes` (doc 04 §Compression; a value
-  other than `yes` or `no` is a warning) and `ProxyJump` (the jump host,
-  resolved to another imported alias). Key files are never read.
+  `IdentitiesOnly` (`yes` or `true`: the key method), `ServerAliveInterval`
+  (the stored keepalive interval, written as a time such as `90` or `1m30s`;
+  `none` sets nothing), `Compression yes` (doc 04 §Compression) and
+  `ProxyJump` (the jump host, resolved to another imported alias). A
+  `Port`, `IdentitiesOnly`, `ServerAliveInterval` or `Compression` value
+  that cannot be read is a warning. Key files are never read;
+- `#` starts a comment at the start of a word, not inside one.
 
 ### Remmina
 

@@ -199,6 +199,76 @@ Host !nope
     assert_eq!(report.skipped, 2);
 }
 
+/// `#` starts a comment only at the start of a word, as in ssh.
+#[test]
+fn ssh_config_hash_inside_a_word_is_kept() {
+    let text = "\
+Host a#b
+  HostName h#1
+  User ada#1 #a comment
+  IdentityFile \"/keys/a\"#b
+";
+    let (_, sessions, _) = ssh(text, None);
+    let session = find(&sessions, "a#b");
+    assert_eq!(session.host.as_deref(), Some("h#1"));
+    assert_eq!(session.username.as_deref(), Some("ada#1"));
+    assert_eq!(session.key_path.as_deref(), Some("/keys/a#b"));
+}
+
+#[test]
+fn ssh_config_identities_only_takes_true_and_false() {
+    let text = "\
+Host flagged
+  IdentitiesOnly TRUE
+Host unflagged
+  IdentitiesOnly false
+  IdentitiesOnly yes
+Host bad
+  IdentitiesOnly on
+";
+    let (_, sessions, report) = ssh(text, None);
+    assert_eq!(
+        find(&sessions, "flagged").auth_method,
+        Some(AuthMethod::Key)
+    );
+    assert_eq!(find(&sessions, "unflagged").auth_method, None);
+    assert_eq!(find(&sessions, "bad").auth_method, None);
+    assert!(
+        has_warning(&report, "bad: IdentitiesOnly \"on\""),
+        "{:?}",
+        report.warnings
+    );
+}
+
+/// `ServerAliveInterval` is a time (ssh_config(5) TIME FORMATS), and `none`
+/// leaves it for a later line.
+#[test]
+fn ssh_config_server_alive_interval_takes_a_time() {
+    let text = "\
+Host minute
+  ServerAliveInterval 1m
+Host long
+  ServerAliveInterval 1H30m
+Host later
+  ServerAliveInterval none
+  ServerAliveInterval 20
+Host bad
+  ServerAliveInterval +5
+";
+    let (_, sessions, report) = ssh(text, None);
+    let interval = |name| {
+        let options = find(&sessions, name).ssh_options.as_ref();
+        options.and_then(|options| options.keepalive_interval)
+    };
+    assert_eq!(interval("minute"), Some(60));
+    assert_eq!(interval("long"), Some(5400));
+    assert_eq!(interval("later"), Some(20));
+    assert_eq!(interval("bad"), None);
+    let warned: Vec<_> = report.of_kind(WarningKind::Other).collect();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(has_warning(&report, "bad: ServerAliveInterval \"+5\""));
+}
+
 /// `%h` in a `HostName` is the alias and `%%` a percent sign. ssh refuses
 /// any other token, so such a value is kept as written, with a warning.
 #[test]
