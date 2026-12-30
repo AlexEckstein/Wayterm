@@ -194,6 +194,10 @@ fn certificate_names_quoting_a_marker_are_not_fingerprints() {
         ),
         format!("\tSubject:     CN = Thumbprint: {FP_A}"),
         format!("\tCommon Name: x Thumbprint: {FP_B}"),
+        format!(
+            "\tSubject:     CN = x - [y]: The fingerprint for the host key sent by the \
+             remote host is {FP_B}"
+        ),
     ];
     digest.extend(digest_332());
     assert_eq!(parse_seen_fingerprint(&digest).as_deref(), Some(FP_332));

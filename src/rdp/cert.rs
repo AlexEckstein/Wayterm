@@ -143,8 +143,11 @@ fn fingerprint_on(line: &str) -> Option<String> {
 
 /// The message of a WLog line in FreeRDP's default layout,
 /// `[time] [pid:tid] [LEVEL][tag] - [function]: message`. The child's
-/// environment is cleared, so no `WLOG_PREFIX` can change the layout.
+/// environment is cleared, so no `WLOG_PREFIX` can change the layout. A line
+/// that does not start with that `[` is not a log line, whatever it quotes
+/// further on.
 fn log_message(line: &str) -> Option<&str> {
+    let line = line.strip_prefix('[')?;
     let after_tag = &line[line.find(" - [")? + " - [".len()..];
     Some(&after_tag[after_tag.find("]: ")? + "]: ".len()..])
 }
