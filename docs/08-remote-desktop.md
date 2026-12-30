@@ -237,6 +237,10 @@ The VNC password resolves through the credential chain as `vnc_password`
 (doc 05) before the engine starts. It stays `Zeroizing` up to the crate
 boundary; the crate copies it into a `String` it gives no way to zeroize.
 
+Closing or retrying the tab cancels the attempt. From then on it raises no
+password prompt, opens no connection and starts no engine; a handshake
+already under way runs to its end and is dropped.
+
 ### vnc-rs 0.6.0 behavior
 
 Verified from the crate's source (the full list is in `src/vnc/client.rs`;

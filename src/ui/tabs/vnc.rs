@@ -39,6 +39,7 @@ use gtk4::glib::translate::IntoGlib;
 use gtk4::prelude::*;
 use gtk4::{cairo, gdk, glib};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::store::model::{SessionConfig, VncOptions};
 use crate::transport::credentials::CredentialManager;
@@ -489,25 +490,33 @@ fn retire_engine(page: &gtk4::Widget) {
 }
 
 enum Dial {
-    /// The password prompt was cancelled.
+    /// The password prompt was cancelled, or the attempt was.
     Cancelled,
     Failed(String),
     Ready(VncEngine),
 }
 
 /// Resolve the password, then handshake and start the engine. Blocks on the
-/// prompt, so it runs on the blocking pool inside the runtime.
-fn dial(creds: &CredentialManager, session_id: &str, host: &str, port: u16) -> Dial {
-    let Some(password) = creds.lookup(session_id, "vnc_password") else {
+/// prompt, so it runs on the blocking pool inside the runtime. The tab can be
+/// closed or retried at any point of that: once `attempt` is cancelled, no
+/// prompt is raised, no connection opened and no engine started.
+fn dial(creds: &CredentialManager, attempt: &CancellationToken, host: &str, port: u16) -> Dial {
+    let saved = creds.lookup_saved("vnc_password").map(|saved| saved.secret);
+    if attempt.is_cancelled() {
+        return Dial::Cancelled;
+    }
+    let password = saved.or_else(|| creds.ask("vnc_password"));
+    let Some(password) = password.filter(|_| !attempt.is_cancelled()) else {
         return Dial::Cancelled;
     };
     let connected = tokio::runtime::Handle::current().block_on(async {
         VncSession::connect(host, port, Some(password))
             .await
-            .map(VncSession::spawn)
+            .map(|session| (!attempt.is_cancelled()).then(|| session.spawn()))
     });
     match connected {
-        Ok(engine) => Dial::Ready(engine),
+        Ok(Some(engine)) => Dial::Ready(engine),
+        Ok(None) => Dial::Cancelled,
         Err(err) => Dial::Failed(err.to_string()),
     }
 }
@@ -530,8 +539,9 @@ pub(crate) fn start(
     publish_status(page, TransportState::Connecting, &host, port);
 
     let creds = credential_manager(session.id, &session.name, page_store(page).as_deref());
-    let (id, dial_host) = (session.id.to_string(), host.clone());
-    let task = tokio::task::spawn_blocking(move || dial(&creds, &id, &dial_host, port));
+    let attempt = state(page).attempt.borrow().clone();
+    let dial_host = host.clone();
+    let task = tokio::task::spawn_blocking(move || dial(&creds, &attempt, &dial_host, port));
 
     let (notebook, page, session) = (notebook.clone(), page.clone(), session.clone());
     glib::MainContext::default().spawn_local(async move {
@@ -630,6 +640,87 @@ fn attach(
 #[cfg(test)]
 #[path = "../../../tests/common/vnc.rs"]
 mod vnc_mock;
+
+/// The steps of a connect, without widgets.
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::net::{TcpListener, TcpStream};
+    use zeroize::Zeroizing;
+
+    use super::vnc_mock::{MockConfig, MockServer};
+    use super::*;
+    use crate::transport::credentials::PromptSource;
+
+    /// A runtime, entered as the blocking pool's threads are, and a server.
+    fn server() -> (tokio::runtime::Runtime, MockServer) {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let server = runtime.block_on(MockServer::start(MockConfig::default()));
+        (runtime, server)
+    }
+
+    /// A credential chain that is only a prompt, which runs `answer`.
+    fn prompting(answer: impl Fn() + Send + Sync + 'static) -> CredentialManager {
+        CredentialManager::new(vec![Box::new(PromptSource::new(Arc::new(move |_, _| {
+            answer();
+            Some(Zeroizing::default())
+        })))])
+    }
+
+    #[test]
+    fn a_cancelled_attempt_raises_no_prompt() {
+        let (runtime, server) = server();
+        let _entered = runtime.enter();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let creds = prompting(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let attempt = CancellationToken::new();
+        attempt.cancel();
+
+        let result = dial(&creds, &attempt, "127.0.0.1", server.port());
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "prompted");
+        assert_eq!(server.connections(), 0, "connected");
+        assert!(matches!(result, Dial::Cancelled));
+    }
+
+    #[test]
+    fn an_attempt_cancelled_at_the_prompt_opens_no_connection() {
+        let (runtime, server) = server();
+        let _entered = runtime.enter();
+        let attempt = CancellationToken::new();
+        let closed = attempt.clone();
+        let creds = prompting(move || closed.cancel());
+
+        let result = dial(&creds, &attempt, "127.0.0.1", server.port());
+        assert_eq!(server.connections(), 0, "connected");
+        assert!(matches!(result, Dial::Cancelled));
+    }
+
+    #[test]
+    fn an_attempt_cancelled_during_the_handshake_starts_no_engine() {
+        let (runtime, server) = server();
+        let _entered = runtime.enter();
+        let attempt = CancellationToken::new();
+        // A relay that cancels before the client has heard from the server.
+        let (closed, upstream) = (attempt.clone(), server.addr);
+        let relay = runtime
+            .block_on(TcpListener::bind("127.0.0.1:0"))
+            .expect("bind");
+        let port = relay.local_addr().expect("address").port();
+        runtime.spawn(async move {
+            let (mut client, _) = relay.accept().await.expect("accept");
+            closed.cancel();
+            let mut server = TcpStream::connect(upstream).await.expect("connect");
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+        });
+
+        let result = dial(&prompting(|| {}), &attempt, "127.0.0.1", port);
+        assert!(matches!(result, Dial::Cancelled), "started an engine");
+    }
+}
 
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
 #[cfg(test)]
