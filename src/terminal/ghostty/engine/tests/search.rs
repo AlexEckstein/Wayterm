@@ -212,7 +212,7 @@ fn the_current_match_survives_a_resize() {
         ["line 27 Fox", "line 12 Fox"]
     );
     // Narrower than the line: the match wraps onto a second row.
-    assert!(engine.resize(9, 5, 8, 16));
+    assert!(engine.resize(9, 5, 8, 16).is_some());
     let current: Vec<_> = engine
         .search_spans()
         .into_iter()
@@ -221,7 +221,7 @@ fn the_current_match_survives_a_resize() {
         .collect();
     assert_eq!(current.iter().map(|c| c.0).sum::<u16>(), 3, "{current:?}");
     // It goes on from there, not from the viewport.
-    assert!(engine.resize(20, 5, 8, 16));
+    assert!(engine.resize(20, 5, 8, 16).is_some());
     assert_eq!(walk(&engine, "Fox", true, 1), ["line 3 Fox"]);
 }
 

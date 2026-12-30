@@ -133,11 +133,13 @@ mod gtk_tests {
         super::settings::hotkeys::gtk_tests::capture_says_why_a_key_cannot_be_used();
         super::settings::hotkeys::gtk_tests::a_failed_save_is_reported();
         super::settings::hotkeys::gtk_tests::closing_the_window_frees_the_page();
+        crate::terminal::vte::gtk_tests::a_flood_of_queries_does_not_pile_up_replies();
         super::tabs::gtk_tests::terminal_notifications_reach_the_desktop_hook();
         super::tabs::gtk_tests::focusing_a_tab_moves_focus_to_its_terminal();
         super::tabs::gtk_tests::reconnect_does_not_steal_focus();
         super::tabs::gtk_tests::closing_a_tab_focuses_the_next_terminal();
         super::tabs::gtk_tests::the_tab_actions_focus_the_terminal();
+        super::tabs::terminal_actions::gtk_tests::the_search_box_goes_with_its_terminal();
         super::tabs::gtk_tests::sftp_sidebar_follows_the_shell_directory();
         super::tabs::gtk_tests::a_terminal_tab_keeps_the_shell_directory();
         super::tabs::gtk_tests::a_replaced_terminal_no_longer_reports_to_the_tab();

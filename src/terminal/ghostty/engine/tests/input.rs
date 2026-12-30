@@ -4,25 +4,25 @@ use super::*;
 fn keys_follow_terminal_modes() {
     let engine = engine();
     assert_eq!(
-        engine.encode_key(u32::from('a'), 0, u32::from('a'), 0, "a"),
+        engine.encode_key(u32::from('a'), 0, u32::from('a'), 0, 0, "a"),
         b"a"
     );
-    assert_eq!(engine.encode_key(0xff0d, 0, 0, 0, "\r"), b"\r");
+    assert_eq!(engine.encode_key(0xff0d, 0, 0, 0, 0, "\r"), b"\r");
     assert_eq!(
-        engine.encode_key(u32::from('c'), 0, u32::from('c'), ffi::MOD_CTRL, "c"),
+        engine.encode_key(u32::from('c'), 0, u32::from('c'), 0, ffi::MOD_CTRL, "c"),
         b"\x03"
     );
-    assert_eq!(engine.encode_key(0xff52, 0, 0, 0, ""), b"\x1b[A");
+    assert_eq!(engine.encode_key(0xff52, 0, 0, 0, 0, ""), b"\x1b[A");
     // DECCKM (application cursor keys) switches arrows to SS3.
     engine.write(b"\x1b[?1h");
-    assert_eq!(engine.encode_key(0xff52, 0, 0, 0, ""), b"\x1bOA");
+    assert_eq!(engine.encode_key(0xff52, 0, 0, 0, 0, ""), b"\x1bOA");
 }
 
 #[test]
 fn ctrl_chords_work_on_a_non_latin_layout() {
     let engine = engine();
     // Russian layout: the physical C key (keycode 54) types a Cyrillic es.
-    let es = |mods| engine.encode_key(0x06d3, 54, 0x0441, mods, "с");
+    let es = |mods| engine.encode_key(0x06d3, 54, 0x0441, 0, mods, "с");
     assert_eq!(es(ffi::MOD_CTRL), b"\x03");
     assert_eq!(es(0), "с".as_bytes());
     // Ctrl+Alt keeps its escape prefix.
@@ -33,14 +33,36 @@ fn ctrl_chords_work_on_a_non_latin_layout() {
 }
 
 #[test]
+fn a_key_of_another_script_goes_by_the_latin_layout_beside_it() {
+    let engine = engine();
+    // Russian active with Dvorak beside it. The key where a US keyboard has I
+    // types sha, and c on Dvorak.
+    let c = u32::from('c');
+    let sha = engine.encode_key(0x06db, 31, 0x0448, c, ffi::MOD_CTRL, "ш");
+    assert_eq!(sha, b"\x03");
+    // The key where a US keyboard has C types es, and j on Dvorak.
+    let es = |latin| engine.encode_key(0x06d3, 54, 0x0441, latin, ffi::MOD_CTRL, "с");
+    assert_eq!(es(u32::from('j')), b"\n");
+    // With no Latin layout, or one that gives the key a sign the encoder has
+    // no key for, its position tells.
+    assert_eq!(es(0), b"\x03");
+    assert_eq!(es(u32::from('$')), b"\x03");
+    // A Latin layout's own letters stay as they are, whatever stands beside
+    // it.
+    let j = u32::from('j');
+    let o = engine.encode_key(0xf6, 47, 0xf6, j, ffi::MOD_CTRL, "ö");
+    assert_eq!(o, b"\x1b[246;5u");
+}
+
+#[test]
 fn ctrl_chords_go_by_what_a_latin_layout_types() {
     let engine = engine();
     // Dvorak: the key where QWERTY has I types c.
-    let c = engine.encode_key(u32::from('c'), 31, u32::from('c'), ffi::MOD_CTRL, "c");
+    let c = engine.encode_key(u32::from('c'), 31, u32::from('c'), 0, ffi::MOD_CTRL, "c");
     assert_eq!(c, b"\x03");
     // AZERTY: e-acute sits on the US 2, whose Ctrl chord is NUL; the letter
     // stays itself.
-    let e_acute = engine.encode_key(0xe9, 11, 0xe9, ffi::MOD_CTRL, "é");
+    let e_acute = engine.encode_key(0xe9, 11, 0xe9, 0, ffi::MOD_CTRL, "é");
     assert_eq!(e_acute, b"\x1b[233;5u");
 }
 
@@ -49,14 +71,17 @@ fn shift_that_made_the_text_is_not_a_modifier_under_kitty_keys() {
     let engine = engine();
     engine.write(b"\x1b[>1u");
     let shift = ffi::MOD_SHIFT;
-    let capital = |mods| engine.encode_key(u32::from('A'), 38, u32::from('a'), mods, "A");
-    let bang = |mods| engine.encode_key(u32::from('!'), 10, u32::from('1'), mods, "!");
+    let capital = |mods| engine.encode_key(u32::from('A'), 38, u32::from('a'), 0, mods, "A");
+    let bang = |mods| engine.encode_key(u32::from('!'), 10, u32::from('1'), 0, mods, "!");
     assert_eq!(capital(shift), b"A");
     assert_eq!(bang(shift), b"!");
     // With another modifier, and on keys that type nothing, it counts.
     assert_eq!(capital(shift | ffi::MOD_ALT), b"\x1b[97;4u");
     assert_eq!(capital(shift | ffi::MOD_CTRL), b"\x1b[97;6u");
-    assert_eq!(engine.encode_key(0xff0d, 36, 13, shift, ""), b"\x1b[13;2u");
+    assert_eq!(
+        engine.encode_key(0xff0d, 36, 13, 0, shift, ""),
+        b"\x1b[13;2u"
+    );
     // Reporting every key names the unshifted one, Shift and all.
     engine.write(b"\x1b[>9u");
     assert_eq!(capital(shift), b"\x1b[97;2u");
@@ -68,7 +93,7 @@ fn the_keypad_navigates_with_num_lock_off() {
     let engine = engine();
     // KP_Home through KP_Delete, in keysym order.
     let sent: Vec<Vec<u8>> = (0xff95..=0xff9f)
-        .map(|keysym| engine.encode_key(keysym, 0, 0, 0, ""))
+        .map(|keysym| engine.encode_key(keysym, 0, 0, 0, 0, ""))
         .collect();
     let expected: [&[u8]; 11] = [
         b"\x1b[H",  // Home
@@ -86,7 +111,7 @@ fn the_keypad_navigates_with_num_lock_off() {
     assert_eq!(sent, expected);
     // Application cursor keys apply, as on the main keys.
     engine.write(b"\x1b[?1h");
-    assert_eq!(engine.encode_key(0xff97, 0, 0, 0, ""), b"\x1bOA");
+    assert_eq!(engine.encode_key(0xff97, 0, 0, 0, 0, ""), b"\x1bOA");
 }
 
 #[test]

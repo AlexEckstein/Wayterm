@@ -153,6 +153,11 @@ pub(super) async fn finish_connect(
             vte.row_count().max(1) as u32,
             vte.column_count().max(1) as u32,
         ),
+        #[cfg(feature = "backend-ghostty")]
+        None => widget
+            .downcast_ref::<GhosttyView>()
+            .map_or((24, 80), GhosttyView::grid),
+        #[cfg(not(feature = "backend-ghostty"))]
         None => (24, 80),
     };
     // The wait yields: a cancel, a retry or a close may have overtaken us.

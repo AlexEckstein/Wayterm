@@ -176,24 +176,28 @@ fn build_search_popover(
     });
 
     // Plain Enter is the entry's `activate` (it runs before bubble-phase
-    // controllers); the key controller sees Shift+Enter and Escape.
-    let for_activate = search_popover.clone();
+    // controllers); the key controller sees Shift+Enter and Escape. The
+    // handlers are on the box's own entry, so they hold the box weakly.
+    let for_activate = Rc::downgrade(&search_popover);
     entry.connect_activate(move |entry| {
-        if let Some(backend) = for_activate.backend.upgrade() {
+        if let Some(backend) = for_activate.upgrade().and_then(|s| s.backend.upgrade()) {
             search(&*backend, &entry.text(), false);
         }
     });
     let keys = gtk4::EventControllerKey::new();
-    let for_keys = search_popover.clone();
+    let for_keys = Rc::downgrade(&search_popover);
     keys.connect_key_pressed(move |_, key, _, state| {
+        let Some(this) = for_keys.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
         let enter = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter);
         if enter && state.contains(gdk::ModifierType::SHIFT_MASK) {
-            if let Some(backend) = for_keys.backend.upgrade() {
-                search(&*backend, &for_keys.entry.text(), true);
+            if let Some(backend) = this.backend.upgrade() {
+                search(&*backend, &this.entry.text(), true);
             }
             glib::Propagation::Stop
         } else if key == gdk::Key::Escape {
-            for_keys.popover.popdown();
+            this.popover.popdown();
             glib::Propagation::Stop
         } else {
             glib::Propagation::Proceed
@@ -201,6 +205,54 @@ fn build_search_popover(
     });
     entry.add_controller(keys);
 
+    // A terminal widget does not unparent what was added to it from
+    // outside, so take the popover off as the widget goes.
+    let popover = search_popover.popover.clone();
+    anchor.connect_destroy(move |_| popover.unparent());
     set_data(anchor, SEARCH_POPOVER_KEY, search_popover.clone());
     search_popover
+}
+
+/// Widget checks; run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(crate) mod gtk_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::terminal::{BackendKind, create_terminal_for};
+
+    fn pump() {
+        let context = glib::MainContext::default();
+        for _ in 0..100 {
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The search box goes with its terminal: closing a tab that had it
+    /// open frees the widget and the box, on either backend.
+    pub fn the_search_box_goes_with_its_terminal() {
+        for kind in [BackendKind::Vte, BackendKind::Ghostty] {
+            let window = gtk4::Window::new();
+            let terminal = create_terminal_for(kind);
+            let widget = terminal.backend.widget();
+            window.set_child(Some(&widget));
+            window.present();
+            open_search(Arc::clone(&terminal.backend), "search");
+            pump();
+            let search_box = data::<Rc<SearchPopover>>(&widget, SEARCH_POPOVER_KEY)
+                .expect("opened")
+                .popover
+                .downgrade();
+
+            // As a closed tab: out of the window, the backend dropped.
+            let weak = widget.downgrade();
+            window.set_child(None::<&gtk4::Widget>);
+            drop((widget, terminal));
+            pump();
+            assert!(weak.upgrade().is_none(), "{kind:?} widget still alive");
+            assert!(search_box.upgrade().is_none(), "{kind:?} search box left");
+            window.destroy();
+        }
+    }
 }

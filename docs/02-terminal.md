@@ -110,10 +110,18 @@ through an `IdleSender` (`src/backpressure.rs`):
    until the queue is empty — then it ends.
 
 Nothing runs while the channel stays full. A new event always queues
-behind parked ones, so order holds. Nothing is dropped unless the pump is
-gone; then the queue is cleared and the drain stops. Keystrokes take the
-fast path; large pastes exercise the queue. The SFTP sidebar sends its
-commands the same way (doc 07 §Commands).
+behind parked ones, so order holds. When the pump is gone the queue is
+cleared and the drain stops. Keystrokes take the fast path; large pastes
+exercise the queue. The SFTP sidebar sends its commands the same way
+(doc 07 §Commands).
+
+The remote side's output raises events too — replies to its queries,
+bells and notifications — and a remote that asks without reading the
+answers must not grow the queue without end: once 4,096 events wait,
+more of these are dropped (the reply to a query naming many colors is
+13 KB, so that is some 50 MB at worst). Keystrokes, pastes and new sizes
+are never dropped on Ghostty. VTE hands Wayterm its replies and the typed
+input through the one `commit` signal, so there the cap counts for both.
 
 Output flows the other way through a bounded channel drained on the main
 context, so a stalled UI backs up into the transport and, for SSH, into
@@ -170,7 +178,8 @@ paste (from the clipboard), select all, clear, and the two searches.
 Both searches open a popover anchored to the terminal: Enter finds the
 next match, Shift+Enter the previous one, Escape closes. `search` starts
 forwards, `search_scrollback` backwards. The popover holds the backend
-weakly, so a closed tab is not kept alive by it.
+weakly, so a closed tab is not kept alive by it, and it is taken off the
+terminal widget when that widget is destroyed, so it goes too.
 
 ## Color schemes
 
@@ -301,7 +310,9 @@ for a new view and from `set_options` when they change. libghostty-vt's
 default cursor applies only at `CSI 0 q`, so the engine sends one: a cursor
 setting changed by hand takes the cursor from a program that set its own,
 and for that reason only a change to it does. A program's own cursor
-otherwise holds, and a full reset goes back to the default.
+otherwise holds, and a full reset goes back to the default. The engine's
+`CSI 0 q` waits until the program's output is between sequences, so it
+never splits an escape sequence or a UTF-8 character.
 
 To add a setting:
 
@@ -386,20 +397,23 @@ says so (§Backend selection).
   the view's directory hook instead (§Reported directory), a clipboard
   write to the view (§GhosttyBackend, Program clipboard), and a
   notification reaches the tray as `Notification` (doc 03 §Tray,
-  Desktop notifications).
+  Desktop notifications). For BEL the view also rings GTK's
+  `error_bell`, once for a chunk of output, which the desktop's own
+  switch for it silences.
 - **`GhosttyView`.** The GTK4 widget. Each frame snapshots the engine and
   paints it with `GtkSnapshot`: one background rectangle per run of equal
   color, and per run of equal style (bold, italic, strikethrough, faint;
   inverse, the selection and the block cursor swap colors) glyphs that
   Pango picks and shapes but does not place. The cell is the font's "M"
-  rounded up to whole pixels; each glyph goes at its own cell, not where
+  rounded up to whole pixels, measured again when the desktop's text scale
+  or font setup changes; each glyph goes at its own cell, not where
   the font's advances would take it, since those are rarely whole pixels
   and would drift off the grid along a line. A ligature sits at its first
   cell. A cell's whole grapheme cluster — a base with its combining marks,
   a ZWJ sequence, a flag, an emoji with its variation selector — is shaped
   together and sits at that cell; a wide cluster's tail cell adds a blank,
   so the cells after it keep their columns. Strikethrough is a rectangle
-  across the run, on whole pixels. Underlines have runs of their own, of
+  across the run, blank cells included, on whole pixels. Underlines have runs of their own, of
   equal style and color, so a line carries on under text that changes
   color, and they are drawn in the cell's underline color, otherwise the
   text color, fading with faint text and absent under hidden text. Single
@@ -414,8 +428,11 @@ says so (§Backend selection).
   The timer runs only while the view is mapped and text that would change
   shows on screen. A frame paints the whole grid's backgrounds, then its
   text, with images between them (§Kitty graphics). A changed allocation
-       resizes the grid and sends `SizeChange`
-  once per new grid.
+  or cell size resizes the grid, sends `SizeChange` once per new grid,
+  and sends the in-band size report to a program that asked for it (mode
+  2048). A connect requests its PTY with the grid of the view's first
+  allocation (`GhosttyView::grid`), as it reads VTE's row and column
+  counts.
 - **Cursor.** It takes the shape the terminal asks for: block, underline
   or bar, per DECSCUSR, starting from the configured default (§View
   options). The block swaps its cell's colors. The others are
@@ -437,10 +454,13 @@ says so (§Backend selection).
 - **Input.** Keys go to the input method first (§Input methods), then
   through libghostty-vt's key encoder, so cursor-key
   and Kitty keyboard modes apply. The encoder is told which key it was by
-  what the key types, so Latin layouts keep their own letters; a key that
+  what the key types, so Latin layouts keep their own letters. A key that
   types another script (Cyrillic, Greek, Hebrew, …: anything past the
-  Latin blocks) is told by its position, as a US keyboard labels it, so
-  Ctrl chords work there too. Shift that only chose the text is spent on
+  Latin blocks) is told by what the first configured layout with an ASCII
+  sign on it types there (`map_keycode`), so Ctrl chords follow the Latin
+  layout beside it; with no such layout, or a sign the encoder has no key
+  for, by its position, as a US keyboard labels it.
+  Shift that only chose the text is spent on
   it, so under the Kitty protocol a typed capital or symbol stays text;
   where a key is reported as a code, it is what the key types unshifted,
   from the keymap. With Num Lock off the keypad's navigation keys send
@@ -567,6 +587,10 @@ says so (§Backend selection).
   - trailing `.` `,` `;` `:` `!` `?` `'` `*` `(` `[` are left out;
   - what remains has a target: a host name or bracketed IPv6 address, with
     an optional user and numeric port, or for `mailto:` an address.
+  A URL on a line that goes on from above the viewport is none either
+  when only URL characters lie between it and the top left corner: it may
+  be the tail of a longer one.
+
   An OSC 8 link's URI is the program's word: it is not put through
   these rules, only through `may_open`.
 
@@ -688,7 +712,9 @@ deleted, with nothing to track on Wayterm's side.
 - **Animation.** Each paint ticks libghostty-vt's animations before the
   snapshot. A new frame changes the image's generation, so it uploads like
   any new pixels. A one-shot timeout asks for a redraw when the next frame
-  is due; a tab that is not shown draws nothing, so its animations wait.
+  is due, of all the animations on screen, moving earlier when another
+  comes due first; a tab that is not shown draws nothing, so its
+  animations wait.
 
 ### libghostty-vt pin
 
@@ -850,7 +876,10 @@ power, VTE 0.84.1, two runs agreeing within 10%:
   the first match on each. `features()` reports URL detection, but no
   match is registered with the widget, so links are not lit or opened.
   There are no OSC 133 prompt marks either, so prompt scrolling and
-  Ctrl+Shift+O select nothing (§Prompt marks and command output).
+  Ctrl+Shift+O select nothing (§Prompt marks and command output). A
+  program that tracks the mouse without mode 1006 (SGR) gets no mouse
+  reports, because the widget never hands the old encoding to Wayterm.
+  With only a non-Latin layout configured, Ctrl chords type the letter.
 - **Ghostty:** no SIXEL (`features()` says so); no local use of a right
   click or the
   horizontal wheel, which only reach a program tracking the mouse; a
@@ -897,7 +926,9 @@ power, VTE 0.84.1, two runs agreeing within 10%:
   first one, and a host with an underscore is no link. A link cut off by the
   viewport is not detected: scrolled so its tail is below the bottom edge
   it would open the wrong address, and with its scheme above the top edge
-  nothing marks it as a link. A row broken by the program instead of
+  nothing marks it as a link — nor a whole URL further on in the same
+  wrapped line with no space or other break before it, which cannot be told
+  from the tail of a longer one. A row broken by the program instead of
   soft-wrapped ends a link, so one split by a pager or `tmux` pane is only
   its first row.
 - **Ghostty search:** a query is plain text, not a regular expression as

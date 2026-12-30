@@ -71,6 +71,7 @@ typedef struct {
   uint32_t keysym;    /* GDK keyval = X11 keysym */
   uint32_t keycode;   /* the physical key, as X11 numbers it; 0 if unknown */
   uint32_t unshifted; /* codepoint without Shift, 0 if none */
+  uint32_t latin;     /* what a Latin layout types on it, as a keysym; or 0 */
   uint32_t mods;      /* WT_MOD_* */
   const char *utf8;   /* the text the key produces; not NUL-terminated */
   size_t utf8_len;
@@ -144,6 +145,7 @@ typedef struct {
   uint8_t cursor_has_rgb;
   uint8_t cursor_style; /* GhosttyCursorStyle */
   uint8_t cursor_blinking;
+  uint8_t continued; /* the top row goes on from a row above the viewport */
 } WtFrame;
 
 /* One viewport row's run of search highlight, cells [start, end). */
@@ -397,6 +399,20 @@ void wt_ghostty_set_notification(WtGhostty *g, WtNotificationFn notification) {
 
 void wt_ghostty_write(WtGhostty *g, const uint8_t *data, size_t len) {
   ghostty_terminal_vt_write(g->terminal, data, len);
+}
+
+/* Write up to the first byte at which the stream is between sequences,
+ * nothing if it is there already. True then, with `consumed` the bytes
+ * taken; false if all of `data` went in and a sequence is still open. */
+bool wt_ghostty_write_to_ground(WtGhostty *g, const uint8_t *data, size_t len,
+                                size_t *consumed) {
+  GhosttyTerminalWriteStop stop =
+      GHOSTTY_INIT_SIZED(GhosttyTerminalWriteStop);
+  GhosttyResult r = ghostty_terminal_vt_write_until(
+      g->terminal, len ? data : NULL, len, GHOSTTY_TERMINAL_BOUNDARY_GROUND,
+      &stop);
+  *consumed = stop.consumed;
+  return r == GHOSTTY_SUCCESS;
 }
 
 int wt_ghostty_resize(WtGhostty *g, uint16_t cols, uint16_t rows,
@@ -1174,12 +1190,15 @@ static uint32_t us_keysym(uint32_t code) {
 #define WT_PAST_LATIN 0x250
 
 /* The key the press stands for: the one its keysym names, so Latin layouts
- * other than QWERTY keep their letters, and on another script the one at its
- * position, so that Ctrl chords work there too. */
+ * other than QWERTY keep their letters. On another script, the one a Latin
+ * layout configured beside it names, else the one at its position, so that
+ * Ctrl chords work there too. */
 static GhosttyKey physical_key(const WtKey *key) {
   GhosttyKey named = key_from_keysym(key->keysym);
   if (named != GHOSTTY_KEY_UNIDENTIFIED || key->unshifted < WT_PAST_LATIN)
     return named;
+  GhosttyKey latin = key_from_keysym(key->latin);
+  if (latin != GHOSTTY_KEY_UNIDENTIFIED) return latin;
   return key_from_keysym(us_keysym(key->keycode));
 }
 
@@ -1489,6 +1508,7 @@ int wt_ghostty_snapshot(WtGhostty *g, WtFrame *frame, WtCell *cells,
   frame->cursor_y = cursor.viewport_y;
   frame->cursor_style = (uint8_t)cursor.visual_style;
   frame->cursor_blinking = cursor.blinking;
+  frame->continued = 0;
 
   size_t cols = frame->cols;
   if (cap < cols * (size_t)frame->rows) return GHOSTTY_OUT_OF_SPACE;
@@ -1511,8 +1531,14 @@ int wt_ghostty_snapshot(WtGhostty *g, WtFrame *frame, WtCell *cells,
     GhosttyRow row;
     bool row_links = false;
     if (ghostty_render_state_row_get(g->rows, GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
-                                     &row) == GHOSTTY_SUCCESS)
+                                     &row) == GHOSTTY_SUCCESS) {
       ghostty_row_get(row, GHOSTTY_ROW_DATA_HYPERLINK, &row_links);
+      bool continued = false;
+      if (y == 0 &&
+          ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
+                          &continued) == GHOSTTY_SUCCESS)
+        frame->continued = continued;
+    }
     size_t x = 0;
     while (x < cols && ghostty_render_state_row_cells_next(g->cells)) {
       WtCell *cell = &cells[y * cols + x];

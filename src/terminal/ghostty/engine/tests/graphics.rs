@@ -12,7 +12,7 @@ fn kitty(control: &str, payload: &[u8]) -> Vec<u8> {
 /// A terminal that knows its cell size: 8 × 16 pixels.
 fn sized_engine() -> Engine {
     let engine = engine();
-    assert!(engine.resize(20, 5, 8, 16));
+    assert!(engine.resize(20, 5, 8, 16).is_some());
     engine
 }
 
@@ -185,7 +185,7 @@ fn nothing_is_placed_before_the_cell_size_is_known() {
     let engine = engine();
     show(&engine, 1, (8, 16), "");
     assert_eq!(placements(&engine), []);
-    assert!(engine.resize(20, 5, 8, 16));
+    assert!(engine.resize(20, 5, 8, 16).is_some());
     assert_eq!(placements(&engine).len(), 1);
 }
 

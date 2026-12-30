@@ -4,7 +4,8 @@
 //! tokio channels and must never block the main thread. They send through
 //! an [`IdleSender`]: it `try_send`s, parks whatever the channel refuses,
 //! and drains the queue from a main-context future that sleeps in
-//! `reserve()` until the receiver frees a slot.
+//! `reserve()` until the receiver frees a slot. What remote output raises
+//! goes through [`IdleSender::send_capped`], so that queue stays bounded.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -17,8 +18,8 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 /// Items the channel refuses are parked and drained, oldest first, by a
 /// future on the main context that waits for capacity and ends once the
 /// queue is empty; a new item always queues behind the parked ones, so
-/// order holds. Nothing is dropped unless the receiver is gone. Clones
-/// share the queue.
+/// order holds. [`Self::send`] drops nothing unless the receiver is gone.
+/// Clones share the queue.
 pub struct IdleSender<T> {
     tx: mpsc::Sender<T>,
     parked: Rc<RefCell<VecDeque<T>>>,
@@ -75,6 +76,14 @@ impl<T: 'static> IdleSender<T> {
                 }
                 true
             }
+        }
+    }
+
+    /// [`Self::send`] for an item that may be lost: with `cap` items
+    /// already parked it is dropped.
+    pub fn send_capped(&self, item: T, cap: usize) {
+        if self.parked.borrow().len() < cap {
+            self.send(item);
         }
     }
 

@@ -126,6 +126,8 @@ pub struct WtFrame {
     /// Non-zero when the terminal asks for a blinking cursor (mode 12 or
     /// a DECSCUSR blink variant).
     pub cursor_blinking: u8,
+    /// Non-zero when the top row goes on from a row above the viewport.
+    pub continued: u8,
 }
 
 /// One viewport row's run of search highlight: cells `start..end`.
@@ -187,6 +189,7 @@ pub struct WtKey {
     pub keycode: u32,
     /// The keysym's codepoint without Shift; 0 if none.
     pub unshifted: u32,
+    pub latin: u32,
     /// `MOD_*` bits.
     pub mods: u32,
     /// The text the key produces, UTF-8, not NUL-terminated.
@@ -233,6 +236,15 @@ unsafe extern "C" {
     );
     pub fn wt_ghostty_set_notification(g: *mut WtGhostty, notification: Option<NotificationFn>);
     pub fn wt_ghostty_write(g: *mut WtGhostty, data: *const u8, len: usize);
+    /// Writes up to the first byte at which the stream is between
+    /// sequences, nothing if it already is; `false` if `data` ran out
+    /// first. `consumed` is set to the bytes taken.
+    pub fn wt_ghostty_write_to_ground(
+        g: *mut WtGhostty,
+        data: *const u8,
+        len: usize,
+        consumed: *mut usize,
+    ) -> bool;
     pub fn wt_ghostty_resize(
         g: *mut WtGhostty,
         cols: u16,
