@@ -500,7 +500,8 @@ enum Dial {
 /// Resolve the password, then handshake and start the engine. Blocks on the
 /// prompt, so it runs on the blocking pool inside the runtime. The tab can be
 /// closed or retried at any point of that: once `attempt` is cancelled, no
-/// prompt is raised, no connection opened and no engine started.
+/// prompt is raised, no connection opened and no engine started, and a
+/// handshake under way is dropped with its socket.
 fn dial(creds: &CredentialManager, attempt: &CancellationToken, host: &str, port: u16) -> Dial {
     let saved = creds.lookup_saved("vnc_password").map(|saved| saved.secret);
     if attempt.is_cancelled() {
@@ -510,15 +511,16 @@ fn dial(creds: &CredentialManager, attempt: &CancellationToken, host: &str, port
     let Some(password) = password.filter(|_| !attempt.is_cancelled()) else {
         return Dial::Cancelled;
     };
-    let connected = tokio::runtime::Handle::current().block_on(async {
-        VncSession::connect(host, port, Some(password))
-            .await
-            .map(|session| (!attempt.is_cancelled()).then(|| session.spawn()))
-    });
+    let connected =
+        tokio::runtime::Handle::current().block_on(attempt.run_until_cancelled(async {
+            VncSession::connect(host, port, Some(password))
+                .await
+                .map(|session| (!attempt.is_cancelled()).then(|| session.spawn()))
+        }));
     match connected {
-        Ok(Some(engine)) => Dial::Ready(engine),
-        Ok(None) => Dial::Cancelled,
-        Err(err) => Dial::Failed(err.to_string()),
+        Some(Ok(Some(engine))) => Dial::Ready(engine),
+        Some(Ok(None)) | None => Dial::Cancelled,
+        Some(Err(err)) => Dial::Failed(err.to_string()),
     }
 }
 
@@ -647,13 +649,16 @@ mod vnc_mock;
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
+    use tokio::io::AsyncReadExt;
     use tokio::net::{TcpListener, TcpStream};
     use zeroize::Zeroizing;
 
     use super::vnc_mock::{MockConfig, MockServer};
     use super::*;
     use crate::transport::credentials::PromptSource;
+    use crate::vnc::client::HANDSHAKE_TIMEOUT;
 
     /// A runtime, entered as the blocking pool's threads are, and a server.
     fn server() -> (tokio::runtime::Runtime, MockServer) {
@@ -721,6 +726,35 @@ mod tests {
 
         let result = dial(&prompting(|| {}), &attempt, "127.0.0.1", port);
         assert!(matches!(result, Dial::Cancelled), "started an engine");
+    }
+
+    #[test]
+    fn cancelling_an_attempt_closes_a_handshake_under_way() {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _entered = runtime.enter();
+        let attempt = CancellationToken::new();
+        let closed = attempt.clone();
+        // A server that accepts and never answers.
+        let listener = runtime
+            .block_on(TcpListener::bind("127.0.0.1:0"))
+            .expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let silent = runtime.spawn(async move {
+            let (mut client, _) = listener.accept().await.expect("accept");
+            closed.cancel();
+            client.read_to_end(&mut Vec::new()).await
+        });
+
+        let started = Instant::now();
+        let result = dial(&prompting(|| {}), &attempt, "127.0.0.1", port);
+        let took = started.elapsed();
+        assert!(took < HANDSHAKE_TIMEOUT / 3, "took {took:?}");
+        assert!(matches!(result, Dial::Cancelled));
+        runtime
+            .block_on(async { tokio::time::timeout(HANDSHAKE_TIMEOUT / 3, silent).await })
+            .expect("the connection is still open")
+            .expect("server task")
+            .expect("read");
     }
 }
 
