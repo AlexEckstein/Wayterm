@@ -699,7 +699,9 @@ deleted, with nothing to track on Wayterm's side.
 - **Animation.** Each paint ticks libghostty-vt's animations before the
   snapshot. A new frame changes the image's generation, so it uploads like
   any new pixels. A one-shot timeout asks for a redraw when the next frame
-  is due; a tab that is not shown draws nothing, so its animations wait.
+  is due, of all the animations on screen, moving earlier when another
+  comes due first; a tab that is not shown draws nothing, so its
+  animations wait.
 
 ### libghostty-vt pin
 

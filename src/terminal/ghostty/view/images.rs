@@ -1,6 +1,6 @@
 //! Kitty images: their textures and where they go.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -16,19 +16,27 @@ const MIN_ANIMATION_DELAY: u64 = 8;
 impl GhosttyView {
     /// Redraw in `delay_ms`, for an animation's next frame. It asks for one
     /// frame, which asks for the next: a view off screen draws none, so
-    /// its animations wait until it shows again.
+    /// its animations wait until it shows again. One redraw waits at a
+    /// time, for the frame due first.
     pub(super) fn redraw_after(&self, delay_ms: u64) {
-        if self.imp().animating.replace(true) {
-            return;
+        let delay = Duration::from_millis(delay_ms.max(MIN_ANIMATION_DELAY));
+        let due = Instant::now() + delay;
+        if let Some((pending, at)) = self.imp().animation.take() {
+            if at <= due {
+                self.imp().animation.set(Some((pending, at)));
+                return;
+            }
+            pending.remove();
         }
         let view = self.downgrade();
-        let delay = Duration::from_millis(delay_ms.max(MIN_ANIMATION_DELAY));
-        glib::timeout_add_local_once(delay, move || {
+        let source = glib::timeout_add_local_once(delay, move || {
             if let Some(view) = view.upgrade() {
-                view.imp().animating.set(false);
+                // It has run: its id must not be removed.
+                view.imp().animation.take();
                 view.queue_draw();
             }
         });
+        self.imp().animation.set(Some((source, due)));
     }
 
     /// Hold the textures this frame draws and no others: an image's pixels

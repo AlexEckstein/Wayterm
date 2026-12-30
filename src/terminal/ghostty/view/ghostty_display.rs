@@ -1642,6 +1642,33 @@ fn kitty_images(backend: &GhosttyBackend, view: &GhosttyView) {
         }
     }
     assert!(frames.len() >= 3, "{frames:?}");
+
+    // A redraw waiting for a slow animation does not hold up a fast one.
+    fresh();
+    let animate = |id: u32, gap_ms: u32| {
+        frame(&format!("a=T,i={id}"), [255, 0, 0]);
+        frame(&format!("a=f,i={id},z={gap_ms}"), [0, 255, 0]);
+        backend.write(format!("\x1b_Ga=a,i={id},r=1,z={gap_ms},q=2\x1b\\").as_bytes());
+        backend.write(format!("\x1b_Ga=a,i={id},s=3,q=2\x1b\\").as_bytes());
+    };
+    // The frames of image `id` drawn while the main loop runs.
+    let drawn = |id: u32, ms: u64| {
+        let mut frames = std::collections::HashSet::new();
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(ms) {
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(2));
+            let shown = view.imp().frame.borrow();
+            let of_id = shown.placements.iter().filter(|p| p.image_id == id);
+            frames.extend(of_id.map(|p| p.generation));
+        }
+        frames
+    };
+    animate(12, 10_000);
+    assert_eq!(drawn(12, 100).len(), 1);
+    animate(13, 40);
+    let fast = drawn(13, 500);
+    assert!(fast.len() >= 2, "{fast:?}");
     backend.reset();
 }
 

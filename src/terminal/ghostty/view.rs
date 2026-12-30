@@ -19,6 +19,7 @@ mod text;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -69,8 +70,9 @@ mod imp {
         pub(super) motion_cell: Cell<Option<(u16, u16)>>,
         /// The images the last frame drew, by ID and pixel generation.
         pub(super) textures: RefCell<HashMap<(u32, u64), gdk::Texture>>,
-        /// A redraw for an animation's next frame is on its way.
-        pub(super) animating: Cell<bool>,
+        /// The redraw on its way for an animation's next frame, and when
+        /// it is due.
+        pub(super) animation: Cell<Option<(glib::SourceId, Instant)>>,
         /// The modifiers of the last pointer motion; `None` while the
         /// pointer is outside the widget.
         pub(super) hover: Cell<Option<gdk::ModifierType>>,
