@@ -34,7 +34,14 @@ chunk is also timestamped into a `Recorder`:
 - mouse and focus reports are skipped — VTE and Ghostty send them through
   the same channel once an application enables them (tmux, vim, htop),
   each as a chunk of its own: `CSI I`/`CSI O`, and X10, SGR and urxvt
-  mouse encodings.
+  mouse encodings;
+- replies to queries are skipped too: a program that asks the terminal
+  about itself (vim, fzf and tmux do) is answered through the same
+  channel, one chunk per answer. These are the `CSI` reports (device
+  attributes, status and cursor position, modes, window sizes, keyboard
+  flags and the like) and complete DCS, OSC and APC strings. Only a chunk
+  that is one such reply and nothing else is skipped, so typed or pasted
+  text that contains one is recorded.
 
 The relay sees whatever the backend sends, so recording needs nothing
 from the backend: pastes are recorded as one step, and a macro played
@@ -99,23 +106,28 @@ error, never literal text, so a typo cannot reach the remote shell.
 A modal window: the name, then one row per step — its number, the pause
 in milliseconds, the keys in the notation, and buttons to insert a step
 below, move up, move down, and delete — with Add Step, a summary
-(`9 steps · 2.1 s`), and a notation reminder. A row whose keys do not
-parse is marked, the first error is shown, and Save stays disabled until
-it parses and the name is not blank. It opens after every recording
-(titled New Macro, named `Macro N`, the lowest free number) and from the
-panel's Edit. `Draft` is its display-free model.
+(`9 steps · 2.1 s`), and a notation reminder. The pause spins ignore the
+mouse wheel, so scrolling over one moves the list rather than the value.
+A row whose keys do not parse is marked, the first error is shown, and
+Save stays disabled until it parses and the name is not blank. It opens
+after every recording (titled New Macro, named `Macro N`, the lowest free
+number) and from the panel's Edit. When the store cannot save the macro,
+the editor opens on it again with the reason, so only Cancel discards it.
+`Draft` is its display-free model.
 
 ## Panel
 
-The side dock's Macros panel (doc 01 §Side dock): Record at the top, the macros by
-name (case-insensitive) with each one's summary, and Play, Edit and
-Delete for the selected one. Record arms the current tab's tap and moves
-focus to its terminal; it becomes Stop, and stopping opens the editor
-(nothing recorded → a note instead). Play becomes Stop while playing;
-double-click or Enter on a macro plays it. On a tab without a terminal
-— Home, RDP, VNC, a tab not yet connected — Record and Play explain
-instead of acting. Buttons never take keyboard focus, so it stays in the
-terminal being recorded or played into.
+The side dock's Macros panel (doc 01 §Side dock): Record at the top, the
+macros by name (case-insensitive) with each one's summary, and Play, Edit
+and Delete for the selected one. Record arms the current tab's tap and
+moves focus to its terminal; it becomes Stop, and stopping opens the
+editor (nothing recorded → a note instead). Play becomes Stop while
+playing; double-click or Enter on a macro plays it. Playing moves focus to
+the terminal too, so Enter or Space answers what the macro ran rather than
+playing it again. On a tab without a terminal — Home, RDP, VNC, a tab not
+yet connected — Record and Play explain instead of acting. Buttons never
+take keyboard focus, so it stays in the terminal being recorded or played
+into.
 
 ## Storage
 
@@ -148,6 +160,8 @@ logged, and the database is readable by its owner only (doc 09
   and macros are not part of the session import/export (doc 10).
 - Steps are bytes, so a macro replays the bytes as recorded even if the
   terminal's keyboard mode has changed since (§Bytes, not keys).
+- A cursor position reply from row 1, columns 2 to 8, is recorded: it
+  reads like F3 with Shift, Alt or Ctrl.
 - Dragged narrower than the panel needs, the Macros panel
   is cut off on the left (doc 01 §Side dock).
 

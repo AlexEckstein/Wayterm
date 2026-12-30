@@ -15,9 +15,11 @@ use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 use thiserror::Error;
 
-use crate::hotkeys::{Action, ActionContext, ConflictPolicy, HotkeyEngine, KeyChord, RebindError};
+use crate::hotkeys::{
+    Action, ActionContext, ConflictPolicy, HotkeyEngine, KeyChord, RebindError, ui_key_is_bindable,
+};
 use crate::store::SessionStore;
-use crate::ui::widgets::{confirm, set_margins};
+use crate::ui::widgets::{confirm, set_margins, window_of};
 
 // ---------------------------------------------------------------------------
 // Display-free data layer
@@ -94,12 +96,22 @@ impl SettingsView {
         chord.to_ui_key()
     }
 
+    /// The chord to bind for a captured one, or why it cannot be bound.
+    pub fn chord_to_bind(chord: KeyChord) -> Result<String, String> {
+        match Self::capture_label(chord) {
+            Some(key) if ui_key_is_bindable(&key) => Ok(key),
+            Some(key) => Err(format!("{key} cannot be used as a shortcut.")),
+            None => Err("That key cannot be used as a shortcut.".to_string()),
+        }
+    }
+
     /// Escape cancels capture.
     pub fn is_cancel_key(key: gdk::Key) -> bool {
         key == gdk::Key::Escape
     }
 
-    /// A bare modifier or lock key: capture keeps waiting for the chord.
+    /// A bare modifier, lock, level or layout switch, or Compose key:
+    /// capture keeps waiting for the chord.
     pub fn is_modifier_only(key: gdk::Key) -> bool {
         matches!(
             key,
@@ -117,6 +129,12 @@ impl SettingsView {
                 | gdk::Key::Hyper_R
                 | gdk::Key::Caps_Lock
                 | gdk::Key::Num_Lock
+                | gdk::Key::ISO_Level3_Shift
+                | gdk::Key::ISO_Level5_Shift
+                | gdk::Key::Mode_switch
+                | gdk::Key::ISO_Next_Group
+                | gdk::Key::ISO_Prev_Group
+                | gdk::Key::Multi_key
         )
     }
 
@@ -158,15 +176,17 @@ impl SettingsView {
         Ok(displaced)
     }
 
-    /// Reset to the compiled-in binding and save.
+    /// Reset to the compiled-in binding under `policy` and save; returns
+    /// the displaced ids. Nothing is saved if the reset fails.
     pub fn reset_action(
         engine: &mut HotkeyEngine,
         store: &SessionStore,
         action_id: &str,
-    ) -> Result<(), SettingsError> {
-        engine.reset_to_default(action_id)?;
+        policy: ConflictPolicy,
+    ) -> Result<Vec<String>, SettingsError> {
+        let displaced = engine.reset_to_default_with(action_id, policy)?;
         engine.save_to_db(store)?;
-        Ok(())
+        Ok(displaced)
     }
 }
 
@@ -246,10 +266,13 @@ fn build_row(
     {
         let action_id = row.id.clone();
         let display_name = row.display_name.clone();
-        let list_box = list_box.clone();
+        // Weak: the button sits in the list its handler works on.
+        let list_box = list_box.downgrade();
         let state = Rc::clone(state);
         capture_button.connect_clicked(move |_| {
-            open_capture_dialog(&action_id, &display_name, &list_box, &state);
+            if let Some(list_box) = list_box.upgrade() {
+                open_capture_dialog(&action_id, &display_name, &list_box, &state);
+            }
         });
     }
 
@@ -258,16 +281,23 @@ fn build_row(
     reset_button.set_tooltip_text(Some("Reset to default"));
     {
         let action_id = row.id.clone();
-        let list_box = list_box.clone();
+        let default_key = row.default_key.clone();
+        let list_box = list_box.downgrade();
         let state = Rc::clone(state);
         reset_button.connect_clicked(move |_| {
-            if let Err(err) =
-                SettingsView::reset_action(&mut state.engine.borrow_mut(), &state.store, &action_id)
-            {
-                tracing::warn!(action = %action_id, error = %err, "failed to reset hotkey");
+            let Some(list_box) = list_box.upgrade() else {
                 return;
-            }
-            refresh_list(&list_box, &state);
+            };
+            let reset_id = action_id.clone();
+            apply_asking(
+                &action_id,
+                &default_key,
+                &list_box,
+                &state,
+                move |engine, store, policy| {
+                    SettingsView::reset_action(engine, store, &reset_id, policy)
+                },
+            );
         });
     }
 
@@ -303,37 +333,51 @@ fn open_capture_dialog(
         .and_then(|root| root.downcast::<gtk4::Window>().ok())
     {
         dialog.set_transient_for(Some(&parent));
+        dialog.set_destroy_with_parent(true);
     }
 
     let prompt = gtk4::Label::new(Some(&format!(
         "Press the new shortcut for '{display_name}'.\nEsc cancels."
     )));
+    prompt.set_wrap(true);
     set_margins(&prompt, 18);
     dialog.set_child(Some(&prompt));
 
     let key_controller = gtk4::EventControllerKey::new();
     key_controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
     {
-        let dialog = dialog.clone();
+        // Weak: the dialog holds this handler, and the list must not
+        // outlive its window.
+        let dialog = dialog.downgrade();
         let action_id = action_id.to_string();
-        let list_box = list_box.clone();
+        let list_box = list_box.downgrade();
         let state = Rc::clone(state);
-        key_controller.connect_key_pressed(move |_controller, key, _keycode, modifier_state| {
+        key_controller.connect_key_pressed(move |controller, key, _keycode, modifier_state| {
+            let (Some(dialog), Some(list_box)) = (dialog.upgrade(), list_box.upgrade()) else {
+                return glib::Propagation::Proceed;
+            };
             if SettingsView::is_cancel_key(key) {
                 dialog.close();
                 return glib::Propagation::Stop;
             }
-            if SettingsView::is_modifier_only(key) {
+            // The event knows what the layout makes a modifier, so a key
+            // nobody listed is caught too.
+            let layout_modifier = controller
+                .current_event()
+                .and_then(|event| event.downcast::<gdk::KeyEvent>().ok())
+                .is_some_and(|event| event.is_modifier());
+            if layout_modifier || SettingsView::is_modifier_only(key) {
                 // Still waiting for the non-modifier half of the chord.
                 return glib::Propagation::Stop;
             }
-            let chord = KeyChord::new(key, modifier_state);
-            let Some(new_key) = SettingsView::capture_label(chord) else {
-                tracing::info!("captured a key GDK cannot name; ignoring it");
-                return glib::Propagation::Stop;
-            };
-            dialog.close();
-            handle_captured_key(&action_id, &new_key, &list_box, &state);
+            match SettingsView::chord_to_bind(KeyChord::new(key, modifier_state)) {
+                Ok(new_key) => {
+                    dialog.close();
+                    handle_captured_key(&action_id, &new_key, &list_box, &state);
+                }
+                // The window stays, for another chord or Escape.
+                Err(why) => prompt.set_text(&format!("{why}\nPress another one. Esc cancels.")),
+            }
             glib::Propagation::Stop
         });
     }
@@ -348,51 +392,372 @@ fn handle_captured_key(
     list_box: &gtk4::ListBox,
     state: &Rc<SettingsState>,
 ) {
+    let (id, key) = (action_id.to_string(), new_key.to_string());
+    apply_asking(
+        action_id,
+        new_key,
+        list_box,
+        state,
+        move |engine, store, policy| SettingsView::apply_rebind(engine, store, &id, &key, policy),
+    );
+}
+
+/// Give `action_id` the chord `new_key` through `apply` (a captured one, or
+/// its default on Reset), asking "Override?" first if it is taken.
+fn apply_asking(
+    action_id: &str,
+    new_key: &str,
+    list_box: &gtk4::ListBox,
+    state: &Rc<SettingsState>,
+    apply: impl FnOnce(
+        &mut HotkeyEngine,
+        &SessionStore,
+        ConflictPolicy,
+    ) -> Result<Vec<String>, SettingsError>
+    + 'static,
+) {
     let losers = SettingsView::conflicts(&state.engine.borrow(), action_id, new_key);
-    if losers.is_empty() {
-        if let Err(err) = SettingsView::apply_rebind(
-            &mut state.engine.borrow_mut(),
-            &state.store,
-            action_id,
-            new_key,
-            ConflictPolicy::Reject,
-        ) {
+    let parent = window_of(list_box);
+    let prompt = SettingsView::override_prompt(new_key, &losers);
+
+    let (action_id, new_key) = (action_id.to_string(), new_key.to_string());
+    let (list_box, state) = (list_box.clone(), Rc::clone(state));
+    let run = move |policy| {
+        // Bound first: a `match` on the call would hold the engine
+        // borrowed through its arms, and the refresh reads it.
+        let result = apply(&mut state.engine.borrow_mut(), &state.store, policy);
+        // Also after a failure: a chord that could not be saved is in
+        // effect all the same.
+        refresh_list(&list_box, &state);
+        if let Err(err) = result {
             tracing::warn!(
                 action = %action_id,
                 chord = %new_key,
                 error = %err,
-                "failed to rebind hotkey"
+                "failed to change a hotkey"
             );
-            return;
+            report_failure(window_of(&list_box).as_ref(), &err);
         }
-        refresh_list(list_box, state);
+    };
+    if losers.is_empty() {
+        run(ConflictPolicy::Reject);
         return;
     }
-
-    let (action_id, new_key) = (action_id.to_string(), new_key.to_string());
-    let (list_box, state) = (list_box.clone(), Rc::clone(state));
-    let parent = list_box
-        .root()
-        .and_then(|root| root.downcast::<gtk4::Window>().ok());
     confirm(
         parent.as_ref(),
-        &SettingsView::override_prompt(&new_key, &losers),
+        &prompt,
         "The other action will be left without a shortcut.",
         "Override",
-        move || match SettingsView::apply_rebind(
-            &mut state.engine.borrow_mut(),
-            &state.store,
-            &action_id,
-            &new_key,
-            ConflictPolicy::Override,
-        ) {
-            Ok(_) => refresh_list(&list_box, &state),
-            Err(err) => tracing::warn!(
-                action = %action_id,
-                chord = %new_key,
-                error = %err,
-                "failed to override hotkey"
-            ),
-        },
+        move || run(ConflictPolicy::Override),
     );
+}
+
+/// Tell the user that a change did not go through.
+fn report_failure(parent: Option<&gtk4::Window>, err: &SettingsError) {
+    let (message, detail) = match err {
+        SettingsError::Db(err) => (
+            "The shortcut could not be saved",
+            format!("It is in effect now, but may be gone after a restart: {err}"),
+        ),
+        SettingsError::Rebind(err) => ("The shortcut could not be changed", err.to_string()),
+    };
+    gtk4::AlertDialog::builder()
+        .message(message)
+        .detail(detail)
+        .modal(true)
+        .build()
+        .show(parent);
+}
+
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(in crate::ui) mod gtk_tests {
+    use gtk4::glib::translate::IntoGlib;
+
+    use super::*;
+    use crate::ui::gtk_tests::FatalWarnings;
+    use crate::ui::settings::gtk_tests::{descendants, wait_for};
+
+    /// The page in a window, over a fresh engine.
+    struct Shown {
+        window: gtk4::Window,
+        engine: Rc<RefCell<HotkeyEngine>>,
+        store: Rc<SessionStore>,
+    }
+
+    impl Shown {
+        fn new(store: SessionStore) -> Self {
+            let engine = Rc::new(RefCell::new(HotkeyEngine::new()));
+            let store = Rc::new(store);
+            let window = gtk4::Window::new();
+            window.set_child(Some(&page(engine.clone(), store.clone())));
+            window.present();
+            Self {
+                window,
+                engine,
+                store,
+            }
+        }
+
+        /// The row of the action called `name`.
+        fn row(&self, name: &str) -> gtk4::ListBoxRow {
+            let mut rows: Vec<gtk4::ListBoxRow> = Vec::new();
+            descendants(self.window.upcast_ref(), &mut rows);
+            rows.into_iter()
+                .find(|row| labels(row.upcast_ref()).first().map(String::as_str) == Some(name))
+                .unwrap_or_else(|| panic!("no row for {name}"))
+        }
+
+        /// The key column of `name`'s row.
+        fn key_text(&self, name: &str) -> String {
+            labels(self.row(name).upcast_ref())[1].clone()
+        }
+
+        fn click(&self, name: &str, button: &str) {
+            click(self.row(name).upcast_ref(), button);
+        }
+
+        /// The dialog open over the window.
+        fn dialog(&self) -> gtk4::Window {
+            let find = || {
+                gtk4::Window::list_toplevels()
+                    .into_iter()
+                    .filter_map(|toplevel| toplevel.downcast::<gtk4::Window>().ok())
+                    .find(|toplevel| {
+                        toplevel.is_visible()
+                            && toplevel.transient_for().as_ref() == Some(&self.window)
+                    })
+            };
+            wait_for(|| find().is_some());
+            find().unwrap()
+        }
+
+        /// Press "Capture" on `name`'s row, then the chord.
+        fn capture(&self, name: &str, key: gdk::Key, modifiers: gdk::ModifierType) {
+            self.click(name, "Capture");
+            press(&self.dialog(), key, modifiers);
+        }
+    }
+
+    fn labels(widget: &gtk4::Widget) -> Vec<String> {
+        let mut found: Vec<gtk4::Label> = Vec::new();
+        descendants(widget, &mut found);
+        found.iter().map(|label| label.text().to_string()).collect()
+    }
+
+    fn click(widget: &gtk4::Widget, label: &str) {
+        let mut buttons: Vec<gtk4::Button> = Vec::new();
+        descendants(widget, &mut buttons);
+        buttons
+            .iter()
+            .find(|button| button.label().as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("no button {label}"))
+            .emit_clicked();
+    }
+
+    /// Give a key press to the handlers on `window` until one takes it.
+    fn press(window: &gtk4::Window, key: gdk::Key, modifiers: gdk::ModifierType) {
+        press_keyval(window, key.into_glib(), modifiers);
+    }
+
+    fn press_keyval(window: &gtk4::Window, keyval: u32, modifiers: gdk::ModifierType) {
+        let taken = window
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .flatten()
+            .filter_map(|c| c.downcast::<gtk4::EventControllerKey>().ok())
+            .any(|handler| handler.emit_by_name("key-pressed", &[&keyval, &0_u32, &modifiers]));
+        assert!(taken, "nothing took keyval {keyval:#x}");
+    }
+
+    fn ctrl_shift() -> gdk::ModifierType {
+        gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK
+    }
+
+    /// Answering "Override" moves the chord and leaves the loser without
+    /// one, in the list and in the store.
+    pub(in crate::ui) fn override_moves_the_chord_to_the_captured_action() {
+        let _fatal = FatalWarnings::new();
+        let shown = Shown::new(SessionStore::in_memory().unwrap());
+
+        shown.capture("Copy Selection", gdk::Key::V, ctrl_shift());
+        click(shown.dialog().upcast_ref(), "Override");
+
+        wait_for(|| shown.key_text("Paste") == "(unbound)");
+        assert_eq!(shown.key_text("Copy Selection"), "Ctrl+Shift+V");
+        assert!(!shown.engine.borrow().action("paste").unwrap().enabled);
+        assert_eq!(shown.store.load_custom_hotkeys().unwrap().len(), 2);
+        shown.window.destroy();
+    }
+
+    /// Reset asks before it takes back a default another action holds.
+    pub(in crate::ui) fn reset_asks_before_taking_a_default_back() {
+        let _fatal = FatalWarnings::new();
+        let shown = Shown::new(SessionStore::in_memory().unwrap());
+        shown.capture("Copy Selection", gdk::Key::T, ctrl_shift());
+        click(shown.dialog().upcast_ref(), "Override");
+        wait_for(|| shown.key_text("New Tab") == "(unbound)");
+
+        shown.click("New Tab", "Reset");
+        let question = "Ctrl+Shift+T is already bound to 'Copy Selection'. Override?";
+        let dialog = shown.dialog();
+        assert!(labels(dialog.upcast_ref()).iter().any(|t| t == question));
+        assert_eq!(shown.key_text("New Tab"), "(unbound)", "not yet");
+
+        click(dialog.upcast_ref(), "Override");
+        wait_for(|| shown.key_text("New Tab") == "Ctrl+Shift+T");
+        assert_eq!(shown.key_text("Copy Selection"), "(unbound)");
+        shown.window.destroy();
+    }
+
+    /// Closing the window frees the page: no handler holds on to the list,
+    /// also not one of a capture window that has come and gone.
+    pub(in crate::ui) fn closing_the_window_frees_the_page() {
+        let _fatal = FatalWarnings::new();
+        let shown = Shown::new(SessionStore::in_memory().unwrap());
+        let mut lists: Vec<gtk4::ListBox> = Vec::new();
+        descendants(shown.window.upcast_ref(), &mut lists);
+        let list = lists.remove(0).downgrade();
+        shown.click("Copy Selection", "Capture");
+        press(
+            &shown.dialog(),
+            gdk::Key::Escape,
+            gdk::ModifierType::empty(),
+        );
+
+        shown.window.destroy();
+        drop(shown);
+        wait_for(|| list.upgrade().is_none());
+    }
+
+    /// A key that cannot be bound is refused in the capture window, which
+    /// says why and waits for another one.
+    pub(in crate::ui) fn capture_says_why_a_key_cannot_be_used() {
+        let _fatal = FatalWarnings::new();
+        let shown = Shown::new(SessionStore::in_memory().unwrap());
+        shown.click("Copy Selection", "Capture");
+        let dialog = shown.dialog();
+
+        // The keysym of a character, which GDK names "U+263A"; and none.
+        for (keyval, refusal) in [
+            (0x0100_263A, "U+263A cannot be used as a shortcut."),
+            (0, "That key cannot be used as a shortcut."),
+        ] {
+            press_keyval(&dialog, keyval, gdk::ModifierType::empty());
+            assert!(dialog.is_visible(), "still waiting");
+            let said = labels(dialog.upcast_ref()).join(" ");
+            assert!(said.starts_with(refusal), "{said}");
+        }
+
+        press(&dialog, gdk::Key::F9, ctrl_shift());
+        wait_for(|| shown.key_text("Copy Selection") == "Ctrl+Shift+F9");
+        assert!(!dialog.is_visible());
+        shown.window.destroy();
+    }
+
+    /// A chord that cannot be saved is reported; the list shows it, as it
+    /// is in effect all the same.
+    pub(in crate::ui) fn a_failed_save_is_reported() {
+        let _fatal = FatalWarnings::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let shown = Shown::new(SessionStore::open(&path).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON hotkeys \
+                 BEGIN SELECT RAISE(ABORT, 'no room left'); END;",
+            )
+            .unwrap();
+
+        shown.capture("Copy Selection", gdk::Key::F9, ctrl_shift());
+
+        let alert = shown.dialog();
+        let said = labels(alert.upcast_ref()).join(" ");
+        assert!(said.contains("The shortcut could not be saved"), "{said}");
+        assert!(said.contains("no room left"), "{said}");
+        assert_eq!(shown.key_text("Copy Selection"), "Ctrl+Shift+F9");
+        alert.destroy();
+        shown.window.destroy();
+    }
+
+    /// A key the layout makes a modifier, though capture's list does not
+    /// name it: its key event says so, and capture keeps waiting.
+    pub(in crate::ui) fn capture_waits_past_a_modifier_of_the_layout() {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            ConnectionExt, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MappingStatus,
+        };
+        use x11rb::protocol::xtest::ConnectionExt as _;
+
+        let _fatal = FatalWarnings::new();
+        let (conn, screen) = x11rb::connect(None).expect("x11rb connect under xvfb");
+        let root = conn.setup().roots[screen].root;
+        let (first, last) = (conn.setup().min_keycode, conn.setup().max_keycode);
+        let mapping = conn.get_keyboard_mapping(first, last - first + 1);
+        let mapping = mapping.unwrap().reply().unwrap();
+        let width = mapping.keysyms_per_keycode;
+        let mut spare = mapping
+            .keysyms
+            .chunks(usize::from(width))
+            .zip(first..=last)
+            .filter(|(syms, _)| syms.iter().all(|sym| *sym == 0))
+            .map(|(_, code)| code);
+        let (modifier, plain) = (spare.next().unwrap(), spare.next().unwrap());
+        let map = |code, keysym| {
+            let mut syms = vec![0; usize::from(width)];
+            syms[0] = keysym;
+            let cookie = conn.change_keyboard_mapping(1, code, width, &syms);
+            cookie.unwrap().check().unwrap();
+        };
+        let set_modifiers = |codes: &[u8]| {
+            let cookie = conn.set_modifier_mapping(codes).unwrap();
+            assert_eq!(cookie.reply().unwrap().status, MappingStatus::SUCCESS);
+        };
+        // F13 goes into Mod3, the sixth of the eight modifiers; F14 stays
+        // an ordinary key.
+        map(modifier, gdk::Key::F13.into_glib());
+        map(plain, gdk::Key::F14.into_glib());
+        let before = conn.get_modifier_mapping().unwrap().reply().unwrap();
+        let mut codes = before.keycodes.clone();
+        let each = codes.len() / 8;
+        let free = codes[5 * each..6 * each]
+            .iter_mut()
+            .find(|code| **code == 0);
+        *free.expect("room in Mod3") = modifier;
+        set_modifiers(&codes);
+        // Until GTK has seen what our requests did.
+        let display = gdk::Display::default().unwrap();
+        let settle = || {
+            conn.get_input_focus().unwrap().reply().unwrap();
+            display.sync();
+            while glib::MainContext::default().iteration(false) {}
+        };
+
+        let shown = Shown::new(SessionStore::in_memory().unwrap());
+        shown.click("Copy Selection", "Capture");
+        let dialog = shown.dialog();
+        settle();
+        let surface = dialog.surface().unwrap();
+        let surface = surface.downcast::<gdk4_x11::X11Surface>().unwrap();
+        let window = u32::try_from(surface.xid()).unwrap();
+        conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        for code in [modifier, plain] {
+            for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+                let fake = conn.xtest_fake_input(kind, code, 0, root, 0, 0, 0);
+                fake.unwrap().check().unwrap();
+            }
+        }
+        wait_for(|| !dialog.is_visible());
+        assert_eq!(shown.key_text("Copy Selection"), "F14");
+
+        set_modifiers(&before.keycodes);
+        map(modifier, 0);
+        map(plain, 0);
+        settle();
+        shown.window.destroy();
+    }
 }

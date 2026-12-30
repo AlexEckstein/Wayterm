@@ -202,13 +202,16 @@ impl ActionRegistry {
         Ok(conflicts)
     }
 
-    /// Per-row "Reset to Default" (doc 11 §Settings page).
-    pub fn reset_to_default(&mut self, id: &str) -> Result<(), RebindError> {
-        let action = self.get_mut(id)?;
-        action.current_key = action.default_key.clone();
-        action.enabled = true;
-        action.is_default = true;
-        Ok(())
+    /// Per-row "Reset to Default" (doc 11 §Settings page): a checked rebind
+    /// to the compiled-in key, so a default another action took meanwhile
+    /// is handled per `policy` too. Returns the ids an override displaced.
+    pub fn reset_to_default(
+        &mut self,
+        id: &str,
+        policy: ConflictPolicy,
+    ) -> Result<Vec<String>, RebindError> {
+        let default_key = self.get_mut(id)?.default_key.clone();
+        self.rebind_checked(id, &default_key, policy)
     }
 
     /// Enable or disable without touching the binding.

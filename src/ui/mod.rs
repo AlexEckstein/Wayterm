@@ -104,8 +104,12 @@ mod gtk_tests {
         super::panels::side_dock::gtk_tests::sftp_panel_follows_the_current_tab();
         super::dialogs::host_picker::gtk_tests::picker_opens_the_selected_host();
         super::panels::macro_editor::gtk_tests::editor_rows_follow_the_draft();
+        super::panels::macro_editor::gtk_tests::pauses_ignore_the_wheel();
         super::panels::macros_panel::gtk_tests::panel_lists_macros_and_needs_a_terminal();
         super::panels::macros_panel::gtk_tests::panel_records_and_plays_through_the_terminal();
+        super::panels::macros_panel::gtk_tests::recording_leaves_out_terminal_replies();
+        super::panels::macros_panel::gtk_tests::playing_moves_the_focus_to_the_terminal();
+        super::panels::macros_panel::gtk_tests::a_macro_that_cannot_be_saved_stays_in_the_editor();
         super::icons::gtk_tests::custom_svg_resolves_and_picker_round_trips();
         super::dialogs::folder::gtk_tests::edit_folder_prefills_name_and_icon();
         super::settings::gtk_tests::pages_and_general_switches();
@@ -113,6 +117,12 @@ mod gtk_tests {
         super::settings::backup::gtk_tests::closing_the_window_frees_the_page();
         super::settings::credentials::saved::gtk_tests::the_table_changes_and_forgets();
         super::settings::credentials::saved::gtk_tests::a_change_needs_the_secret_typed_twice();
+        super::settings::hotkeys::gtk_tests::override_moves_the_chord_to_the_captured_action();
+        super::settings::hotkeys::gtk_tests::reset_asks_before_taking_a_default_back();
+        super::settings::hotkeys::gtk_tests::capture_waits_past_a_modifier_of_the_layout();
+        super::settings::hotkeys::gtk_tests::capture_says_why_a_key_cannot_be_used();
+        super::settings::hotkeys::gtk_tests::a_failed_save_is_reported();
+        super::settings::hotkeys::gtk_tests::closing_the_window_frees_the_page();
         super::tabs::gtk_tests::terminal_notifications_reach_the_desktop_hook();
         super::tabs::gtk_tests::focusing_a_tab_moves_focus_to_its_terminal();
         super::tabs::gtk_tests::reconnect_does_not_steal_focus();

@@ -147,6 +147,34 @@ fn import_overrides_conflicts_and_reports_them() {
     assert_eq!(registry.current_key("copy"), Some(""));
 }
 
+/// A disabled binding holds no chord (doc 11 §Persistence), so importing
+/// one leaves the action that has the chord alone.
+#[test]
+fn import_of_a_disabled_binding_displaces_nothing() {
+    let mut registry = registry();
+    let json = r#"{"version":1,"bindings":[
+        {"action":"new_tab","display_name":"New Tab","key":"Ctrl+Shift+C","context":"global","enabled":false,"is_default":false}
+    ]}"#;
+    let report = import_json(&mut registry, json).expect("import");
+    assert_eq!(report.applied, vec!["new_tab".to_string()]);
+    assert!(report.displaced.is_empty(), "{:?}", report.displaced);
+    let copy = registry.action("copy").unwrap();
+    assert_eq!(
+        (copy.current_key.as_str(), copy.enabled),
+        ("Ctrl+Shift+C", true)
+    );
+    let new_tab = registry.action("new_tab").unwrap();
+    assert_eq!(
+        (new_tab.current_key.as_str(), new_tab.enabled),
+        ("Ctrl+Shift+C", false)
+    );
+
+    let json = json.replace("Ctrl+Shift+C", "Ctrl+Bogus");
+    let report = import_json(&mut registry, &json).expect("import");
+    assert_eq!(report.skipped, vec!["new_tab".to_string()]);
+    assert_eq!(registry.current_key("new_tab"), Some("Ctrl+Shift+C"));
+}
+
 #[test]
 fn import_applies_an_unbind() {
     let mut registry = registry();

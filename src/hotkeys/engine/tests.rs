@@ -366,6 +366,57 @@ fn save_removes_the_row_of_a_reset_action() {
     assert_eq!(binding(&fresh, "copy"), "Ctrl+Shift+C");
 }
 
+/// Every pair of bound actions that can fire together holds its own chord.
+fn assert_no_shared_chords(engine: &HotkeyEngine) {
+    for action in engine.registry().actions().filter(|a| a.is_bound()) {
+        let others: Vec<&str> = engine
+            .conflicts_for(&action.id, &action.current_key)
+            .into_iter()
+            .map(|other| other.id.as_str())
+            .collect();
+        assert!(
+            others.is_empty(),
+            "{} shares {} with {others:?}",
+            action.id,
+            action.current_key
+        );
+    }
+}
+
+/// `new_tab` lost its chord to `copy`: taking it back needs an override,
+/// and the outcome is what a restart loads.
+#[test]
+fn a_reset_never_shares_a_chord_and_survives_a_restart() {
+    let store = store();
+    let mut engine = engine();
+    engine
+        .rebind_with("copy", "Ctrl+Shift+T", ConflictPolicy::Override)
+        .unwrap();
+
+    assert_eq!(
+        engine.reset_to_default("new_tab"),
+        Err(RebindError::Conflict {
+            key: "Ctrl+Shift+T".to_string(),
+            context: ActionContext::Global,
+            conflicts: vec!["copy".to_string()],
+        })
+    );
+    assert_eq!(binding(&engine, "copy"), "Ctrl+Shift+T", "unchanged");
+    assert_eq!(binding(&engine, "new_tab"), "", "unchanged");
+
+    assert_eq!(
+        engine.reset_to_default_with("new_tab", ConflictPolicy::Override),
+        Ok(vec!["copy".to_string()])
+    );
+    assert_no_shared_chords(&engine);
+    engine.save_to_db(&store).expect("save");
+    let mut fresh = HotkeyEngine::new();
+    fresh.load_from_db(&store).expect("load");
+    for id in ["new_tab", "copy"] {
+        assert_eq!(fresh.action(id), engine.action(id), "{id}");
+    }
+}
+
 #[test]
 fn save_is_idempotent() {
     let store = store();
@@ -650,6 +701,16 @@ fn an_override_rebuilds_the_winner_and_the_losers() {
             pushed("copy", None),
         ]
     );
+    engine
+        .reset_to_default_with("copy", ConflictPolicy::Override)
+        .unwrap();
+    assert_eq!(
+        recorder.take(),
+        vec![
+            pushed("copy", Some("<Control><Shift>c")),
+            pushed("new_tab", None),
+        ]
+    );
 }
 
 #[test]
@@ -660,6 +721,13 @@ fn a_refused_rebind_rebuilds_nothing() {
     assert!(engine.rebind("nope", "Ctrl+Alt+Z").is_err());
     assert!(engine.reset_to_default("nope").is_err());
     assert!(engine.set_enabled("nope", false).is_err());
+    assert!(recorder.take().is_empty());
+
+    engine
+        .rebind_with("copy", "Ctrl+Shift+T", ConflictPolicy::Override)
+        .unwrap();
+    recorder.take();
+    assert!(engine.reset_to_default("new_tab").is_err());
     assert!(recorder.take().is_empty());
 }
 
