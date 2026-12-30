@@ -213,11 +213,15 @@ sync iterator; `remove_file`/`remove_dir`; async `File::close`.
 
 Downloads and uploads run as their own tasks, registered by a
 `transfer_id` the client pre-generates, so `Cancel` and browsing stay
-responsive mid-transfer. They copy in 32 KiB chunks; progress samples go
-out with `try_send` (a stale-but-moving bar is fine, a stalled transfer is
-not). The bar shows whichever transfer updated last, named and with its
-byte counts (`Upload notes.txt — 1.2 KB / 4.0 MB`), and Cancel targets the
-newest; both go when the last transfer ends. A transfer's result shows
+responsive mid-transfer. A file has one writer at a time: a transfer into
+a file that another is writing waits in the sidebar until that one ends,
+since two would each truncate it and mix their blocks, and until then it
+is not shown and Cancel does not reach it. Transfers copy in 32 KiB
+chunks; progress samples go out with `try_send` (a stale-but-moving bar
+is fine, a stalled transfer is not). The bar shows whichever transfer
+updated last, named and with its byte counts
+(`Upload notes.txt — 1.2 KB / 4.0 MB`), and Cancel targets the newest;
+both go when the last transfer ends. A transfer's result shows
 in the status line: a success for 5 seconds, a failure until the next
 transfer starts, and a success never replaces a failure still shown. An
 upload's final flush and close must succeed or the transfer fails, since
@@ -380,6 +384,8 @@ system to browse. On their tabs the SFTP panel shows its placeholder and
   of its directory as long.
 - While four transfers run, an opened file's download or save waits for
   one of them to end, however large they are.
+- Which file a transfer writes is told by its path as spelled: two
+  spellings of one file, or a link to it, can be written at once.
 - Opened files: a save overwrites the remote file as it is then, without
   checking whether it changed on the server since it was opened, and
   writes it in place, so a failed upload can leave it incomplete until

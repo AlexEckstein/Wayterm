@@ -645,6 +645,68 @@ pub(in crate::ui) fn an_operation_stays_in_the_directory_it_was_started_in() {
     settle();
 }
 
+/// The next command that is not a listing.
+fn next_transfer(rx: &mut mpsc::Receiver<SftpCommand>) -> SftpCommand {
+    loop {
+        match next_command(rx) {
+            SftpCommand::Cd { .. } => {}
+            command => return command,
+        }
+    }
+}
+
+/// A transfer into a file that another one is writing waits for it: two
+/// at once would each truncate it and mix their blocks.
+pub(in crate::ui) fn one_transfer_at_a_time_writes_a_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    inner.state.borrow_mut().attach();
+    let paths = ["/x/config.yml", "/y/config.yml", "/x/other.yml"].map(String::from);
+    inner.queue_uploads("/srv", paths.to_vec());
+    inner.download("/srv/a".into(), "/tmp/t".into());
+    inner.download("/srv/b".into(), "/tmp/t".into());
+
+    let (first, _, first_reply) = expect_upload(&mut rx);
+    assert_eq!(first, Path::new("/x/config.yml"));
+    let (second, _, second_reply) = expect_upload(&mut rx);
+    assert_eq!(second, Path::new("/x/other.yml"));
+    let (_, download_reply) = expect_download(&mut rx);
+    assert!(rx.try_recv().is_err(), "a second writer was started");
+
+    // The waiting one goes once the writer ends, however it ends.
+    first_reply.send(Ok(1)).unwrap();
+    let SftpCommand::Upload {
+        local_path,
+        remote_path,
+        reply: waited_reply,
+        ..
+    } = next_transfer(&mut rx)
+    else {
+        panic!("the waiting upload was not sent");
+    };
+    assert_eq!(
+        (local_path.as_str(), remote_path.as_str()),
+        ("/y/config.yml", "/srv/config.yml")
+    );
+    download_reply.send(Err("cancelled".into())).unwrap();
+    let SftpCommand::Download {
+        remote_path, reply, ..
+    } = next_transfer(&mut rx)
+    else {
+        panic!("the waiting download was not sent");
+    };
+    assert_eq!(remote_path, "/srv/b");
+
+    // With the session gone, what still waits ends without being sent.
+    inner.download("/srv/c".into(), "/tmp/t".into());
+    sidebar.detach();
+    drop((second_reply, waited_reply, reply));
+    settle();
+    assert_eq!(inner.state.borrow().error.as_deref(), Some(NOT_CONNECTED));
+    assert!(inner.writers.borrow().is_empty(), "a file stayed taken");
+}
+
 /// Dropping the last handle frees the sidebar, and with it the SFTP
 /// task's command sender, so the task ends (doc 07 §Connection model).
 pub(in crate::ui) fn a_dropped_sidebar_is_freed() {

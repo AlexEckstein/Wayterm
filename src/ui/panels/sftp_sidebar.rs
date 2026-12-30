@@ -53,6 +53,7 @@ pub use settings::*;
 
 use follow::ShellProbe;
 use open_files::OpenFiles;
+use transfers::Writers;
 use widgets::Widgets;
 
 /// Widgets plus state, shared by the callbacks and reply futures.
@@ -68,6 +69,7 @@ struct SidebarInner {
     deferred: RefCell<Option<Files>>,
     shell_probe: ShellProbe,
     open_files: OpenFiles,
+    writers: Writers,
 }
 
 /// One attached SFTP task: its client, and the never-blocking sender its
@@ -145,6 +147,7 @@ impl SftpSidebar {
             deferred: RefCell::new(None),
             shell_probe: ShellProbe::default(),
             open_files: OpenFiles::new(),
+            writers: Writers::default(),
         });
         inner.connect_signals();
         inner.connect_drops();

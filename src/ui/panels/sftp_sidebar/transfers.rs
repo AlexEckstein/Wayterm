@@ -1,6 +1,8 @@
 //! Uploads and downloads (doc 07 §Transfers): queueing one, mirroring its
 //! progress and result, and the file choosers and drops that start them.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -14,6 +16,19 @@ use crate::sftp::{Progress, SftpCommand};
 /// How long a finished transfer's line stays; a failure's stays until the
 /// next transfer.
 const DONE_SHOWS_FOR: Duration = Duration::from_secs(5);
+
+/// The file a transfer writes: whether it is on the server, and its path.
+type Target = (bool, String);
+
+/// The files being written, each with the transfers waiting their turn.
+pub(super) type Writers = RefCell<HashMap<Target, VecDeque<Queued>>>;
+
+/// A transfer as [`SidebarInner::run_transfer`] was asked for it.
+pub(super) struct Queued {
+    label: String,
+    transfer: Transfer,
+    on_done: Box<dyn FnOnce(&Rc<SidebarInner>, bool)>,
+}
 
 /// A file transfer to queue.
 pub(super) enum Transfer {
@@ -116,17 +131,63 @@ impl SidebarInner {
         }
     }
 
-    /// Queue a transfer and mirror its progress. `on_done` runs once, with
-    /// whether it succeeded, also when it could not be queued.
+    /// Queue a transfer and mirror its progress. One into a file that
+    /// another is writing waits for it: two at once would each truncate
+    /// the file and mix their blocks. `on_done` runs once, with whether
+    /// it succeeded, also when it could not be queued.
     pub(super) fn run_transfer(
         self: &Rc<Self>,
         label: String,
         transfer: Transfer,
         on_done: impl FnOnce(&Rc<Self>, bool) + 'static,
     ) {
+        let target = self.writes(&transfer);
+        let queued = Queued {
+            label,
+            transfer,
+            on_done: Box::new(on_done),
+        };
+        let mut writers = self.writers.borrow_mut();
+        if let Some(waiting) = writers.get_mut(&target) {
+            return waiting.push_back(queued);
+        }
+        writers.insert(target.clone(), VecDeque::new());
+        drop(writers);
+        self.start_transfer(target, queued);
+    }
+
+    /// The file `transfer` writes. A local tab's uploads write this
+    /// machine's files, as downloads do.
+    fn writes(&self, transfer: &Transfer) -> Target {
+        match transfer {
+            Transfer::Upload { remote, .. } => (!self.local, remote.clone()),
+            Transfer::Download { local, .. } => (false, local.clone()),
+        }
+    }
+
+    /// The writer of `target` ended: start the next one waiting for it.
+    fn writer_ended(self: &Rc<Self>, target: Target) {
+        let next = self
+            .writers
+            .borrow_mut()
+            .get_mut(&target)
+            .and_then(VecDeque::pop_front);
+        match next {
+            Some(queued) => self.start_transfer(target, queued),
+            None => _ = self.writers.borrow_mut().remove(&target),
+        }
+    }
+
+    fn start_transfer(self: &Rc<Self>, target: Target, queued: Queued) {
+        let Queued {
+            label,
+            transfer,
+            on_done,
+        } = queued;
         let Some(client) = self.client() else {
             self.set_error(self.not_connected());
-            return on_done(self, false);
+            on_done(self, false);
+            return self.writer_ended(target);
         };
         let id = client.next_transfer_id();
         let (progress, mut samples) = mpsc::channel::<Progress>(64);
@@ -146,6 +207,7 @@ impl SidebarInner {
                     glib::timeout_add_local_once(DONE_SHOWS_FOR, move || _ = expire(()));
                 }
                 on_done(inner, result.is_ok());
+                inner.writer_ended(target);
             },
         );
         if let Some(ended) = unsent {
