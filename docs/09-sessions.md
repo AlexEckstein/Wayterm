@@ -244,7 +244,10 @@ and is display-free; the GTK part only gathers `DialogFields`.
   back unchanged. Both columns store as picked whatever the type, like the
   tmux ones.
 - OK validates and saves; errors (an unparsable forward rule, a bad
-  resolution, a jump chain) show inline and keep the dialog open.
+  resolution, a jump chain) show inline and keep the dialog open. That
+  includes a stored jump host that can no longer be one (it has a jump
+  host of its own now, or is not SSH any more): OK waits for another, or
+  for none. A deleted jump host is cleared on save.
 - The fields scroll, with OK, Cancel and a keyring error kept in view
   below them. The port and baud spins ignore the mouse wheel, so
   scrolling over one moves the dialog rather than the value.

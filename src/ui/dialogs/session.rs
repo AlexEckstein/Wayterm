@@ -199,6 +199,7 @@ struct Widgets {
     compression: gtk4::CheckButton,
     jump: gtk4::DropDown,
     jump_ids: Vec<Option<i64>>,
+    jump_message: gtk4::Label,
     forward_rules: RuleEditor,
     forward_error: gtk4::Label,
     serial_device: gtk4::Entry,
@@ -390,8 +391,9 @@ impl SessionDialog {
     }
 
     /// Run modally; `None` on cancel. OK only closes on success: an
-    /// invalid forward draft keeps the dialog open with the error inline,
-    /// and the jump choice resolves through [`resolve_jump`] on save.
+    /// invalid forward draft, or an SSH jump host that cannot be one, keeps
+    /// the dialog open with the error inline. A deleted jump host resolves
+    /// to none through [`resolve_jump`] on save.
     ///
     /// OK saves through `save`, then hands the keyring change, if there is
     /// one, to `secrets` with the saved id, off the UI thread; the dialog
@@ -426,6 +428,13 @@ impl SessionDialog {
                     return;
                 }
                 let fields = widgets.fields(&base);
+                if session_type_from_index(fields.type_index) == SessionType::SSH
+                    && let Some(message) = jump_save_error(&peers, base.id, fields.jump_session_id)
+                {
+                    widgets.jump_message.set_text(&message);
+                    widgets.jump_message.set_visible(true);
+                    return;
+                }
                 let mut config = config_from_fields(&fields, &folders, &peers);
                 let change = widgets.secret_change();
                 let Some(id) = save(&config) else {
@@ -674,6 +683,7 @@ impl SessionDialog {
             compression,
             jump,
             jump_ids,
+            jump_message,
             forward_rules,
             forward_error,
             serial_device,
@@ -874,6 +884,74 @@ pub(in crate::ui) mod gtk_tests {
 
     fn placeholder(rows: &SecretRows) -> String {
         rows.entry.placeholder_text().unwrap_or_default().into()
+    }
+
+    /// Run `dialog`, calling `act` once it is up and then closing whatever is
+    /// still open. `save` stands in for the store. Returns what `act` saw and
+    /// every config `save` was given. Assert on those afterwards: a panic in
+    /// `act` cannot unwind through GTK.
+    fn drive<T: 'static>(
+        dialog: SessionDialog,
+        save: impl Fn(&SessionConfig) -> Option<i64> + 'static,
+        act: impl FnOnce(&Widgets, &gtk4::ApplicationWindow) -> T + 'static,
+    ) -> (T, Vec<SessionConfig>) {
+        let (widgets, window) = (dialog.widgets.clone(), dialog.modal.window.clone());
+        let seen = Rc::new(RefCell::new(None));
+        let for_act = seen.clone();
+        glib::idle_add_local_once(move || {
+            *for_act.borrow_mut() = Some(act(&widgets, &window));
+            window.close();
+        });
+        let saved: Rc<RefCell<Vec<SessionConfig>>> = Rc::default();
+        let for_save = saved.clone();
+        dialog.run(
+            Box::new(move |config| {
+                for_save.borrow_mut().push(config.clone());
+                save(config)
+            }),
+            SecretActions {
+                is_saved: Arc::new(|_, _, _| false),
+                store: Arc::new(|_, _, _, _| Ok(())),
+                forget: Arc::new(|_, _, _| Ok(())),
+            },
+        );
+        let seen = seen.borrow_mut().take().expect("the dialog was driven");
+        (seen, saved.take())
+    }
+
+    /// A jump host that has since become invalid keeps the dialog open until
+    /// another one, or none, is picked: saving over it would drop the jump.
+    pub(in crate::ui) fn ok_waits_for_a_usable_jump_host() {
+        let ssh = |id, name: &str, jump| SessionConfig {
+            id,
+            name: name.into(),
+            jump_session_id: jump,
+            ..Default::default()
+        };
+        // "bastion" has been given a jump host of its own since "web" chose it.
+        let peers = [
+            ssh(1, "gate", None),
+            ssh(2, "bastion", Some(1)),
+            ssh(3, "web", Some(2)),
+        ];
+        let parent = gtk4::Window::new();
+        let dialog = SessionDialog::edit(&parent, &peers[2], &[], &peers);
+        let (stayed, saved) = drive(
+            dialog,
+            |config| Some(config.id),
+            |w, window| {
+                click_ok(window);
+                let stayed = window.is_visible();
+                if stayed {
+                    w.jump.set_selected(0);
+                    click_ok(window);
+                }
+                stayed
+            },
+        );
+        assert!(stayed, "saved as {saved:?}");
+        let jumps: Vec<_> = saved.iter().map(|c| c.jump_session_id).collect();
+        assert_eq!(jumps, [None], "only once None (direct) is picked");
     }
 
     pub(in crate::ui) fn a_saved_secret_shows_and_is_forgotten_on_ok_only() {

@@ -236,6 +236,18 @@ pub fn jump_error(peers: &[SessionConfig], self_id: i64, desired: Option<i64>) -
     None
 }
 
+/// Why OK must not save the choice: `desired` is a session that exists but
+/// cannot be the jump host, so saving would drop the jump without a word. A
+/// deleted one is left to [`resolve_jump`], which clears it.
+pub fn jump_save_error(
+    peers: &[SessionConfig],
+    self_id: i64,
+    desired: Option<i64>,
+) -> Option<String> {
+    desired.filter(|id| peers.iter().any(|peer| peer.id == *id))?;
+    jump_error(peers, self_id, desired)
+}
+
 /// The stored `jump_session_id` for `desired`: `None` unless the choice is
 /// valid. Stale ids self-heal to `None` on save instead of violating the
 /// foreign key.

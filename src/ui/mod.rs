@@ -59,6 +59,7 @@ mod gtk_tests {
         super::dialogs::auth::gtk_tests::answers_are_read_as_typed();
         super::dialogs::session::gtk_tests::tmux_group_entry_follows_name_until_user_edits();
         super::dialogs::session::gtk_tests::jump_picker_and_forward_editor();
+        super::dialogs::session::gtk_tests::ok_waits_for_a_usable_jump_host();
         super::dialogs::session::gtk_tests::terminal_overrides_prefill_and_follow_the_type();
         super::dialogs::session::gtk_tests::vnc_says_it_is_not_encrypted();
         super::dialogs::session::gtk_tests::fields_scroll_and_spins_leave_the_wheel();
