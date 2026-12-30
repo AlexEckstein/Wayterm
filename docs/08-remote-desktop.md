@@ -208,8 +208,10 @@ MIT/Apache-2.0), so no FFI.
   aspect-preserving and centered, padding the source so edge pixels do not
   darken; without it, it is centered 1:1.
 - Keys: GDK keyvals are X11 keysyms, so they are forwarded unchanged;
-  modifiers are key events of their own. Pointer: motion, buttons and the
-  scroll wheel build pointer events, mapped back through the placement.
+  modifiers are key events of their own. A release carries the keysym the
+  press sent, even if the modifiers have changed since and the key now
+  stands for another one. Pointer: motion, buttons and the scroll wheel
+  build pointer events, mapped back through the placement.
 - Keyboard focus: a connect the user started focuses the desktop, but only
   while its tab is current. One that finishes in the background leaves the
   keyboard where it is.

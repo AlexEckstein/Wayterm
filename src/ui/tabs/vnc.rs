@@ -234,6 +234,12 @@ impl View {
     }
 
     fn key_pressed(&self, keycode: u32, keysym: u32) -> bool {
+        let before = self.held.borrow().get(&keycode).copied();
+        // An autorepeat under another modifier carries another keysym: what
+        // the key went down with comes up first.
+        if let Some(before) = before.filter(|&before| before != keysym) {
+            self.key(before, false);
+        }
         let sent = self.key(keysym, true);
         if sent {
             self.held.borrow_mut().insert(keycode, keysym);
@@ -241,9 +247,11 @@ impl View {
         sent
     }
 
+    /// The server needs the keysym that went down, but a release's `keysym`
+    /// follows the modifiers held by now ('@' can come up as 'q').
     fn key_released(&self, keycode: u32, keysym: u32) {
-        self.held.borrow_mut().remove(&keycode);
-        self.key(keysym, false);
+        let held = self.held.borrow_mut().remove(&keycode);
+        self.key(held.unwrap_or(keysym), false);
     }
 
     /// The keyboard left the desktop, so no release will reach it: let go of
@@ -793,6 +801,60 @@ pub(in crate::ui) mod gtk_tests {
         );
         other.destroy();
         window.destroy();
+    }
+
+    /// A release carries the keysym its press sent, whatever the key stands
+    /// for by the time it comes up.
+    pub(in crate::ui) fn a_release_carries_the_keysym_of_its_press() {
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        let (view, seen) = spy_view(false, red_4x2());
+        let area = build_area(&view);
+        let keys: gtk4::EventControllerKey = controller(&area);
+        let none = gdk::ModifierType::empty();
+        let press = |key: gdk::Key, code: u32| {
+            let sym = keysym(key);
+            assert!(keys.emit_by_name::<bool>("key-pressed", &[&sym, &code, &none]));
+        };
+        let release = |key: gdk::Key, code: u32| {
+            keys.emit_by_name::<()>("key-released", &[&keysym(key), &code, &none]);
+        };
+        let sent = || -> Vec<(u32, bool)> {
+            seen.borrow_mut()
+                .drain(..)
+                .filter_map(|event| match event {
+                    X11Event::KeyEvent(key) => Some((key.keycode, key.down)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (at, exclam, one) = (gdk::Key::at, gdk::Key::exclam, gdk::Key::_1);
+        let (at_sym, exclam_sym, one_sym) = (keysym(at), keysym(exclam), keysym(one));
+
+        // AltGr let go before Q: '@' went down, the key comes up as 'q'.
+        press(at, 24);
+        release(gdk::Key::q, 24);
+        assert_eq!(sent(), [(at_sym, true), (at_sym, false)]);
+
+        // An autorepeat after Shift went down is another keysym for the same
+        // key: what it went down with comes up first.
+        press(one, 10);
+        press(one, 10);
+        press(exclam, 10);
+        release(one, 10);
+        assert_eq!(
+            sent(),
+            [
+                (one_sym, true),
+                (one_sym, true),
+                (one_sym, false),
+                (exclam_sym, true),
+                (exclam_sym, false)
+            ]
+        );
+
+        // A key that went down elsewhere comes up as GTK names it.
+        release(one, 11);
+        assert_eq!(sent(), [(one_sym, false)]);
     }
 
     fn spy_view(
