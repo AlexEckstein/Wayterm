@@ -375,12 +375,12 @@ impl PanelInner {
                 editor.show_error(failure);
             }
             let Some(edited) = editor.run() else {
-                return;
+                break;
             };
             match store(&edited) {
                 Ok(id) => {
-                    self.set_status("");
-                    return self.refresh(Some(id));
+                    self.refresh(Some(id));
+                    break;
                 }
                 Err(err) => {
                     let message = format!("Could not save the macro: {err}");
@@ -389,6 +389,10 @@ impl PanelInner {
                     m = edited;
                 }
             }
+        }
+        // The save error goes with the editor; any other status stays.
+        if failure.is_some_and(|message| self.status.text() == message) {
+            self.set_status("");
         }
     }
 
@@ -675,6 +679,24 @@ pub(in crate::ui) mod gtk_tests {
         assert_eq!(seen.borrow()[1].0[0], "renamed");
         assert!(seen.borrow()[1].1.ends_with("no room left"));
         assert_eq!(store.list_macros().unwrap()[0].name, "Macro 1");
+        assert_eq!(panel.inner.status.text(), "", "the error goes with it");
+
+        // An edit saved while a macro plays leaves its status in place.
+        sql("DROP TRIGGER refuse");
+        let slow = store
+            .insert_macro(&Macro {
+                id: 0,
+                name: "slow".into(),
+                steps: vec![step(60_000, b"x")],
+            })
+            .unwrap();
+        panel.refresh(Some(slow));
+        panel.toggle_play();
+        let driver = on_each_editor(&window, &seen, |_, editor| click(editor, "Save"));
+        panel.inner.edit_selected();
+        driver.remove();
+        assert_eq!(panel.inner.status.text(), "Playing “slow”…");
+        panel.toggle_play();
         window.destroy();
     }
 
