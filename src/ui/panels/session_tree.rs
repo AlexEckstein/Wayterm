@@ -175,9 +175,12 @@ impl SessionTree {
 
         tree.list_view.set_factory(Some(&row_factory(&tree)));
 
-        // A row dropped below the rows moves to the root.
-        tree.list_view
-            .add_controller(drop_target(&tree, || Some(None)));
+        // A row dropped below the rows moves to the root. Only there: the
+        // padding around a row's content is not part of the row's own target.
+        let for_root = tree.clone();
+        tree.list_view.add_controller(drop_target(&tree, move |y| {
+            for_root.is_below_rows(y).then_some(None)
+        }));
 
         // Activating a session opens it; activating a folder toggles it.
         let for_activate = tree.clone();
@@ -375,6 +378,14 @@ impl SessionTree {
             widget = current.parent();
         }
         None
+    }
+
+    /// Whether `y`, in list view coordinates, is below every row.
+    fn is_below_rows(&self, y: f64) -> bool {
+        std::iter::successors(self.list_view.first_child(), |row| row.next_sibling())
+            .filter(|row| row.is_mapped())
+            .filter_map(|row| row.compute_bounds(&self.list_view))
+            .all(|bounds| y >= f64::from(bounds.y() + bounds.height()))
     }
 
     /// Log and show a failed mutation, or refresh after a successful one.
@@ -814,21 +825,21 @@ fn node_at(item: &glib::WeakRef<gtk4::ListItem>) -> Option<glib::BoxedAnyObject>
     node_of(&item.upgrade()?.item()?)
 }
 
-/// A drop target that moves the dragged row into `folder_of()` (`None`
-/// inside = root; `None` outside = no target). It only highlights where
-/// the move would do something.
+/// A drop target that moves the dragged row into `folder_of(y)`, asked for
+/// the height the pointer is at (`None` inside = root; `None` outside = no
+/// target there). It only highlights where the move would do something.
 fn drop_target(
     tree: &SessionTree,
-    folder_of: impl Fn() -> Option<Option<i64>> + 'static,
+    folder_of: impl Fn(f64) -> Option<Option<i64>> + 'static,
 ) -> gtk4::DropTarget {
     let drop = gtk4::DropTarget::new(Dragged::static_type(), gdk::DragAction::MOVE);
     drop.set_preload(true);
     let folder_of = Rc::new(folder_of);
     let hover = {
         let (tree, folder_of) = (tree.clone(), folder_of.clone());
-        move |target: &gtk4::DropTarget, _: f64, _: f64| {
+        move |target: &gtk4::DropTarget, _: f64, y: f64| {
             let dragged = target.value().and_then(|value| value.get::<Dragged>().ok());
-            match (dragged, folder_of()) {
+            match (dragged, folder_of(y)) {
                 (Some(dragged), Some(folder)) if tree.can_move(dragged, folder) => {
                     gdk::DragAction::MOVE
                 }
@@ -840,7 +851,7 @@ fn drop_target(
     drop.connect_motion(hover);
     let tree = tree.clone();
     drop.connect_drop(
-        move |_, value, _, _| match (value.get::<Dragged>(), folder_of()) {
+        move |_, value, _, y| match (value.get::<Dragged>(), folder_of(y)) {
             (Ok(dragged), Some(folder)) => tree.move_to(dragged, folder),
             _ => false,
         },
@@ -894,7 +905,7 @@ fn row_factory(tree: &SessionTree) -> gtk4::SignalListItemFactory {
         expander.add_controller(drag);
 
         let weak = item.downgrade();
-        expander.add_controller(drop_target(&tree, move || {
+        expander.add_controller(drop_target(&tree, move |_| {
             let node = node_at(&weak)?;
             let node = node.borrow::<Node>();
             Some(if node.is_folder {
@@ -1253,6 +1264,62 @@ pub(in crate::ui) mod gtk_tests {
         assert!(tree.move_to(Dragged::Folder(b), None));
         settle();
         assert_eq!(store.get_folder(b).unwrap().parent_id, None);
+    }
+
+    /// The list's own drop target stands for the root, so it takes a drop
+    /// only below the rows: not on one, nor in the padding around what a row
+    /// shows, which the row's own target does not cover.
+    pub(in crate::ui) fn only_a_drop_below_the_rows_moves_to_the_root() {
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        let folder = store.insert_folder("A", None).unwrap();
+        let inner = store
+            .insert_session(&crate::store::model::SessionConfig {
+                folder_id: Some(folder),
+                ..Default::default()
+            })
+            .unwrap();
+        let tree = SessionTree::new(store.clone(), |_| {});
+        tree.refresh();
+        tree.tree_model.row(0).unwrap().set_expanded(true);
+        let window = gtk4::Window::new();
+        window.set_default_size(300, 300);
+        window.set_child(Some(&tree.widget()));
+        window.present();
+        // Where each row that has been laid out ends.
+        let ends = || {
+            std::iter::successors(tree.list_view.first_child(), |row| row.next_sibling())
+                .filter(|row| row.height() > 0)
+                .filter_map(|row| row.compute_bounds(&tree.list_view))
+                .map(|bounds| f64::from(bounds.y() + bounds.height()))
+                .collect::<Vec<_>>()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ends().len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "timed out: laid out");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let root = tree
+            .list_view
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .filter_map(Result::ok)
+            .find_map(|controller| controller.downcast::<gtk4::DropTarget>().ok())
+            .expect("the list takes drops");
+        // What releasing the session at height `y` asks of the list's target.
+        let drop_at = |y: f64| {
+            let value = glib::BoxedValue(Dragged::Session(inner).to_value());
+            root.emit_by_name::<bool>("drop", &[&value, &20.0_f64, &y])
+        };
+
+        let end = ends().into_iter().fold(0.0, f64::max);
+        for y in (0..end as u32).map(|y| f64::from(y) + 0.5) {
+            assert!(!drop_at(y), "moved to the root from height {y}");
+        }
+        assert_eq!(store.get_session(inner).unwrap().folder_id, Some(folder));
+        assert!(drop_at(end + 5.0));
+        assert_eq!(store.get_session(inner).unwrap().folder_id, None);
+        window.destroy();
     }
 
     /// Close every window showing a label that reads `message`, and count

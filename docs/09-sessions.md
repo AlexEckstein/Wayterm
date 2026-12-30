@@ -187,7 +187,8 @@ sessions — each with its icon.
   folder expands or collapses.
 - **Drag and drop:** dragging a session or folder onto a folder moves it
   there (a folder brings its contents); dropping on a session joins that
-  session's folder; dropping below the rows moves to the root. A folder
+  session's folder; dropping below the rows moves to the root, and only
+  there: the padding around a row takes no drop. A folder
   never moves into itself or one of its sub-folders
   (`SessionStore::move_folder` refuses). Drags carry their own GType, so
   only drags from this tree are accepted.

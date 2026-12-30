@@ -91,6 +91,7 @@ mod gtk_tests {
         super::panels::session_tree::gtk_tests::moving_a_session_keeps_folders_open();
         super::panels::session_tree::gtk_tests::moving_a_folder_refuses_cycles();
         super::panels::session_tree::gtk_tests::a_failed_change_is_shown();
+        super::panels::session_tree::gtk_tests::only_a_drop_below_the_rows_moves_to_the_root();
         super::panels::session_tree::gtk_tests::a_long_name_ellipsizes();
         super::panels::sftp_sidebar::gtk_tests::listing_renders_and_selection_drives_toolbar();
         super::panels::sftp_sidebar::gtk_tests::the_header_menu_picks_the_columns();
