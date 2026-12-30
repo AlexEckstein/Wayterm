@@ -267,8 +267,15 @@ impl Widgets {
     /// the selected type's group; `false` when it can.
     fn refuses(&self, fields: &DialogFields, peers: &[SessionConfig]) -> bool {
         let refusal = match session_type_from_index(fields.type_index) {
-            SessionType::SSH => jump_save_error(peers, fields.base.id, fields.jump_session_id)
-                .map(|message| (&self.jump_message, message)),
+            SessionType::SSH => self
+                .forward_rules
+                .rules()
+                .err()
+                .map(|message| (&self.forward_error, message))
+                .or_else(|| {
+                    jump_save_error(peers, fields.base.id, fields.jump_session_id)
+                        .map(|message| (&self.jump_message, message))
+                }),
             SessionType::RDP => resolution_error(&fields.rdp_resolution)
                 .map(|message| (&self.resolution_message, message)),
             _ => None,
@@ -439,10 +446,6 @@ impl SessionDialog {
             ok.connect_clicked(move |ok| {
                 if saved.get() {
                     window.close();
-                    return;
-                }
-                if let Err(message) = widgets.forward_rules.rules() {
-                    widgets.forward_error.set_text(&message);
                     return;
                 }
                 let fields = widgets.fields(&base);
@@ -1005,6 +1008,31 @@ pub(in crate::ui) mod gtk_tests {
         assert_eq!(stayed, [true, true, false], "saved as {saved:?}");
         let sizes: Vec<_> = saved.iter().map(|c| (c.rdp_width, c.rdp_height)).collect();
         assert_eq!(sizes, [(Some(1920), Some(1080))]);
+    }
+
+    /// Forward rows belong to the SSH group: once another type is picked they
+    /// are neither stored nor in the way of OK.
+    pub(in crate::ui) fn hidden_forward_rows_do_not_hold_ok() {
+        let parent = gtk4::Window::new();
+        let dialog = SessionDialog::new_session(&parent, &[], &[]);
+        let (stayed, saved) = drive(
+            dialog,
+            |_| Some(1),
+            |w, window| {
+                w.forward_rules.add(&ForwardRuleDraft::default(), None);
+                click_ok(window);
+                let as_ssh = window.is_visible();
+                w.session_type.set_selected(TYPE_INDEX_SERIAL);
+                click_ok(window);
+                (as_ssh, window.is_visible())
+            },
+        );
+        assert_eq!(stayed, (true, false), "open as SSH only");
+        let kinds: Vec<_> = saved
+            .iter()
+            .map(|c| (&c.session_type, &c.forward_rules))
+            .collect();
+        assert_eq!(kinds, [(&SessionType::Serial, &None)]);
     }
 
     pub(in crate::ui) fn a_saved_secret_shows_and_is_forgotten_on_ok_only() {

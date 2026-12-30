@@ -248,7 +248,8 @@ and is display-free; the GTK part only gathers `DialogFields`.
   resolution, a jump chain) show inline and keep the dialog open. That
   includes a stored jump host that can no longer be one (it has a jump
   host of its own now, or is not SSH any more): OK waits for another, or
-  for none. A deleted jump host is cleared on save.
+  for none. A deleted jump host is cleared on save. What a hidden group
+  holds is neither checked nor stored.
 - The fields scroll, with OK, Cancel and a keyring error kept in view
   below them. The port and baud spins ignore the mouse wheel, so
   scrolling over one moves the dialog rather than the value.
