@@ -218,7 +218,9 @@ transfer starts, and a success never replaces a failure still shown. An
 upload's final flush and close must succeed or the transfer fails, since
 the remote file may be incomplete. Only a regular file is uploaded: a
 folder, chosen or dropped, is refused before the server is asked to
-create a file of its name. A download gives a new file the remote file's
+create a file of its name. A download is likewise written only to a new
+file or a regular one: opening a FIFO would wait for its reader on a
+thread no Cancel reaches. A download gives a new file the remote file's
 permission bits, less the umask, from the moment it is created, and
 `0600` when the server reports no mode: a file private on the server
 arrives private. An upload asks the server to create its file with the

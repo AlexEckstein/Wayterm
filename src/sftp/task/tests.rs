@@ -345,6 +345,37 @@ async fn a_download_over_a_file_keeps_that_files_mode() {
     }
 }
 
+/// Opening a FIFO would wait for its reader on a thread no cancel reaches.
+#[tokio::test]
+async fn a_download_is_only_written_to_a_regular_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pipe = tmp.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.expect("mkfifo").success());
+    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let server = OneFileServer {
+        permissions: None,
+        local: pipe.clone(),
+        mode_while_read: Arc::default(),
+    };
+    russh_sftp::server::run(theirs, server).await;
+    let sftp = SftpSession::new(ours).await.unwrap();
+    let (progress, _keep) = mpsc::channel(4);
+
+    for target in [pipe.as_path(), Path::new("/dev/null"), tmp.path()] {
+        let path = target.to_string_lossy();
+        let download = download_file(&sftp, "/remote", &path, &progress);
+        let done = timeout(Duration::from_secs(5), download).await;
+        // A reader lets an open still waiting return, so that a failure here
+        // does not hang the test.
+        let mut reader = std::fs::OpenOptions::new();
+        reader.read(true).custom_flags(libc::O_NONBLOCK);
+        let _reader = reader.open(target).unwrap();
+        let err = done.expect("it waited for a reader").unwrap_err();
+        assert_eq!(err, format!("{path} is not a regular file"));
+    }
+}
+
 /// A server behind a slow link: every read and write takes `REPLY`, one
 /// after the other, so each request also waits for those ahead of it.
 struct SlowServer;

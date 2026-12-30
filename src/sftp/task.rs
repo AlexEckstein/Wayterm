@@ -340,6 +340,12 @@ async fn download_file(
     let mut remote = sftp.open(remote_path).await.map_err(text)?;
     let attrs = remote.metadata().await.unwrap_or_default();
     let total = attrs.size.unwrap_or(0);
+    // Opening a FIFO would wait for its reader on a thread no cancel reaches.
+    if let Ok(existing) = tokio::fs::metadata(local_path).await
+        && !existing.is_file()
+    {
+        return Err(format!("{local_path} is not a regular file"));
+    }
     let mut local = tokio::fs::OpenOptions::new()
         .write(true)
         .create(true)
