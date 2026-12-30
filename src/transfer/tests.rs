@@ -419,6 +419,23 @@ fn ssh_config_proxy_jump_from_a_wildcard_skips_the_jump_host() {
     );
 }
 
+/// ssh ignores a `ProxyJump` that comes after a `ProxyCommand`, so a
+/// wildcard block's jump host does not reach such an alias.
+#[test]
+fn ssh_config_proxy_command_outranks_a_later_proxy_jump() {
+    let text = "\
+Host web
+  ProxyCommand nc %h %p
+Host app
+Host bastion
+Host *
+  ProxyJump bastion
+";
+    let (_, sessions, _) = ssh(text, None);
+    assert_eq!(find(&sessions, "web").jump_session_id, None);
+    assert!(find(&sessions, "app").jump_session_id.is_some());
+}
+
 /// As in ssh, a `Host` line in an included file applies only where the
 /// block holding the `Include` does.
 #[test]

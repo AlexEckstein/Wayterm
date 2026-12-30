@@ -114,7 +114,8 @@ source, though only the JSON reader sets more than a key path:
   `IdentitiesOnly` (`yes` or `true`: the key method), `ServerAliveInterval`
   (the stored keepalive interval, written as a time such as `90` or `1m30s`;
   `none` sets nothing), `Compression yes` (doc 04 §Compression) and
-  `ProxyJump` (the jump host, resolved to another imported alias). A
+  `ProxyJump` (the jump host, resolved to another imported alias; ignored
+  after a `ProxyCommand`, which is not imported, as `ssh` ignores it). A
   `Port`, `IdentitiesOnly`, `ServerAliveInterval` or `Compression` value
   that cannot be read is a warning. Key files are never read;
 - `#` starts a comment at the start of a word, not inside one. A line

@@ -226,6 +226,8 @@ impl Scanner {
                 _ => self.ignored(block, format!("Compression \"{value}\" is not yes or no")),
             },
             "proxyjump" => values.proxy_jump = Some(value.clone()),
+            // Not imported, but ssh ignores a `ProxyJump` that follows it.
+            "proxycommand" => values.proxy_jump = Some("none".to_string()),
             _ => return,
         }
         self.options.push((block, values));
