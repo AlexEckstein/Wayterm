@@ -37,15 +37,30 @@ pub struct SessionRow {
 }
 
 /// The whole tree depth-first: at each level folders first, then sessions,
-/// each by `sort_order` then name. A level whose sessions cannot be read is
-/// listed without them: the store reads them all or none.
+/// each by `sort_order` then name. A level whose folders or sessions cannot
+/// be read is listed without them, as the store reads them all or none; the
+/// error is returned only when that leaves nothing to list.
 pub fn collect_rows(store: &SessionStore) -> rusqlite::Result<Vec<SessionRow>> {
+    /// What a listing of folder `parent` gave; nothing, with the error noted
+    /// in `failed`, if it cannot be read.
+    fn readable<T>(
+        listing: rusqlite::Result<Vec<T>>,
+        parent: Option<i64>,
+        failed: &mut Option<rusqlite::Error>,
+    ) -> Vec<T> {
+        listing.unwrap_or_else(|err| {
+            tracing::warn!(folder = ?parent, error = %err, "failed to load part of a folder");
+            failed.get_or_insert(err);
+            Vec::new()
+        })
+    }
     fn walk(
         store: &SessionStore,
         parent: Option<i64>,
         rows: &mut Vec<SessionRow>,
-    ) -> rusqlite::Result<()> {
-        for folder in store.list_folders(parent)? {
+        failed: &mut Option<rusqlite::Error>,
+    ) {
+        for folder in readable(store.list_folders(parent), parent, failed) {
             let id = folder.id;
             rows.push(SessionRow {
                 id,
@@ -55,13 +70,9 @@ pub fn collect_rows(store: &SessionStore) -> rusqlite::Result<Vec<SessionRow>> {
                 default_icon: FOLDER_ICON,
                 parent_id: parent,
             });
-            walk(store, Some(id), rows)?;
+            walk(store, Some(id), rows, failed);
         }
-        let sessions = store.list_sessions(parent).unwrap_or_else(|err| {
-            tracing::warn!(folder = ?parent, error = %err, "failed to load a folder's sessions");
-            Vec::new()
-        });
-        for session in sessions {
+        for session in readable(store.list_sessions(parent), parent, failed) {
             rows.push(SessionRow {
                 id: session.id,
                 is_folder: false,
@@ -71,11 +82,13 @@ pub fn collect_rows(store: &SessionStore) -> rusqlite::Result<Vec<SessionRow>> {
                 parent_id: parent,
             });
         }
-        Ok(())
     }
-    let mut rows = Vec::new();
-    walk(store, None, &mut rows)?;
-    Ok(rows)
+    let (mut rows, mut failed) = (Vec::new(), None);
+    walk(store, None, &mut rows, &mut failed);
+    match failed {
+        Some(err) if rows.is_empty() => Err(err),
+        _ => Ok(rows),
+    }
 }
 
 /// One item of the list model, boxed in a `glib::BoxedAnyObject`.

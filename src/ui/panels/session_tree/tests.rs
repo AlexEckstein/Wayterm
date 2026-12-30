@@ -187,6 +187,41 @@ fn an_unreadable_row_does_not_empty_the_tree() {
 }
 
 #[test]
+fn an_unreadable_folder_does_not_empty_the_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wayterm.db");
+    let store = SessionStore::open(&path).unwrap();
+    let work = store.insert_folder("Work", None).unwrap();
+    let bad = store.insert_folder("bad", Some(work)).unwrap();
+    let home = SessionConfig {
+        name: "home".to_string(),
+        ..Default::default()
+    };
+    let home = store.insert_session(&home).unwrap();
+    make_folder_unreadable(&path, bad);
+
+    let names: Vec<String> = collect_rows(&store)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    assert_eq!(names, ["Work", "home"]);
+
+    // With nothing left to show, the caller still hears why.
+    store.delete_session(home).unwrap();
+    make_folder_unreadable(&path, work);
+    assert!(collect_rows(&store).is_err());
+}
+
+/// Put text where the store expects a number in folder `id`.
+pub(super) fn make_folder_unreadable(path: &std::path::Path, id: i64) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("UPDATE folders SET sort_order = 'last' WHERE id = ?1", [id])
+        .unwrap();
+}
+
+#[test]
 fn a_jump_host_beside_an_unreadable_row_is_still_offered() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("wayterm.db");

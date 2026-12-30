@@ -200,9 +200,9 @@ sessions — each with its icon.
   that waits to be unlocked.
 - **Failures:** a folder change, a move, a clone or a delete that the store
   refuses shows an alert; the session dialog shows its own (below). A level
-  whose sessions cannot be read is listed without them, folders and the
-  other levels as usual. Editing a session whose jump host cannot be read is
-  refused with an alert.
+  whose folders or sessions cannot be read is listed without them, the rest
+  as usual. Editing a session whose jump host cannot be read is refused with
+  an alert.
 - The session-tree shortcuts (`edit_session`, `duplicate_session`,
   `delete_session`, `connect_session`) act on the selected row (doc 11
   §Handlers).
@@ -315,8 +315,9 @@ and a reset to the default.
   databases created before it.
 - `sort_order` is never edited: siblings sort by name.
 - One unreadable session row hides the other sessions of its folder, and one
-  at the root hides every session outside a folder: the store reads a
-  level's sessions all or none. The tree logs it and shows no notice.
+  at the root hides every session outside a folder; an unreadable folder row
+  likewise hides its sibling folders and all they hold. The store reads a
+  level's rows all or none. The tree logs it and shows no notice.
 - The dialog edits none of `font_family`, `font_size`,
   `opacity`, `ssh_options` beyond its `compression`, `host_key_policy`,
   `host_keys`, `vnc_options` or `vnc_color_depth`; imports and JSON
