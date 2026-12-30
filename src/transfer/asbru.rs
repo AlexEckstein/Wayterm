@@ -1,7 +1,8 @@
 //! An Asbru-CM YAML export → folders and sessions. Entries live under
 //! `environments` (or at the top level), keyed by uuid; `_is_group` marks
 //! a folder and `parent` names its parent's uuid (`__PAC__ROOT__` = the
-//! root). Any field naming a password or passphrase is never copied.
+//! root). Any field naming a password or passphrase is never copied, apart
+//! from `passphrase user`, which holds the login of a public key entry.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -13,8 +14,14 @@ use crate::store::model::{AuthMethod, SessionConfig, SessionType};
 /// The `parent` of a top-level entry.
 const ROOT: &str = "__PAC__ROOT__";
 
-/// Fields read here (or deliberately structural).
-const KNOWN_FIELDS: [&str; 10] = [
+/// The furthest column a line may start a block indicator or its content
+/// at. The YAML reader calls itself for every level of block nesting with no
+/// bound of its own, and nesting deeper takes a further column.
+pub(super) const MAX_INDENT: usize = 128;
+
+/// Fields read here (or deliberately structural). `passphrase user` is a
+/// user name, whatever its key says.
+const KNOWN_FIELDS: [&str; 11] = [
     "_is_group",
     "name",
     "parent",
@@ -25,9 +32,37 @@ const KNOWN_FIELDS: [&str; 10] = [
     "user",
     "auth type",
     "public key",
+    "passphrase user",
 ];
 
+/// Whether `line` has a block indicator (`- `, `? `, `: `) or its content
+/// past [`MAX_INDENT`].
+fn indented_too_far(line: &str) -> bool {
+    let mut chars = line.chars().peekable();
+    let mut column = 0;
+    while let Some(c) = chars.next() {
+        if !matches!(c, ' ' | '\t' | '\u{feff}') {
+            if column > MAX_INDENT {
+                return true;
+            }
+            let indicator =
+                matches!(c, '-' | '?' | ':') && matches!(chars.peek(), None | Some(' ' | '\t'));
+            if !indicator {
+                break;
+            }
+        }
+        column += 1;
+    }
+    false
+}
+
 pub fn parse(text: &str) -> Result<Parsed, ImportError> {
+    // The YAML reader ends a line at either character.
+    if text.split(['\n', '\r']).any(indented_too_far) {
+        return Err(ImportError::Parse(format!(
+            "a line is indented more than {MAX_INDENT} columns"
+        )));
+    }
     let docs = Yaml::load_from_str(text).map_err(|e| ImportError::Parse(e.to_string()))?;
     let top = match docs.as_slice() {
         [doc] if doc.is_mapping() => doc,
@@ -73,11 +108,12 @@ pub fn parse(text: &str) -> Result<Parsed, ImportError> {
         for (key, value) in entry.as_mapping().into_iter().flatten() {
             let Some(key) = key.as_str() else { continue };
             let lowered = key.to_ascii_lowercase();
+            if KNOWN_FIELDS.contains(&lowered.as_str()) || is_blank(value) {
+                continue;
+            }
             if lowered.contains("pass") || lowered.contains("secret") {
-                if !is_blank(value) {
-                    secrets.insert(key.to_string());
-                }
-            } else if !KNOWN_FIELDS.contains(&lowered.as_str()) && !is_blank(value) {
+                secrets.insert(key.to_string());
+            } else {
                 unknown.insert(key.to_string());
             }
         }
@@ -124,6 +160,10 @@ pub fn parse(text: &str) -> Result<Parsed, ImportError> {
                 Some("publickey") => {
                     session.auth_method = Some(AuthMethod::Key);
                     session.key_path = text_field(entry, "public key");
+                    // Asbru keeps the login of such an entry apart.
+                    if let Some(user) = text_field(entry, "passphrase user") {
+                        session.username = Some(user);
+                    }
                 }
                 Some("userpass") => session.auth_method = Some(AuthMethod::Password),
                 _ => {}

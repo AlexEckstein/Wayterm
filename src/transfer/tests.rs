@@ -409,6 +409,70 @@ fn apply_import_remaps_folders_and_drops_second_hops() {
     }
 }
 
+#[test]
+fn apply_import_drops_a_jump_through_a_session_that_is_not_ssh() {
+    let sessions = vec![
+        SessionConfig {
+            name: "screen".into(),
+            session_type: SessionType::VNC,
+            ..SessionConfig::default()
+        },
+        SessionConfig {
+            name: "app".into(),
+            jump_session_id: Some(0),
+            ..SessionConfig::default()
+        },
+    ];
+    let store = SessionStore::in_memory().unwrap();
+    let report = apply_import(&store, Vec::new(), sessions, ImportReport::default()).unwrap();
+    let stored = store.list_sessions(None).unwrap();
+    assert_eq!(find(&stored, "app").jump_session_id, None);
+    assert!(
+        has_warning(&report, "\"screen\" is not an SSH session"),
+        "{:?}",
+        report.warnings
+    );
+}
+
+/// A write that fails partway leaves the store as it was, with no
+/// transaction left open.
+#[test]
+fn a_failed_import_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wayterm.sqlite3");
+    let store = SessionStore::open(&path).unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON sessions WHEN NEW.name = 'refused' \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+    let folders = vec![FolderSpec {
+        name: "lab".into(),
+        parent: None,
+        icon: Some("star".into()),
+    }];
+    let sessions = ["first", "refused"]
+        .map(|name| SessionConfig {
+            name: name.into(),
+            folder_id: Some(0),
+            ..SessionConfig::default()
+        })
+        .to_vec();
+    let rows = |table: &str| {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        other.query_row(&sql, [], |row| row.get::<_, i64>(0))
+    };
+
+    assert!(apply_import(&store, folders, sessions, ImportReport::default()).is_err());
+    assert_eq!(rows("folders").unwrap(), 0);
+    assert_eq!(rows("sessions").unwrap(), 0);
+
+    store.insert_folder("after", None).unwrap();
+    assert_eq!(rows("folders").unwrap(), 1, "a later write is committed");
+}
+
 // ---- JSON ----
 
 /// A store with root/sub folders, nested sessions, a jump, and a root
@@ -508,6 +572,81 @@ fn json_roundtrip_keeps_nesting_and_jumps() {
     let web = &target.list_folders(Some(prod.id)).unwrap()[0];
     let web1 = &target.list_sessions(Some(web.id)).unwrap()[0];
     assert_eq!(web1.jump_session_id, Some(bastion.id));
+}
+
+/// Sessions may share a name, so a jump host is told apart by more than
+/// that: two folders each hold a `bastion` and an `app` that jumps through
+/// it.
+#[test]
+fn json_roundtrip_keeps_jumps_through_same_named_hosts_apart() {
+    let source = SessionStore::in_memory().unwrap();
+    for folder in ["prod", "staging"] {
+        let folder = source.insert_folder(folder, None).unwrap();
+        let session = |name: &str, jump_session_id| {
+            let config = SessionConfig {
+                name: name.into(),
+                folder_id: Some(folder),
+                jump_session_id,
+                ..SessionConfig::default()
+            };
+            source.insert_session(&config).unwrap()
+        };
+        let bastion = session("bastion", None);
+        session("app", Some(bastion));
+    }
+
+    let text = export_json(&source).unwrap();
+    let (folders, sessions, report) = parse_source(ImportSource::Wayterm, &text, None).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let target = SessionStore::in_memory().unwrap();
+    apply_import(&target, folders, sessions, report).unwrap();
+    for folder in target.list_folders(None).unwrap() {
+        let sessions = target.list_sessions(Some(folder.id)).unwrap();
+        assert_eq!(
+            find(&sessions, "app").jump_session_id,
+            Some(find(&sessions, "bastion").id),
+            "{}",
+            folder.name
+        );
+    }
+}
+
+/// A jump host is taken only when the document leaves no doubt which SSH
+/// session it means; otherwise the jump is dropped with a warning.
+#[test]
+fn json_import_drops_a_jump_it_cannot_place() {
+    let text = r#"{"version": 1, "sessions": [
+        {"name": "gate", "session_type": "rdp"},
+        {"name": "gate"},
+        {"name": "twin"},
+        {"name": "twin"},
+        {"name": "screen", "session_type": "vnc"},
+        {"name": "one", "jump_session": "gate"},
+        {"name": "two", "jump_session": "twin"},
+        {"name": "three", "jump_session": "screen"},
+        {"name": "four", "jump_session": "twin", "jump_session_nth": 1},
+        {"name": "five", "jump_session": "twin", "jump_session_nth": 2},
+        {"name": "six", "jump_session": "gate", "jump_session_nth": 0}
+    ]}"#;
+    let (_, sessions, report) = parse_source(ImportSource::Wayterm, text, None).unwrap();
+    let jump = |name| find(&sessions, name).jump_session_id;
+    assert_eq!(jump("one"), Some(1), "the only SSH session of that name");
+    assert_eq!(jump("four"), Some(3), "the second of the two");
+    for name in ["two", "three", "five", "six"] {
+        assert_eq!(jump(name), None, "{name}");
+    }
+    for needle in [
+        "two: jump session \"twin\" names 2 SSH sessions",
+        "three: jump session \"screen\" is not an SSH session",
+        "five: jump session \"twin\" has no jump_session_nth 2",
+        "six: jump session \"gate\" is not an SSH session",
+    ] {
+        assert!(
+            has_warning(&report, needle),
+            "{needle}: {:?}",
+            report.warnings
+        );
+    }
 }
 
 #[test]
@@ -749,6 +888,46 @@ fn remmina_key_path_without_ssh_auth() {
     assert_eq!(method("ssh_auth=4\n"), None);
 }
 
+/// A size of zero is no size, and only a depth a session can use is taken.
+#[test]
+fn remmina_rdp_size_and_depth() {
+    let import = |width: &str, height: &str, depth: &str| {
+        let profile = format!(
+            "[remmina]\nprotocol=RDP\nserver=h\nusername=u\nresolution_width={width}\n\
+             resolution_height={height}\ncolordepth={depth}\n"
+        );
+        let (_, sessions, report) = parse_source(ImportSource::Remmina, &profile, None).unwrap();
+        let s = &sessions[0];
+        ((s.rdp_width, s.rdp_height, s.rdp_color_depth), report)
+    };
+    let (kept, report) = import("0", "0", "99");
+    assert_eq!(kept, (None, None, None));
+    assert!(has_warning(&report, "colordepth 99"));
+    let (kept, report) = import("1920", "1080", "32");
+    assert_eq!(kept, (Some(1920), Some(1080), Some(32)));
+    assert!(report.warnings.is_empty());
+}
+
+/// Values are read as GLib writes them into a key file; a backslash that
+/// starts no escape stays.
+#[test]
+fn remmina_values_are_unescaped() {
+    let profile = [
+        "[remmina]",
+        r"name=\sbuild\tbox\\",
+        "protocol=RDP",
+        "server=h",
+        r"username=CORP\\ada",
+        r"domain=a\nb\rc\q\",
+    ]
+    .join("\n");
+    let (_, sessions, _) = parse_source(ImportSource::Remmina, &profile, None).unwrap();
+    let s = &sessions[0];
+    assert_eq!(s.username.as_deref(), Some(r"CORP\ada"));
+    assert_eq!(s.name, " build\tbox\\");
+    assert_eq!(s.rdp_domain.as_deref(), Some("a\nb\rc\\q\\"));
+}
+
 const MOBAXTERM: &str = "\
 [Bookmarks]
 SubRep=
@@ -820,7 +999,8 @@ environments:
     method: SSH
     ip: db01.dc
     port: 2222
-    user: postgres
+    user: ''
+    passphrase user: postgres
     auth type: publickey
     public key: /home/u/.ssh/id_db
     pass: c2VjcmV0LXZhbHVl
@@ -861,6 +1041,7 @@ fn asbru_fixture() {
     assert_eq!(report.skipped, 1);
     assert!(has_warning(&report, "modem: method \"Serial (cu)\""));
     assert!(has_warning(&report, "secret skipped: pass, passphrase"));
+    assert!(!has_warning(&report, "passphrase user"));
     assert!(has_warning(
         &report,
         "Asbru fields not imported: description, terminal options"
@@ -873,6 +1054,59 @@ fn asbru_fixture() {
     let dc = &store.list_folders(None).unwrap()[0];
     let rack = &store.list_folders(Some(dc.id)).unwrap()[0];
     assert_eq!(store.list_sessions(Some(rack.id)).unwrap()[0].name, "db01");
+}
+
+/// A public key entry logs in as its `passphrase user`, else as its `user`;
+/// any other entry as its `user`.
+#[test]
+fn asbru_login_by_auth_type() {
+    let login = |fields: &str| {
+        let text = format!("s: {{name: s, method: SSH, ip: h, user: u, {fields}}}\n");
+        let (_, sessions, _) = parse_source(ImportSource::Asbru, &text, None).unwrap();
+        sessions[0].username.clone().unwrap()
+    };
+    assert_eq!(login("auth type: publickey, passphrase user: ada"), "ada");
+    assert_eq!(login("auth type: publickey, passphrase user: ''"), "u");
+    assert_eq!(login("auth type: userpass, passphrase user: ada"), "u");
+}
+
+#[test]
+fn asbru_nested_too_deeply_is_a_parse_error() {
+    let chain = "- ".repeat(200_000) + "x\n";
+    let steps: String = (0..5_000).map(|i| " ".repeat(i) + "a:\n").collect();
+    for text in [
+        chain.clone(),
+        "? ".repeat(200_000) + "x\n",
+        format!("\u{feff}{chain}"),
+        format!("a:\r {chain}"),
+        " ".repeat(asbru::MAX_INDENT + 1) + "a: b\n",
+        steps,
+    ] {
+        assert!(matches!(
+            parse_source(ImportSource::Asbru, &text, None),
+            Err(ImportError::Parse(_))
+        ));
+    }
+}
+
+#[test]
+fn asbru_deepest_accepted_nesting_still_loads() {
+    // Two levels for each column (a mapping and its sequence), then flow
+    // collections as far as the YAML reader lets them go, two levels each.
+    let mut text: String = (0..asbru::MAX_INDENT)
+        .map(|i| format!("{pad}a:\n{pad}-\n", pad = " ".repeat(i)))
+        .collect();
+    text += &" ".repeat(asbru::MAX_INDENT);
+    text += &("[a: ".repeat(255) + "x" + &"]".repeat(255) + "\n");
+    // A line with nothing on it may be as long as it likes.
+    text += &(" ".repeat(1_000) + "\n");
+    // The app reads the file on its main thread, which has 8 MiB of stack.
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || assert!(parse_source(ImportSource::Asbru, &text, None).is_ok()))
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

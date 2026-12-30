@@ -64,6 +64,19 @@ impl SessionStore {
         Ok(Self { conn })
     }
 
+    /// Run `write` in one transaction: what it wrote is committed when it
+    /// returns `Ok`, and none of it otherwise. `write` must not start a
+    /// transaction of its own.
+    pub fn atomically<T>(
+        &self,
+        write: impl FnOnce() -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let value = write()?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     pub fn insert_folder(&self, name: &str, parent_id: Option<i64>) -> rusqlite::Result<i64> {
         self.conn.execute(
             "INSERT INTO folders (name, parent_id) VALUES (?1, ?2)",

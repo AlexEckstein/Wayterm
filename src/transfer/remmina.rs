@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use super::{FolderSet, ImportReport, Parsed, split_server};
-use crate::store::model::{AuthMethod, SessionConfig, SessionType};
+use crate::store::model::{AuthMethod, RDP_COLOR_DEPTHS, SessionConfig, SessionType};
 
 /// Remmina keys that hold a secret (encrypted or not).
 const SECRET_KEYS: [&str; 6] = [
@@ -17,6 +17,32 @@ const SECRET_KEYS: [&str; 6] = [
     "ssh_tunnel_passphrase",
     "gateway_password",
 ];
+
+/// The value a key file line stands for: Remmina writes GLib key files,
+/// whose escapes are `\s`, `\n`, `\t`, `\r` and `\\`. Any other backslash
+/// stays as it is written.
+fn unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            other => {
+                out.push('\\');
+                out.extend(other);
+            }
+        }
+    }
+    out
+}
 
 pub fn parse(text: &str) -> Parsed {
     let mut report = ImportReport::default();
@@ -41,7 +67,7 @@ pub fn parse(text: &str) -> Parsed {
             }
             continue;
         }
-        fields.entry(key).or_insert_with(|| value.to_string());
+        fields.entry(key).or_insert_with(|| unescape(value));
     }
 
     let get = |key: &str| {
@@ -78,6 +104,12 @@ pub fn parse(text: &str) -> Parsed {
     };
 
     let (server_user, host, port) = split_server(server);
+    // `user@` and `:22` name no host.
+    if host.trim().is_empty() {
+        report.skipped += 1;
+        report.warn(format!("{name}: no host, skipped"));
+        return (Vec::new(), Vec::new(), report);
+    }
     let port = port.unwrap_or_else(|text| {
         report.warn(format!(
             "{name}: port in \"{text}\" is not a number, ignored"
@@ -121,9 +153,21 @@ pub fn parse(text: &str) -> Parsed {
         }
         SessionType::RDP => {
             session.rdp_domain = get("domain").map(str::to_string);
-            session.rdp_width = get("resolution_width").and_then(|v| v.parse().ok());
-            session.rdp_height = get("resolution_height").and_then(|v| v.parse().ok());
-            session.rdp_color_depth = get("colordepth").and_then(|v| v.parse().ok());
+            // A size of zero is no size: the session keeps the default one.
+            let size = |key: &str| get(key).and_then(|v| v.parse().ok()).filter(|&n| n > 0);
+            session.rdp_width = size("resolution_width");
+            session.rdp_height = size("resolution_height");
+            if let Some(value) = get("colordepth") {
+                session.rdp_color_depth = value
+                    .parse()
+                    .ok()
+                    .filter(|depth| RDP_COLOR_DEPTHS.contains(depth));
+                if session.rdp_color_depth.is_none() {
+                    report.warn(format!(
+                        "{name}: colordepth {value} has no Wayterm equivalent, ignored"
+                    ));
+                }
+            }
         }
         _ => {
             session.vnc_color_depth = get("colordepth").and_then(|v| v.parse().ok());
@@ -152,5 +196,17 @@ mod tests {
         let (_, sessions, report) = parse("[remmina]\nname=x\nprotocol=SSH\n");
         assert!(sessions.is_empty());
         assert_eq!(report.skipped, 1);
+    }
+
+    #[test]
+    fn server_without_a_host_is_skipped() {
+        for server in ["user@", ":22"] {
+            let (_, sessions, report) = parse(&format!(
+                "[remmina]\nname=x\nprotocol=SSH\nserver={server}\n"
+            ));
+            assert!(sessions.is_empty(), "{server}");
+            assert_eq!(report.skipped, 1, "{server}");
+            assert_eq!(report.warnings[0].text, "x: no host, skipped", "{server}");
+        }
     }
 }

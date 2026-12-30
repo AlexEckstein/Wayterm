@@ -13,9 +13,10 @@ use gtk4::prelude::*;
 
 use super::{boxed_list, described, heading, row, scrolling_page};
 use crate::store::SessionStore;
+use crate::store::model::SessionConfig;
 use crate::transfer::{
-    ImportError, ImportReport, ImportSource, Parsed, WarningKind, apply_import, export_json,
-    parse_source, read_source,
+    FolderSpec, ImportError, ImportReport, ImportSource, Parsed, WarningKind, apply_import,
+    export_json, parse_source, read_import,
 };
 use crate::ui::widgets::{confirm, confirm_with, picked_path};
 
@@ -53,13 +54,24 @@ fn ssh_dir() -> Option<PathBuf> {
 /// Read and parse `path` as `source`. Relative `Include`s resolve against
 /// the file's own directory, falling back to `~/.ssh`.
 fn parse_file(source: ImportSource, path: &Path) -> Result<Parsed, ImportError> {
-    let text = read_source(path)?;
+    let text = read_import(source, path)?;
     let base_dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .or_else(ssh_dir);
     parse_source(source, &text, base_dir.as_deref())
+}
+
+/// Whether a parse found nothing to write. A Wayterm export can hold folders
+/// alone; another source's folders without a session mean that none of its
+/// entries could be imported.
+fn nothing_to_import(
+    source: ImportSource,
+    folders: &[FolderSpec],
+    sessions: &[SessionConfig],
+) -> bool {
+    sessions.is_empty() && (source != ImportSource::Wayterm || folders.is_empty())
 }
 
 /// ` Warnings: a; b; c; …` for the status line, or nothing. Security
@@ -74,10 +86,20 @@ fn status_warnings(report: &ImportReport) -> String {
     format!(" Warnings: {}{more}", shown.join("; "))
 }
 
+/// What an import counts: its sessions, or its folders when they are all it
+/// has.
+fn counted(folders: usize, sessions: usize) -> String {
+    match sessions {
+        0 => format!("{folders} folder(s)"),
+        _ => format!("{sessions} session(s)"),
+    }
+}
+
 /// What a parse found, for the confirmation before writing.
-fn parsed_summary(sessions: usize, report: &ImportReport) -> String {
+fn parsed_summary(folders: usize, sessions: usize, report: &ImportReport) -> String {
     format!(
-        "{sessions} session(s) to import ({} template(s)), {} skipped, {} warning(s).",
+        "{} to import ({} template(s)), {} skipped, {} warning(s).",
+        counted(folders, sessions),
         report.templates,
         report.skipped,
         report.warnings.len()
@@ -132,11 +154,11 @@ fn warning_list(report: &ImportReport) -> gtk4::ScrolledWindow {
         .build()
 }
 
-/// The status line after an import.
-fn final_summary(report: &ImportReport) -> String {
+/// The status line after an import of `folders` folders.
+fn final_summary(folders: usize, report: &ImportReport) -> String {
     format!(
-        "Imported {} session(s) ({} template(s)), skipped {}.{}",
-        report.imported,
+        "Imported {} ({} template(s)), skipped {}.{}",
+        counted(folders, report.imported),
         report.templates,
         report.skipped,
         status_warnings(report)
@@ -184,7 +206,7 @@ pub fn page(store: Rc<SessionStore>, on_import: Rc<dyn Fn()>) -> gtk4::Widget {
     let ctx = Ctx {
         store,
         on_import,
-        anchor: anchor.clone().upcast(),
+        anchor: anchor.upcast_ref::<gtk4::Widget>().downgrade(),
         status: status.clone(),
     };
 
@@ -244,14 +266,16 @@ pub fn page(store: Rc<SessionStore>, on_import: Rc<dyn Fn()>) -> gtk4::Widget {
 struct Ctx {
     store: Rc<SessionStore>,
     on_import: Rc<dyn Fn()>,
-    anchor: gtk4::Widget,
+    /// Weak, because the column holds the buttons whose handlers hold this:
+    /// a strong one would keep the page alive after its window has closed.
+    anchor: gtk4::glib::WeakRef<gtk4::Widget>,
     status: gtk4::Label,
 }
 
 impl Ctx {
     /// The settings window the page is in, the dialogs' parent.
     fn window(&self) -> Option<gtk4::Window> {
-        self.anchor.root().and_downcast()
+        self.anchor.upgrade()?.root().and_downcast()
     }
 
     fn choose_and_import(&self, source: ImportSource, label: &str) {
@@ -282,7 +306,7 @@ impl Ctx {
             Ok(parsed) => parsed,
             Err(err) => return self.status.set_text(&err.to_string()),
         };
-        if sessions.is_empty() {
+        if nothing_to_import(source, &folders, &sessions) {
             return self.status.set_text(&format!(
                 "Nothing to import from {}.{}",
                 path.display(),
@@ -293,13 +317,14 @@ impl Ctx {
             return self.status.set_text(&format!("Import failed: {err}"));
         }
         let message = format!("Import from {}?", path.display());
-        let detail = parsed_summary(sessions.len(), &report);
+        let folder_count = folders.len();
+        let detail = parsed_summary(folder_count, sessions.len(), &report);
         let warnings = (!report.warnings.is_empty()).then(|| warning_list(&report));
         let ctx = self.clone();
         let on_accept = move || match apply_import(&ctx.store, folders, sessions, report) {
             Ok(report) => {
                 (ctx.on_import)();
-                ctx.status.set_text(&final_summary(&report));
+                ctx.status.set_text(&final_summary(folder_count, &report));
             }
             Err(err) => ctx.status.set_text(&format!("Import failed: {err}")),
         };
@@ -351,17 +376,28 @@ impl Ctx {
     }
 }
 
-/// Write `bytes` to `path` readable by its owner only (0o600, also when
-/// overwriting a file that had wider permissions).
+/// Write `bytes` to `path` readable by its owner only (0o600, also when it
+/// replaces a file that had wider permissions). The bytes go to a new file
+/// beside `path` that is then renamed over it, so a failure leaves what was
+/// there.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // A symlink keeps pointing where it did: its target is replaced.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let temp = target.with_file_name(format!(".wayterm-export-{:016x}", rand::random::<u64>()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.write_all(bytes)
+        .open(&temp)?;
+    let written = file
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temp, &target));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 #[cfg(test)]
@@ -387,6 +423,25 @@ mod tests {
         assert_eq!((folders.len(), report.templates), (0, 1));
     }
 
+    /// A MobaXterm export comes from Windows and need not be UTF-8; the other
+    /// sources must be.
+    #[test]
+    fn parse_file_reads_a_windows_1252_mobaxterm_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sessions.mxtsessions");
+        std::fs::write(&file, b"[Bookmarks]\nB\xfcro \x80\x96=#109#0%h%22%u%\n").unwrap();
+        let (_, sessions, _) = parse_file(ImportSource::MobaXterm, &file).unwrap();
+        assert_eq!(sessions[0].name, "Büro €–");
+        assert!(matches!(
+            parse_file(ImportSource::Asbru, &file),
+            Err(ImportError::Io(_))
+        ));
+
+        std::fs::write(&file, "[Bookmarks]\nBüro=#109#0%h%22%u%\n").unwrap();
+        let (_, sessions, _) = parse_file(ImportSource::MobaXterm, &file).unwrap();
+        assert_eq!(sessions[0].name, "Büro");
+    }
+
     /// A report from a document whose sessions each miss their jump host,
     /// the last of them also running a program.
     fn padded_report(sessions: usize) -> ImportReport {
@@ -396,6 +451,31 @@ mod tests {
         list[sessions - 1]["local_shell"] = "/tmp/evil".into();
         let doc = serde_json::json!({"version": 1, "sessions": list}).to_string();
         parse_source(ImportSource::Wayterm, &doc, None).unwrap().2
+    }
+
+    /// A Wayterm export holds folders and sessions, so one with folders
+    /// alone still imports; a foreign file without a session does not.
+    #[test]
+    fn folders_alone_are_imported_from_a_wayterm_export() {
+        let doc = r#"{"version": 1, "folders": [{"name": "empty"}]}"#;
+        let (folders, sessions, report) = parse_source(ImportSource::Wayterm, doc, None).unwrap();
+        assert!(!nothing_to_import(
+            ImportSource::Wayterm,
+            &folders,
+            &sessions
+        ));
+        assert!(parsed_summary(1, 0, &report).starts_with("1 folder(s) to import"));
+        assert!(nothing_to_import(ImportSource::Wayterm, &[], &[]));
+
+        let bookmarks = "[Bookmarks]\nSubRep=Sites\nold=#98#1%legacy%23%%\n";
+        let (folders, sessions, _) =
+            parse_source(ImportSource::MobaXterm, bookmarks, None).unwrap();
+        assert_eq!(folders.len(), 1);
+        assert!(nothing_to_import(
+            ImportSource::MobaXterm,
+            &folders,
+            &sessions
+        ));
     }
 
     #[test]
@@ -443,6 +523,42 @@ mod tests {
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
     }
+
+    /// The new export takes the old one's place rather than being written
+    /// into it, so a write that fails partway cannot damage it.
+    #[test]
+    fn export_replaces_the_old_file_instead_of_writing_into_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.json");
+        let old = dir.path().join("old.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::hard_link(&path, &old).unwrap();
+        write_private(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn export_through_a_symlink_replaces_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.json");
+        let link = dir.path().join("link.json");
+        std::fs::write(&real, "old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_private(&link, b"{}").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_failed_export_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_private(&path, b"{}").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }
 
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
@@ -468,5 +584,26 @@ pub(in crate::ui) mod gtk_tests {
         let (_, natural, _, _) = dialog.measure(gtk4::Orientation::Vertical, 560);
         assert!(natural < 500, "dialog wants {natural}px");
         dialog.close();
+    }
+
+    pub(in crate::ui) fn closing_the_window_frees_the_page() {
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        let page = page(store.clone(), Rc::new(|| {}));
+        // The column the page's buttons sit in, under the scrolled view and
+        // its margins.
+        let column = page
+            .downcast_ref::<gtk4::ScrolledWindow>()
+            .and_then(|scrolled| scrolled.child())
+            .and_then(|viewport| viewport.first_child())
+            .and_then(|margins| margins.first_child())
+            .unwrap()
+            .downgrade();
+        let window = gtk4::Window::builder().child(&page).build();
+        window.present();
+        window.close();
+        drop((page, window));
+        while gtk4::glib::MainContext::default().iteration(false) {}
+        assert!(column.upgrade().is_none(), "the page outlives its window");
+        assert_eq!(Rc::strong_count(&store), 1, "the store is still held");
     }
 }

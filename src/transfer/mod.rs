@@ -139,10 +139,17 @@ pub fn parse_source(
     Ok((folders, sessions, report))
 }
 
-/// Read an import source file. Only regular files are read (a symlink to
-/// one is fine); a FIFO is opened non-blocking and refused, never waited
-/// on.
+/// Read an import source file as UTF-8. Only regular files are read (a
+/// symlink to one is fine); a FIFO is opened non-blocking and refused, never
+/// waited on.
 pub fn read_source(path: &Path) -> Result<String, ImportError> {
+    read_import(ImportSource::SshConfig, path)
+}
+
+/// Read the file of an import from `source`, as [`read_source`] does, except
+/// that a MobaXterm export, which comes from Windows, is read as
+/// Windows-1252 when it is not UTF-8.
+pub fn read_import(source: ImportSource, path: &Path) -> Result<String, ImportError> {
     let io_err = |e: std::io::Error| ImportError::Io(format!("{}: {e}", path.display()));
     let mut file: File = OpenOptions::new()
         .read(true)
@@ -155,16 +162,49 @@ pub fn read_source(path: &Path) -> Result<String, ImportError> {
             path.display()
         )));
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(io_err)?;
-    Ok(text)
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_err)?;
+    String::from_utf8(bytes).or_else(|e| match source {
+        ImportSource::MobaXterm => Ok(windows_1252(e.as_bytes())),
+        _ => Err(ImportError::Io(format!(
+            "{}: {}",
+            path.display(),
+            e.utf8_error()
+        ))),
+    })
+}
+
+/// Windows-1252 as the WHATWG Encoding Standard decodes it: the bytes are
+/// their own code points, but for 0x80–0x9F.
+fn windows_1252(bytes: &[u8]) -> String {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    bytes
+        .iter()
+        .map(|&byte| match byte {
+            0x80..=0x9f => HIGH[usize::from(byte - 0x80)],
+            _ => char::from(byte),
+        })
+        .collect()
 }
 
 /// Write a parse result to `store`: folders parent-first, then sessions
 /// with their folder and jump-host positions remapped to store ids.
 /// `report` is the parse's; the returned one adds the import count and
-/// any warnings from writing.
+/// any warnings from writing. All of it is written, or on an error none.
 pub fn apply_import(
+    store: &SessionStore,
+    folders: Vec<FolderSpec>,
+    sessions: Vec<SessionConfig>,
+    report: ImportReport,
+) -> rusqlite::Result<ImportReport> {
+    store.atomically(|| write_import(store, folders, sessions, report))
+}
+
+fn write_import(
     store: &SessionStore,
     folders: Vec<FolderSpec>,
     sessions: Vec<SessionConfig>,
@@ -194,8 +234,8 @@ pub fn apply_import(
         folder_ids.push(id);
     }
 
-    // Jump targets go in first so their ids exist; one hop only (doc 04),
-    // so a target that itself jumps is never a target.
+    // Jump targets go in first so their ids exist. Only an SSH session is
+    // one, and one hop only (doc 04): a session that itself jumps is not.
     let mut session_ids: Vec<Option<i64>> = vec![None; sessions.len()];
     let (direct, jumping): (Vec<usize>, Vec<usize>) =
         (0..sessions.len()).partition(|&i| sessions[i].jump_session_id.is_none());
@@ -217,10 +257,17 @@ pub fn apply_import(
         config.jump_session_id = config.jump_session_id.and_then(|j| {
             let target = usize::try_from(j).ok();
             let id = target
-                .filter(|&t| sessions.get(t).is_some_and(|s| s.jump_session_id.is_none()))
+                .filter(|&t| {
+                    sessions.get(t).is_some_and(|s| {
+                        s.session_type.can_be_jump_host() && s.jump_session_id.is_none()
+                    })
+                })
                 .and_then(|t| session_ids.get(t).copied().flatten());
             if id.is_none() {
                 let reason = match target.and_then(|t| sessions.get(t)) {
+                    Some(peer) if !peer.session_type.can_be_jump_host() => {
+                        format!("\"{}\" is not an SSH session", peer.name)
+                    }
                     Some(peer) => format!("\"{}\" itself jumps (one hop only)", peer.name),
                     None => "target not found".to_string(),
                 };
