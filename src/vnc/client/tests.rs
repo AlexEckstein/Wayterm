@@ -167,6 +167,18 @@ fn connect_errors_map_to_domain_errors_without_echoing_secrets() {
 }
 
 #[test]
+fn a_write_to_a_stopped_client_reads_as_server_closed() {
+    use ::vnc::VncError as E;
+    for stopped in [E::ClientNotRunning, E::General("Channel closed".into())] {
+        assert_eq!(input_error(stopped), "server closed");
+    }
+    assert_eq!(
+        input_error(E::General("boom".into())),
+        "VNC Error with message: boom"
+    );
+}
+
+#[test]
 fn default_encodings_include_raw_and_the_pseudo_encodings_the_decoder_requires() {
     for needed in [
         VncEncoding::Raw,

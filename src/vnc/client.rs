@@ -21,6 +21,9 @@
 //! - **Server hang-up is silent.** EOF mid-stream emits no `VncEvent::Error`;
 //!   the event channel just closes and `poll_event` returns
 //!   `ClientNotRunning`. The engine reports that as "server closed".
+//! - **Input fails first.** `input` is refused (`General("Channel closed")`)
+//!   as soon as the network side stops, which can be before the decoder has
+//!   queued its error. The engine reads the events out for the reason.
 //! - **Errors arrive as `VncEvent::Error(String)`** after already-queued
 //!   events (garbage message type, bad rect, bad encoding).
 //! - **Auth failure is reported inconsistently.** RFB 3.8 returns
@@ -77,6 +80,9 @@ const POLL_IDLE: Duration = Duration::from_millis(16);
 const POLL_BUSY: Duration = Duration::from_millis(1);
 /// Events handled per drain round before yielding to input and cancel.
 const MAX_DRAIN: usize = 256;
+/// How long a failed write waits for the event channel to say why the
+/// session ended.
+const REASON_WAIT: Duration = Duration::from_secs(1);
 /// Pending input events; a full channel drops the newest (see [`VncInput`]).
 const INPUT_CAPACITY: usize = 256;
 const UI_CAPACITY: usize = 256;
@@ -364,12 +370,12 @@ async fn drive(
             event = input_rx.recv() => {
                 let Some(event) = event else { return "input closed".into() };
                 if let Err(e) = client.input(event).await {
-                    return input_error(e);
+                    return end_reason(client, pixels, ui_tx, cancel, e).await;
                 }
             }
             _ = refresh.tick() => {
                 if let Err(e) = client.input(X11Event::Refresh).await {
-                    return input_error(e);
+                    return end_reason(client, pixels, ui_tx, cancel, e).await;
                 }
             }
             _ = &mut poll => {
@@ -385,9 +391,39 @@ async fn drive(
     }
 }
 
+/// The reason for a session whose write to the crate failed. The crate stops
+/// taking input before its decoder has queued what went wrong, so what it
+/// still sends is handled until it names the reason or closes the channel.
+async fn end_reason(
+    client: &VncClient,
+    pixels: &Mutex<VncPixels>,
+    ui_tx: &mpsc::Sender<VncUiEvent>,
+    cancel: &CancellationToken,
+    error: ::vnc::VncError,
+) -> String {
+    let queued = async {
+        loop {
+            if let Err(reason) = drain(client, pixels, ui_tx, cancel).await {
+                return reason;
+            }
+            tokio::time::sleep(POLL_BUSY).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => CANCELLED.into(),
+        reason = tokio::time::timeout(REASON_WAIT, queued) => {
+            reason.unwrap_or_else(|_| input_error(error))
+        }
+    }
+}
+
 fn input_error(error: ::vnc::VncError) -> String {
+    use ::vnc::VncError as E;
     match error {
-        ::vnc::VncError::ClientNotRunning => "server closed".into(),
+        E::ClientNotRunning => "server closed".into(),
+        // What the crate says once its network side has stopped.
+        E::General(reason) if reason == "Channel closed" => "server closed".into(),
         other => other.to_string(),
     }
 }

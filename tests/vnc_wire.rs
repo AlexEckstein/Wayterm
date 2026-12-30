@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Receiver;
 use vnc_mock::{ClientMsg, Failure, MockConfig, MockServer, Update};
 use wayterm::vnc::{
-    ClientKeyEvent, ClientMouseEvent, VncEngine, VncError, VncPixels, VncSession, VncUiEvent,
-    X11Event,
+    ClientKeyEvent, ClientMouseEvent, VncEngine, VncError, VncInput, VncPixels, VncSession,
+    VncUiEvent, X11Event,
 };
 use zeroize::Zeroizing;
 
@@ -72,6 +72,14 @@ fn pixels(engine: &VncEngine) -> VncPixels {
 
 fn px(p: &VncPixels, x: u16, y: u16) -> u32 {
     p.pixels()[usize::from(y) * usize::from(p.dims().0) + usize::from(x)] & 0x00FF_FFFF
+}
+
+fn pointer(x: u16, y: u16, bottons: u8) -> X11Event {
+    X11Event::PointerEvent(ClientMouseEvent {
+        position_x: x,
+        position_y: y,
+        bottons,
+    })
 }
 
 fn input_msgs(server: &MockServer) -> Vec<ClientMsg> {
@@ -389,13 +397,6 @@ async fn the_engine_keeps_asking_for_updates() {
 #[tokio::test]
 async fn pointer_and_key_events_reach_the_server_bit_for_bit() {
     let (server, engine) = engine(MockConfig::default(), None).await;
-    let pointer = |x, y, bottons| {
-        X11Event::PointerEvent(ClientMouseEvent {
-            position_x: x,
-            position_y: y,
-            bottons,
-        })
-    };
     let key = |keycode, down| X11Event::KeyEvent(ClientKeyEvent { keycode, down });
     let sent = [
         pointer(0, 0, 0),
@@ -515,6 +516,51 @@ async fn server_dropping_the_connection_ends_the_session_promptly() {
     let ended = wait_event(&mut engine.events, |e| matches!(e, VncUiEvent::Ended(_))).await;
     assert!(started.elapsed() < PROMPT, "took {:?}", started.elapsed());
     assert_eq!(ended, VncUiEvent::Ended("server closed".into()));
+}
+
+/// Queue pointer motion every millisecond, so the engine's next write meets
+/// the closed connection before its next look at the event channel.
+fn keep_typing(input: VncInput) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            input.send(pointer(1, 1, 0));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+}
+
+/// The reason a session ends with when `ending` happens while input flows.
+async fn reason_under_input(ending: impl Fn(&MockServer)) -> String {
+    let (server, mut engine) = engine(MockConfig::default(), None).await;
+    wait_event(&mut engine.events, |e| {
+        matches!(e, VncUiEvent::Resolved(..))
+    })
+    .await;
+    // Long enough for the engine to go back to its idle poll.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let typing = keep_typing(engine.input.clone());
+    ending(&server);
+    let ended = wait_event(&mut engine.events, |e| matches!(e, VncUiEvent::Ended(_))).await;
+    typing.abort();
+    let VncUiEvent::Ended(reason) = ended else {
+        unreachable!()
+    };
+    reason
+}
+
+#[tokio::test]
+async fn a_hang_up_met_by_input_is_still_server_closed() {
+    for _ in 0..10 {
+        assert_eq!(reason_under_input(MockServer::close).await, "server closed");
+    }
+}
+
+#[tokio::test]
+async fn a_decode_error_met_by_input_is_still_the_reason() {
+    for _ in 0..10 {
+        let reason = reason_under_input(|server| server.send(vec![0xFF, 0xEE])).await;
+        assert_eq!(reason, ::vnc::VncError::WrongServerMessage.to_string());
+    }
 }
 
 #[tokio::test]

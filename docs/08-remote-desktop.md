@@ -254,7 +254,10 @@ re-verify before a version bump):
 - Pseudo-encodings must be requested or their rects are fatal decode
   errors; `DesktopSizePseudo` and `CursorPseudo` are in the default set.
 - A server hang-up is silent (the event channel closes); the engine
-  reports "server closed".
+  reports "server closed". The crate refuses input as soon as its network
+  side stops, which can be before the decoder has queued what went wrong,
+  so an engine whose input or refresh is refused reads the events out and
+  reports the queued error, or "server closed".
 - Auth failure is reported inconsistently (RFB 3.8: `General`; 3.3/3.7:
   `WrongPassword`); both map to an auth failure.
 - `SetCursor` carries cursor-shape pixels; the engine ignores them rather
