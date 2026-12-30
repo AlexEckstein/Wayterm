@@ -105,6 +105,7 @@ mod gtk_tests {
         super::panels::sftp_sidebar::gtk_tests::a_local_sidebar_browses_this_machines_files();
         super::panels::sftp_sidebar::gtk_tests::detaching_mid_transfer_ends_the_task();
         super::panels::sftp_sidebar::gtk_tests::the_progress_row_shows_only_while_transferring();
+        super::panels::sftp_sidebar::gtk_tests::an_operation_stays_in_the_directory_it_was_started_in();
         super::panels::sftp_sidebar::gtk_tests::a_dropped_sidebar_is_freed();
         super::status_bar::gtk_tests::segments_follow_the_state_with_tooltips();
         super::status_bar::gtk_tests::hidden_items_are_not_shown();

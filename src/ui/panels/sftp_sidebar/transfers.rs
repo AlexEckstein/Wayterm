@@ -72,7 +72,8 @@ impl SidebarInner {
 
     fn accept_drops(self: &Rc<Self>, kind: glib::Type, paths: fn(&glib::Value) -> Vec<String>) {
         let target = gtk4::DropTarget::new(kind, gdk::DragAction::COPY);
-        let upload = self.weakly(|inner, paths: Vec<String>| inner.queue_uploads(paths));
+        let upload = self
+            .weakly(|inner, paths: Vec<String>| inner.queue_uploads(&inner.current_dir(), paths));
         target.connect_drop(move |_, value, _, _| {
             let paths = paths(value);
             !paths.is_empty() && upload(paths).is_some()
@@ -80,8 +81,8 @@ impl SidebarInner {
         self.widgets.column_view.add_controller(target);
     }
 
-    /// Upload local files into the current directory (toolbar or drag-drop).
-    pub(super) fn queue_uploads(self: &Rc<Self>, local_paths: Vec<String>) {
+    /// Upload local files into the directory `dir` (toolbar or drag-drop).
+    pub(super) fn queue_uploads(self: &Rc<Self>, dir: &str, local_paths: Vec<String>) {
         if self.client().is_none() {
             return self.set_error(self.not_connected());
         }
@@ -90,7 +91,7 @@ impl SidebarInner {
             if name.is_empty() {
                 continue;
             }
-            let remote = join_path(self.state.borrow().current_path(), &name);
+            let remote = join_path(dir, &name);
             self.run_transfer(
                 format!("Upload {name}"),
                 Transfer::Upload { local, remote },
@@ -181,16 +182,25 @@ impl SidebarInner {
             .accept_label("Upload")
             .modal(true)
             .build();
+        dialog.open_multiple(Some(&parent), gio::Cancellable::NONE, self.upload_answer());
+    }
+
+    /// What to do with the answer of the upload chooser.
+    pub(super) fn upload_answer(
+        self: &Rc<Self>,
+    ) -> impl FnOnce(Result<gio::ListModel, glib::Error>) + 'static {
         let sidebar = Rc::clone(self);
+        // The files go where the chooser was opened.
+        let dir = self.current_dir();
         // Dismissing the dialog is an error too; like any cancel, it uploads
         // nothing.
-        dialog.open_multiple(Some(&parent), gio::Cancellable::NONE, move |result| {
+        move |result| {
             if let Ok(files) = result {
                 let files = (0..files.n_items()).filter_map(|index| files.item(index));
                 let files = files.filter_map(|object| object.downcast::<gio::File>().ok());
-                sidebar.queue_uploads(local_paths(files));
+                sidebar.queue_uploads(&dir, local_paths(files));
             }
-        });
+        }
     }
 
     /// Ask where to save the selected row, then download it.

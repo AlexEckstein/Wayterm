@@ -359,7 +359,7 @@ impl SidebarInner {
         // file opens.
         let open = self.weakly(|inner, position: u32| {
             if let Some(row) = inner.widgets.row_at(position) {
-                inner.open_row(&row, false);
+                inner.open_row(&inner.current_dir(), &row, false);
             }
         });
         widgets
@@ -431,13 +431,15 @@ impl SidebarInner {
         let Some(row) = self.widgets.selected_row() else {
             return;
         };
+        // The menu acts where it was opened, whatever is listed by then.
+        let dir = self.current_dir();
         let menu = gio::Menu::new();
         let actions = gio::SimpleActionGroup::new();
         let open_with = (!row.is_dir).then_some(("Open With…", "open-with", true));
         for (label, name, ask) in [("Open", "open", false)].into_iter().chain(open_with) {
             menu.append(Some(label), Some(&format!("row.{name}")));
-            let row = row.clone();
-            let open = self.weakly(move |inner, ()| inner.open_row(&row, ask));
+            let (dir, row) = (dir.clone(), row.clone());
+            let open = self.weakly(move |inner, ()| inner.open_row(&dir, &row, ask));
             let action = gio::SimpleAction::new(name, None);
             action.connect_activate(move |_, _| _ = open(()));
             actions.add_action(&action);
@@ -445,16 +447,13 @@ impl SidebarInner {
         self.widgets.popup_row_menu(&menu, &actions, x, y);
     }
 
-    /// Open `row`: go into a directory, up from `..`, or open a file in
-    /// its application (`ask` to pick one).
-    fn open_row(self: &Rc<Self>, row: &RowView, ask: bool) {
-        let target = {
-            let state = self.state.borrow();
-            if row.is_parent {
-                parent_path(state.current_path())
-            } else {
-                Some(join_path(state.current_path(), &row.name))
-            }
+    /// Open `row` of the listing of `dir`: go into a directory, up from
+    /// `..`, or open a file in its application (`ask` to pick one).
+    fn open_row(self: &Rc<Self>, dir: &str, row: &RowView, ask: bool) {
+        let target = if row.is_parent {
+            parent_path(dir)
+        } else {
+            Some(join_path(dir, &row.name))
         };
         match target {
             Some(target) if row.is_dir => self.cd(target),
@@ -652,18 +651,21 @@ impl SidebarInner {
         let Some((from, name)) = self.selected_target() else {
             return;
         };
+        // The prompt runs the main loop, where another listing can arrive.
+        let dir = self.current_dir();
         let Some(new_name) = self.ask_name("Rename", &name).filter(|new| *new != name) else {
             return;
         };
-        let to = join_path(self.state.borrow().current_path(), &new_name);
+        let to = join_path(&dir, &new_name);
         self.run_simple(|reply| SftpCommand::Rename { from, to, reply });
     }
 
     fn mkdir(self: &Rc<Self>) {
+        let dir = self.current_dir();
         let Some(name) = self.ask_name("New Folder", "") else {
             return;
         };
-        let path = join_path(self.state.borrow().current_path(), &name);
+        let path = join_path(&dir, &name);
         self.run_simple(|reply| SftpCommand::Mkdir { path, reply });
     }
 
@@ -671,6 +673,12 @@ impl SidebarInner {
     fn ask_name(&self, title: &str, initial: &str) -> Option<String> {
         let typed = prompt_text(self.parent_window().as_ref(), title, initial)?;
         Some(typed.trim().to_string()).filter(|name| !name.is_empty())
+    }
+
+    /// The directory listed now. An operation that waits for the user
+    /// reads it first.
+    fn current_dir(&self) -> String {
+        self.state.borrow().current_path().to_string()
     }
 
     /// The selected row's path and name (never `..`).

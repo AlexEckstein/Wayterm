@@ -517,6 +517,134 @@ pub(in crate::ui) fn the_progress_row_shows_only_while_transferring() {
     settle();
 }
 
+/// Show `entries` as the listing of `path`.
+fn show_listing(inner: &SidebarInner, path: &str, entries: &[DirEntry]) {
+    inner.state.borrow_mut().set_listing(path, entries);
+    inner.render();
+}
+
+/// The first widget of type `W` under `root` that `wanted` takes.
+fn descendant<W: IsA<gtk4::Widget>>(root: &gtk4::Widget, wanted: &dyn Fn(&W) -> bool) -> Option<W> {
+    if let Some(found) = root.downcast_ref::<W>().filter(|found| wanted(found)) {
+        return Some(found.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(node) = child {
+        if let Some(found) = descendant(&node, wanted) {
+            return Some(found);
+        }
+        child = node.next_sibling();
+    }
+    None
+}
+
+/// Once the prompt titled `title` is up, run `meanwhile`, type `typed`
+/// into it, if anything, and press OK.
+fn answer_prompt(
+    title: &'static str,
+    typed: Option<&'static str>,
+    meanwhile: impl FnOnce() + 'static,
+) {
+    glib::idle_add_local_once(move || {
+        let prompt = gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|toplevel| toplevel.downcast::<gtk4::Window>().ok())
+            .find(|window| window.is_visible() && window.title().as_deref() == Some(title))
+            .expect("the prompt is up");
+        meanwhile();
+        let prompt = prompt.upcast_ref::<gtk4::Widget>();
+        if let Some(typed) = typed {
+            let entry = descendant::<gtk4::Entry>(prompt, &|_| true).expect("an entry");
+            entry.set_text(typed);
+        }
+        let ok = |button: &gtk4::Button| button.label().as_deref() == Some("OK");
+        descendant(prompt, &ok).expect("OK").emit_clicked();
+    });
+}
+
+/// Rename, New folder, Upload and the row menu act in the directory
+/// they were started in, though a listing replaces it meanwhile.
+pub(in crate::ui) fn an_operation_stays_in_the_directory_it_was_started_in() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let sidebar = SftpSidebar::new();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    sidebar.attach_client(SftpClient::from_parts(tx, shutdown));
+    let window = gtk4::Window::new();
+    window.set_child(Some(sidebar.widget()));
+    window.present();
+    let inner = &sidebar.inner;
+    inner.state.borrow_mut().attach();
+    let in_a = |is_dir| {
+        show_listing(inner, "/a", &[entry("x", is_dir)]);
+        inner.widgets.selection.set_selected(1);
+    };
+    let move_to_b = || {
+        let inner = Rc::clone(inner);
+        move || show_listing(&inner, "/b", &[entry("x", false)])
+    };
+    let mut sent = Vec::new();
+
+    in_a(false);
+    answer_prompt("Rename", Some("y"), move_to_b());
+    inner.rename_selected();
+    let SftpCommand::Rename { from, to, .. } = next_command(&mut rx) else {
+        panic!("no rename was sent");
+    };
+    sent.push(format!("rename {from} to {to}"));
+
+    in_a(false);
+    answer_prompt("New Folder", Some("y"), move_to_b());
+    inner.mkdir();
+    let SftpCommand::Mkdir { path, .. } = next_command(&mut rx) else {
+        panic!("no folder was asked for");
+    };
+    sent.push(format!("mkdir {path}"));
+
+    in_a(false);
+    let picked = inner.upload_answer();
+    move_to_b()();
+    let files = gio::ListStore::new::<gio::File>();
+    files.append(&gio::File::for_path("/local/notes.txt"));
+    picked(Ok(files.upcast()));
+    let (_, remote, _) = expect_upload(&mut rx);
+    sent.push(format!("upload to {remote}"));
+
+    // The menu of a directory: Open lists it.
+    // The unanswered commands above render once more, which would drop
+    // the selection.
+    settle();
+    in_a(true);
+    inner.show_row_menu(1.0, 1.0);
+    move_to_b()();
+    // The one that hangs off the listing; the column headers have their own.
+    let row_menu = |menu: &gtk4::PopoverMenu| {
+        let parent = menu.parent();
+        parent.is_some_and(|parent| parent.is::<gtk4::ScrolledWindow>())
+    };
+    let menu = descendant(sidebar.widget(), &row_menu).expect("the menu");
+    menu.activate_action("row.open", None).expect("Open");
+    let path = loop {
+        // The failed rename and folder above may have asked for listings.
+        if let SftpCommand::Cd { path, .. } = next_command(&mut rx) {
+            break path;
+        }
+    };
+    sent.push(format!("open {path}"));
+
+    assert_eq!(
+        sent,
+        [
+            "rename /a/x to /a/y",
+            "mkdir /a/y",
+            "upload to /a/notes.txt",
+            "open /a/x",
+        ]
+    );
+    window.destroy();
+    sidebar.detach();
+    settle();
+}
+
 /// Dropping the last handle frees the sidebar, and with it the SFTP
 /// task's command sender, so the task ends (doc 07 §Connection model).
 pub(in crate::ui) fn a_dropped_sidebar_is_freed() {
