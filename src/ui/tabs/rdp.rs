@@ -24,6 +24,7 @@
 //! [`SessionStore`]: crate::store::SessionStore
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
@@ -40,7 +41,7 @@ use tokio_util::sync::CancellationToken;
 use x11rb::rust_connection::RustConnection;
 use zeroize::Zeroizing;
 
-use crate::app::default_db_path;
+use crate::app::{default_db_path, start_successor};
 use crate::rdp::cert::{PROBE_FINGERPRINT, parse_seen_fingerprint};
 use crate::rdp::{
     CERT_ARG_PREFIX, CertDecision, RdpProcess, RdpProcessEvent, RdpSpec, cert_arg, decide,
@@ -80,6 +81,8 @@ const XID_POLL: Duration = Duration::from_millis(50);
 const XID_POLLS_MAX: u32 = 200;
 /// Child discovery, and the `ConfigureWindow` fallback.
 const CONFIGURE_POLL: Duration = Duration::from_millis(250);
+/// How long the instance a relaunch starts may take to open its display.
+const READY_WITHIN: Duration = Duration::from_secs(30);
 /// X input-focus poll.
 const FOCUS_POLL: Duration = Duration::from_millis(150);
 
@@ -561,7 +564,7 @@ fn wait_for_xid(
                 glib::ControlFlow::Break
             }
             XidState::Wayland => {
-                show_wayland_choice(&attempt, &page);
+                show_wayland_choice(&attempt, &page, None);
                 glib::ControlFlow::Break
             }
             XidState::Unmapped if ticks >= XID_POLLS_MAX => {
@@ -958,11 +961,19 @@ fn desktop_has_focus(area: &gtk4::DrawingArea) -> bool {
 }
 
 /// The doc-08 choice for Wayland-native GDK: relaunch under X11 or open
-/// xfreerdp un-embedded. Never a silent second window.
-fn show_wayland_choice(attempt: &Attempt, page: &gtk4::Widget) {
+/// xfreerdp un-embedded. Never a silent second window. `failed` says why a
+/// relaunch did not happen.
+fn show_wayland_choice(attempt: &Attempt, page: &gtk4::Widget, failed: Option<&str>) {
     let relaunch = gtk4::Button::with_label("Relaunch under GDK_BACKEND=x11");
     relaunch.add_css_class("suggested-action");
-    relaunch.connect_clicked(|_| relaunch_under_x11());
+    let for_relaunch = attempt.clone();
+    relaunch.connect_clicked(move |button| {
+        // No other choice while the new instance starts.
+        if let Some(choices) = button.parent() {
+            choices.set_sensitive(false);
+        }
+        relaunch_under_x11(&for_relaunch, std::env::current_exe());
+    });
     let separate = gtk4::Button::with_label("Open window instead");
     let attempt = attempt.clone();
     separate.connect_clicked(move |_| {
@@ -976,25 +987,52 @@ fn show_wayland_choice(attempt: &Attempt, page: &gtk4::Widget) {
         attempt.publish(&page, TransportState::Connecting);
         launch_dial(&attempt, None, None);
     });
-    let view = notice_view(
-        "RDP embedding needs X11",
-        "This display is Wayland-native, and xfreerdp can only embed into an \
-         X11 window. Relaunch Wayterm under XWayland, or open this session \
-         in a separate xfreerdp window.",
-        &[relaunch, separate],
-    );
+    let mut detail = "This display is Wayland-native, and xfreerdp can only embed into an \
+                      X11 window. Relaunch Wayterm under XWayland, or open this session \
+                      in a separate xfreerdp window."
+        .to_string();
+    if let Some(reason) = failed {
+        detail = format!("{detail}\n\nThe relaunch failed and Wayterm is still running: {reason}.");
+    }
+    let view = notice_view("RDP embedding needs X11", &detail, &[relaunch, separate]);
     set_terminal_area(page, &view);
 }
 
-/// Respawn ourselves with `GDK_BACKEND=x11`, then exit this instance.
-fn relaunch_under_x11() {
-    if let Ok(exe) = std::env::current_exe() {
-        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-        let _ = std::process::Command::new(exe)
-            .args(args)
-            .env("GDK_BACKEND", "x11")
-            .spawn();
-    }
+/// Hand over to a new instance under X11, started from `program`. Until that
+/// one is ready, and if it cannot be started, Wayterm keeps running; then the
+/// page says why.
+fn relaunch_under_x11(attempt: &Attempt, program: io::Result<PathBuf>) {
+    let args = std::env::args_os().skip(1).collect();
+    let attempt = attempt.clone();
+    glib::MainContext::default().spawn_local(async move {
+        if let Err(reason) = relaunch(program, args, quit_application).await {
+            tracing::warn!(%reason, "relaunch under X11 failed");
+            if let Some(page) = attempt.page() {
+                show_wayland_choice(&attempt, &page, Some(&reason));
+            }
+        }
+    });
+}
+
+/// Start `program` as this instance's successor and, once it is ready,
+/// `quit`. An error says why there is nothing to quit for.
+async fn relaunch(
+    program: io::Result<PathBuf>,
+    args: Vec<OsString>,
+    quit: impl FnOnce(),
+) -> Result<(), String> {
+    let program = program.map_err(|err| format!("the running program cannot be found: {err}"))?;
+    let handover =
+        tokio::task::spawn_blocking(move || start_successor(&program, &args, READY_WITHIN))
+            .await
+            .map_err(|err| format!("the relaunch task failed: {err}"))??;
+    // Stays open until this process is gone, which the new one waits for.
+    std::mem::forget(handover);
+    quit();
+    Ok(())
+}
+
+fn quit_application() {
     if let Some(app) =
         gtk4::gio::Application::default().and_then(|app| app.downcast::<gtk4::Application>().ok())
     {
@@ -1367,6 +1405,32 @@ pub(in crate::ui) mod gtk_tests {
         let (_, attempt) = open_tab(&notebook);
         crate::ui::tabs::bump_gen(&attempt.page().expect("live"));
         assert!(attempt.cancel.is_cancelled(), "the tab left the dial going");
+    }
+
+    pub(in crate::ui) fn a_failed_relaunch_says_why_and_keeps_the_choice() {
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _runtime = runtime.enter();
+        let notebook = gtk4::Notebook::new();
+        let (_, attempt) = open_tab(&notebook);
+        let page = attempt.page().expect("live");
+        show_wayland_choice(&attempt, &page, None);
+        // What the notice on the page reads, and its row of buttons.
+        let notice = || {
+            let title = page.first_child()?.first_child()?;
+            let text = title.next_sibling().and_downcast::<gtk4::Label>()?;
+            Some((text.text().to_string(), text.next_sibling()?))
+        };
+
+        relaunch_under_x11(&attempt, Ok("/nonexistent/wayterm".into()));
+        let why = "/nonexistent/wayterm could not be started";
+        let told = run_until(Duration::from_secs(5), || {
+            notice().is_some_and(|(text, _)| text.contains(why))
+        });
+        assert!(told, "{:?}", notice().map(|(text, _)| text));
+        let (_, choices) = notice().expect("the notice");
+        assert!(choices.is_sensitive());
+        assert!(choices.first_child() != choices.last_child(), "one choice");
     }
 
     pub(in crate::ui) fn rdp_child_follows_the_area_and_dies_with_the_page() {

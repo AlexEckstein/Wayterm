@@ -188,9 +188,16 @@ Fedora, openSUSE and older releases).
 
 Reparenting needs X11. When the area's surface is not an X11 surface (GDK
 picked Wayland), the tab offers a choice instead of embedding: relaunch
-Wayterm under `GDK_BACKEND=x11` (the current instance exits after
-respawning itself), or open xfreerdp as a separate top-level window.
-Wayterm never silently opens a second window.
+Wayterm under `GDK_BACKEND=x11`, or open xfreerdp as a separate top-level
+window. Wayterm never silently opens a second window.
+
+A relaunch starts the program again with `--relaunched` and a socket as its
+stdin, and the running instance quits only once the new one has said over it
+that its display is open. The new one then waits for the old to be gone
+before it goes on: the old saves the open tabs as it shuts down, and while
+it holds the application name a second launch only raises its window and
+exits. If the program cannot be started, stops early, or says nothing for
+30 s, Wayterm keeps running and the tab says why.
 
 ## VNC
 

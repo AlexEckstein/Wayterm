@@ -242,3 +242,47 @@ fn a_cancelled_attempt_asks_nothing_more_and_starts_nothing_more() {
         );
     }
 }
+
+#[test]
+fn a_relaunch_that_cannot_start_leaves_wayterm_running() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let dir = tempfile::tempdir().expect("a directory");
+    // As Linux names the running program once a package upgrade replaced it.
+    let missing = dir.path().join("wayterm (deleted)");
+    for (program, why) in [
+        (Ok(missing), "wayterm (deleted) could not be started"),
+        (
+            Err(io::Error::other("no /proc")),
+            "cannot be found: no /proc",
+        ),
+        // It starts, then ends before it has a display.
+        (Ok(PathBuf::from("/bin/false")), "exit status: 1"),
+    ] {
+        let mut quit = false;
+        let outcome = runtime.block_on(relaunch(program, Vec::new(), || quit = true));
+        assert!(!quit, "quit with nothing to take over ({why})");
+        let reason = outcome.expect_err("a failed relaunch");
+        assert!(reason.contains(why), "{reason}");
+    }
+}
+
+#[test]
+fn a_relaunch_quits_once_the_new_instance_is_ready() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    // Ready only as the relaunch must start it, and only after a moment.
+    let successor = r#"[ "$0" = --relaunched ] && [ "$GDK_BACKEND" = x11 ] || exit 3
+        sleep 0.3
+        printf 'ready\n' >&0"#;
+    let args = vec!["-c".into(), successor.into()];
+    let started = std::time::Instant::now();
+    let mut quit_after = None;
+    let outcome = runtime.block_on(relaunch(Ok("/bin/sh".into()), args, || {
+        quit_after = Some(started.elapsed());
+    }));
+    outcome.expect("the relaunch");
+    let quit_after = quit_after.expect("the old instance stayed");
+    assert!(
+        quit_after >= Duration::from_millis(300),
+        "quit before the new instance was ready: {quit_after:?}"
+    );
+}
