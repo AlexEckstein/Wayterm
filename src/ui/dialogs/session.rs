@@ -540,7 +540,8 @@ impl SessionDialog {
             .collect();
         let folder = form.dropdown("Folder:", &folder_names);
         let host = form.entry("Host:", "");
-        let port = form.spin("Port:", 1.0, 65535.0);
+        // 0 is the type's default port.
+        let port = form.spin("Port:", 0.0, 65535.0);
         let username = form.entry("Username:", "");
         let auth = form.dropdown("Auth Method:", &AUTH_LABELS);
         let icon = IconPicker::new(session_type_icon(&SessionType::SSH));
@@ -758,7 +759,7 @@ impl SessionDialog {
             });
         groups.apply(widgets.session_type.selected());
         // The handler above only runs on a change, so a new session would
-        // otherwise start at the spin's minimum (1); `fill` overrides this
+        // otherwise start at the spin's minimum (0); `fill` overrides this
         // when editing.
         let initial_type = session_type_from_index(widgets.session_type.selected());
         widgets.port.set_value(
@@ -1077,6 +1078,16 @@ pub(in crate::ui) mod gtk_tests {
         assert_eq!(seen, (true, true, false), "stayed, reason shown, then open");
         let names: Vec<_> = saved.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["web", "web"]);
+    }
+
+    /// 0 in the Port box means the type's default (doc 09), so the box takes
+    /// it.
+    pub(in crate::ui) fn the_port_box_takes_zero() {
+        let dialog = SessionDialog::new_session(&gtk4::Window::new(), &[], &[]);
+        let port = &dialog.widgets.port;
+        port.set_text("0");
+        port.update();
+        assert_eq!(port.value(), 0.0);
     }
 
     pub(in crate::ui) fn a_saved_secret_shows_and_is_forgotten_on_ok_only() {
