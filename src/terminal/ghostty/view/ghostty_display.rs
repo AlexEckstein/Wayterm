@@ -649,6 +649,12 @@ fn glyphs_on_the_grid(backend: &GhosttyBackend, view: &GhosttyView) {
             assert!(inked(x..x + 1, y..y + 1), "no line in cell {col}");
         }
     }
+
+    // Blank cells are struck through with no glyph beside them.
+    backend.write(b"\r\n\x1b[9m    \x1b[0m");
+    let y = 2 * ch + metrics.strike.0 as usize;
+    let x = cw + cw / 2;
+    assert!(render(view)(x..x + 1, y..y + 1), "no line over blank cells");
 }
 
 /// The cursor's shapes on an empty cell, the hollow block of an unfocused

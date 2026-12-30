@@ -409,7 +409,7 @@ says so (§Backend selection).
   a ZWJ sequence, a flag, an emoji with its variation selector — is shaped
   together and sits at that cell; a wide cluster's tail cell adds a blank,
   so the cells after it keep their columns. Strikethrough is a rectangle
-  across the run, on whole pixels. Underlines have runs of their own, of
+  across the run, blank cells included, on whole pixels. Underlines have runs of their own, of
   equal style and color, so a line carries on under text that changes
   color, and they are drawn in the cell's underline color, otherwise the
   text color, fading with faint text and absent under hidden text. Single
