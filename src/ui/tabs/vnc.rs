@@ -127,6 +127,23 @@ pub fn wheel_bit(dy: f64) -> Option<u8> {
     }
 }
 
+/// Touchpad travel, in surface pixels, that makes one wheel notch.
+const NOTCH_PIXELS: f64 = 50.0;
+
+/// The whole wheel notches in one scroll step, negative for up, and the
+/// fraction left for the next. Touchpads and high-resolution wheels send many
+/// small steps, so each only adds to `carry`; reversing direction drops it.
+pub fn wheel_notches(carry: f64, delta: f64, unit: gdk::ScrollUnit) -> (i32, f64) {
+    let notches = match unit {
+        gdk::ScrollUnit::Surface => delta / NOTCH_PIXELS,
+        _ => delta,
+    };
+    let carry = if carry * notches < 0.0 { 0.0 } else { carry };
+    let total = carry + notches;
+    let whole = total.trunc();
+    (whole as i32, total - whole)
+}
+
 /// `mask` with `bit` set or cleared.
 pub fn apply_button(mask: u8, bit: u8, down: bool) -> u8 {
     if down { mask | bit } else { mask & !bit }
@@ -189,6 +206,8 @@ pub(crate) struct View {
     /// The keys down on the remote, by hardware keycode: the keysym sent for
     /// each.
     held: RefCell<HashMap<u32, u32>>,
+    /// The part of a wheel notch scrolled so far ([`wheel_notches`]).
+    wheel_carry: Cell<f64>,
     surface: RefCell<Option<cairo::ImageSurface>>,
     scratch: RefCell<Vec<u32>>,
 }
@@ -211,6 +230,7 @@ impl View {
             pointer: Cell::new((0.0, 0.0)),
             buttons: Cell::new(0),
             held: RefCell::default(),
+            wheel_carry: Cell::new(0.0),
             surface: RefCell::default(),
             scratch: RefCell::default(),
         })
@@ -287,15 +307,23 @@ impl View {
         self.send_pointer(x, y, mask)
     }
 
-    /// A wheel notch is a press and release of its button bit.
-    fn scrolled(&self, dy: f64) -> bool {
-        let Some(bit) = wheel_bit(dy) else {
+    /// A wheel notch is a press and release of its button bit. `true` if the
+    /// step was for the desktop, whether or not it completed a notch.
+    fn scrolled(&self, dy: f64, unit: gdk::ScrollUnit) -> bool {
+        if self.view_only {
             return false;
-        };
-        let (x, y) = self.pointer.get();
-        let held = self.buttons.get();
-        let pressed = self.send_pointer(x, y, held | bit);
-        self.send_pointer(x, y, held) && pressed
+        }
+        let (notches, rest) = wheel_notches(self.wheel_carry.get(), dy, unit);
+        self.wheel_carry.set(rest);
+        if let Some(bit) = wheel_bit(f64::from(notches)) {
+            let (x, y) = self.pointer.get();
+            let held = self.buttons.get();
+            for _ in 0..notches.unsigned_abs() {
+                self.send_pointer(x, y, held | bit);
+                self.send_pointer(x, y, held);
+            }
+        }
+        dy != 0.0
     }
 
     /// Paint the framebuffer onto `cr`, a `width` x `height` target.
@@ -421,7 +449,7 @@ pub(crate) fn build_area(view: &Rc<View>) -> gtk4::DrawingArea {
 
     let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
     let v = view.clone();
-    scroll.connect_scroll(move |_, _, dy| propagation(v.scrolled(dy)));
+    scroll.connect_scroll(move |scroll, _, dy| propagation(v.scrolled(dy, scroll.unit())));
     area.add_controller(scroll);
     area
 }
@@ -857,6 +885,26 @@ pub(in crate::ui) mod gtk_tests {
         assert_eq!(sent(), [(one_sym, false)]);
     }
 
+    /// Touchpads and high-resolution wheels send many small steps: they add
+    /// up to notches, a press and release of the wheel's button for each.
+    pub(in crate::ui) fn small_scroll_steps_add_up_to_wheel_notches() {
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        let (view, seen) = spy_view(false, red_4x2());
+        let area = build_area(&view);
+        let scroll: gtk4::EventControllerScroll = controller(&area);
+        let step = |dy: f64| scroll.emit_by_name::<bool>("scroll", &[&0.0f64, &dy]);
+        let masks = || released(&seen).1;
+
+        for _ in 0..7 {
+            assert!(step(0.125), "kept for the desktop");
+        }
+        assert_eq!(masks(), [0u8; 0], "less than a notch");
+        assert!(step(0.125));
+        assert_eq!(masks(), [WHEEL_DOWN, 0], "eight eighths are one notch");
+        assert!(step(-2.0));
+        assert_eq!(masks(), [WHEEL_UP, 0, WHEEL_UP, 0], "two notches up");
+    }
+
     fn spy_view(
         view_only: bool,
         pixels: Arc<Mutex<VncPixels>>,
@@ -958,7 +1006,7 @@ pub(in crate::ui) mod gtk_tests {
         assert!(!view.key(sym, true));
         assert!(!view.moved(1.0, 1.0));
         assert!(!view.button(1, true, 1.0, 1.0));
-        assert!(!view.scrolled(-1.0));
+        assert!(!view.scrolled(-1.0, gdk::ScrollUnit::Wheel));
         assert!(seen.borrow().is_empty());
 
         // A mid-session resize rebuilds the surface without a hiccup.
