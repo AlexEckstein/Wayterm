@@ -32,6 +32,8 @@ use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use crate::store::model::RDP_COLOR_DEPTHS;
+
 /// How long the child must stay alive (with no `ERRCONNECT_*` on stderr)
 /// before [`RdpProcessEvent::Connected`] is emitted.
 pub const CONNECTED_DELAY: Duration = Duration::from_secs(15);
@@ -99,9 +101,12 @@ pub fn build_args(spec: &RdpSpec, parent_xid: Option<u32>) -> Vec<String> {
     if let Some(domain) = &spec.domain {
         args.push(format!("/d:{domain}"));
     }
-    args.push(format!("/w:{}", spec.width));
-    args.push(format!("/h:{}", spec.height));
-    if let Some(depth) = spec.depth {
+    // Imported sessions can carry a size of 0 and any depth; both count as
+    // unset.
+    let or_default = |side, default| if side == 0 { default } else { side };
+    args.push(format!("/w:{}", or_default(spec.width, 1024)));
+    args.push(format!("/h:{}", or_default(spec.height, 768)));
+    if let Some(depth) = spec.depth.filter(|d| RDP_COLOR_DEPTHS.contains(d)) {
         args.push(format!("/bpp:{depth}"));
     }
     args.push("/from-stdin:force".to_string());

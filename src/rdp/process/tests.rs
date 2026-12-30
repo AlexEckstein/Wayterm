@@ -76,6 +76,18 @@ fn unset_optionals_disappear_and_off_toggles_spell_out() {
 }
 
 #[test]
+fn a_zero_size_and_an_unknown_depth_count_as_unset() {
+    let spec = RdpSpec {
+        width: 0,
+        height: 0,
+        depth: Some(99),
+        ..full_spec()
+    };
+    let args = build_args(&spec, None);
+    assert_eq!(args[3..6], ["/w:1024", "/h:768", "/from-stdin:force"]);
+}
+
+#[test]
 fn an_ipv6_host_goes_in_brackets() {
     for host in ["2001:db8::5", "[2001:db8::5]"] {
         let spec = RdpSpec {
