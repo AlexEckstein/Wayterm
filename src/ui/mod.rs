@@ -63,6 +63,7 @@ mod gtk_tests {
         super::dialogs::session::gtk_tests::ok_waits_for_a_readable_resolution();
         super::dialogs::session::gtk_tests::hidden_forward_rows_do_not_hold_ok();
         super::dialogs::session::gtk_tests::a_failed_save_keeps_the_dialog_open();
+        super::dialogs::session::gtk_tests::a_fixed_field_drops_its_error();
         super::dialogs::session::gtk_tests::the_port_box_takes_zero();
         super::dialogs::session::gtk_tests::the_auth_method_is_in_the_ssh_group();
         super::dialogs::session::gtk_tests::terminal_overrides_prefill_and_follow_the_type();

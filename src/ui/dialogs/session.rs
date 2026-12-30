@@ -265,6 +265,10 @@ impl Widgets {
     /// Show why OK cannot save `fields`, if saving would lose something from
     /// the selected type's group; `false` when it can.
     fn refuses(&self, fields: &DialogFields, peers: &[SessionConfig]) -> bool {
+        // What an earlier OK said may no longer hold. The jump host's
+        // message follows the dropdown.
+        self.forward_error.set_text("");
+        self.resolution_message.set_visible(false);
         let refusal = match session_type_from_index(fields.type_index) {
             SessionType::SSH => self
                 .forward_rules
@@ -1078,6 +1082,26 @@ pub(in crate::ui) mod gtk_tests {
         assert_eq!(seen, (true, true, false), "stayed, reason shown, then open");
         let names: Vec<_> = saved.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["web", "web"]);
+    }
+
+    /// An error OK showed goes once the field is fixed, also when the dialog
+    /// stays open because the save failed.
+    pub(in crate::ui) fn a_fixed_field_drops_its_error() {
+        let parent = gtk4::Window::new();
+        let dialog = SessionDialog::new_session(&parent, &[], &[]);
+        let (shown, _) = drive(
+            dialog,
+            |_| Err("database or disk is full".into()),
+            |w, window| {
+                w.session_type.set_selected(TYPE_INDEX_RDP);
+                ["800*600", "800x600"].map(|typed| {
+                    w.rdp_resolution.set_text(typed);
+                    click_ok(window);
+                    w.resolution_message.is_visible()
+                })
+            },
+        );
+        assert_eq!(shown, [true, false]);
     }
 
     /// 0 in the Port box means the type's default (doc 09), so the box takes
