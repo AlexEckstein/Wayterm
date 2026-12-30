@@ -39,7 +39,9 @@ sidebar detaches the same way (doc 03 §Closing a tab).
 
 The sidebar, top to bottom:
 
-- a path bar (Enter navigates);
+- a path bar (Enter navigates). It shows the directory listed, except
+  while it holds a path typed and not yet entered: a listing that answers
+  then leaves it, until Enter or a directory opened from the listing;
 - a toolbar: Upload, Download, Delete, Rename, Refresh, New folder;
 - an inline error line, shown only while there is an error;
 - the listing (§Listing);

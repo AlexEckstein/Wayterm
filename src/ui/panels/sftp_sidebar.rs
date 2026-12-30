@@ -62,6 +62,9 @@ struct SidebarInner {
     local: bool,
     widgets: Widgets,
     state: RefCell<SftpView>,
+    /// What the path bar was last set to, or entered with: while it holds
+    /// anything else, someone is typing there.
+    path_shown: RefCell<String>,
     /// The live SFTP task, once [`SftpSidebar::attach`] has been called.
     attached: RefCell<Option<Attached>>,
     /// What to attach to on the first show (`sftp_on_connect` off, or a
@@ -143,6 +146,7 @@ impl SftpSidebar {
             local,
             widgets: Widgets::new(local),
             state: RefCell::new(state),
+            path_shown: RefCell::new(START_PATH.to_string()),
             attached: RefCell::new(None),
             deferred: RefCell::new(None),
             shell_probe: ShellProbe::default(),
@@ -353,7 +357,10 @@ impl SidebarInner {
         let widgets = &self.widgets;
 
         // Enter in the path bar navigates to what is typed.
-        let go = self.weakly(|inner, path: String| inner.cd(path));
+        let go = self.weakly(|inner, path: String| {
+            inner.release_path_entry();
+            inner.cd(path)
+        });
         widgets
             .path_entry
             .connect_activate(move |entry| _ = go(entry.text().into()));
@@ -459,7 +466,11 @@ impl SidebarInner {
             Some(join_path(dir, &row.name))
         };
         match target {
-            Some(target) if row.is_dir => self.cd(target),
+            Some(target) if row.is_dir => {
+                // Going by the listing drops a path typed but not entered.
+                self.release_path_entry();
+                self.cd(target)
+            }
             Some(target) => self.open_file(target, ask),
             None => {}
         }
@@ -527,10 +538,22 @@ impl SidebarInner {
         buttons.cancel.set_sensitive(toolbar.cancel);
     }
 
-    /// Reset the path bar to the directory actually shown.
+    /// Reset the path bar to the directory actually shown, unless it
+    /// holds a path still being typed.
     fn sync_path_entry(&self) {
+        let entry = &self.widgets.path_entry;
+        if entry.text() != self.path_shown.borrow().as_str() {
+            return;
+        }
         let text = self.state.borrow().path_text.clone();
-        self.widgets.path_entry.set_text(&text);
+        self.path_shown.replace(text.clone());
+        entry.set_text(&text);
+    }
+
+    /// Let the next listing replace what the path bar holds.
+    fn release_path_entry(&self) {
+        let text = self.widgets.path_entry.text();
+        self.path_shown.replace(text.into());
     }
 
     fn client(&self) -> Option<SftpClient> {

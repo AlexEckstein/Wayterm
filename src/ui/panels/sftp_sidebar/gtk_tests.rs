@@ -707,6 +707,54 @@ pub(in crate::ui) fn one_transfer_at_a_time_writes_a_file() {
     assert!(inner.writers.borrow().is_empty(), "a file stayed taken");
 }
 
+type Listing = oneshot::Sender<Result<Vec<DirEntry>, String>>;
+
+fn expect_listing(rx: &mut mpsc::Receiver<SftpCommand>) -> (String, Listing) {
+    match next_command(rx) {
+        SftpCommand::Cd { path, reply } => (path, reply),
+        _ => panic!("no listing was asked for"),
+    }
+}
+
+/// A listing that answers while a path is being typed leaves the path
+/// bar alone. Enter, or going by the listing, hands it back.
+pub(in crate::ui) fn a_listing_leaves_a_typed_path_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    let bar = &inner.widgets.path_entry;
+    let docs = || vec![entry("docs", true)];
+    inner.cd("/srv".into());
+    expect_listing(&mut rx).1.send(Ok(docs())).unwrap();
+    settle();
+    assert_eq!(bar.text(), "/srv");
+
+    inner.refresh();
+    let (_, pending) = expect_listing(&mut rx);
+    bar.set_text("/srv/do");
+    pending.send(Ok(docs())).unwrap();
+    settle();
+    assert_eq!(bar.text(), "/srv/do", "the typed path was replaced");
+
+    bar.emit_by_name::<()>("activate", &[]);
+    let (path, reply) = expect_listing(&mut rx);
+    assert_eq!(path, "/srv/do");
+    reply.send(Err("no such file".into())).unwrap();
+    settle();
+    assert_eq!(bar.text(), "/srv", "back to the directory shown");
+
+    bar.set_text("/half");
+    inner
+        .widgets
+        .column_view
+        .emit_by_name::<()>("activate", &[&1u32]);
+    expect_listing(&mut rx).1.send(Ok(docs())).unwrap();
+    settle();
+    assert_eq!(bar.text(), "/srv/docs");
+    sidebar.detach();
+    settle();
+}
+
 /// Dropping the last handle frees the sidebar, and with it the SFTP
 /// task's command sender, so the task ends (doc 07 §Connection model).
 pub(in crate::ui) fn a_dropped_sidebar_is_freed() {
