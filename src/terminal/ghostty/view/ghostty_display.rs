@@ -132,6 +132,7 @@ fn view_draws_sizes_and_types() {
     links_hover_and_open(&backend, &view, &mut rx);
     shell_marks(&backend, &view, &mut rx);
     input_method(&backend, &view, &mut rx);
+    text_scale(&view);
     window.close();
 
     // The factory follows the installed preference; VTE is the default.
@@ -1253,6 +1254,30 @@ fn blinking_text(backend: &GhosttyBackend, view: &GhosttyView) {
     assert!(!timer() && !off());
     wait(phase * 2, &|| off());
     assert!(!timer() && !off(), "a blink-free frame toggled");
+}
+
+/// A new text scale, as Large Text sets it, measures the cell again and
+/// refits the grid to the same window.
+fn text_scale(view: &GhosttyView) {
+    let settings = gtk4::Settings::default().expect("settings");
+    let dpi = settings.gtk_xft_dpi();
+    let cols = || view.shared().unwrap().engine.size().0;
+    let pump = || {
+        let context = glib::MainContext::default();
+        for _ in 0..50 {
+            context.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    let (cell, fitted) = (view.cell_size(), cols());
+    // In GTK's 1024ths of a dot; 96 where nothing set one.
+    settings.set_gtk_xft_dpi(2 * if dpi > 0 { dpi } else { 96 * 1024 });
+    pump();
+    assert!(view.cell_size().0 > cell.0, "{cell:?}");
+    assert!(cols() < fitted);
+    settings.set_gtk_xft_dpi(dpi);
+    pump();
+    assert_eq!((view.cell_size(), cols()), (cell, fitted));
 }
 
 /// Options installed as Settings does reach an open view at once and a

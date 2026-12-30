@@ -401,7 +401,8 @@ says so (§Backend selection).
   color, and per run of equal style (bold, italic, strikethrough, faint;
   inverse, the selection and the block cursor swap colors) glyphs that
   Pango picks and shapes but does not place. The cell is the font's "M"
-  rounded up to whole pixels; each glyph goes at its own cell, not where
+  rounded up to whole pixels, measured again when the desktop's text scale
+  or font setup changes; each glyph goes at its own cell, not where
   the font's advances would take it, since those are rarely whole pixels
   and would drift off the grid along a line. A ligature sits at its first
   cell. A cell's whole grapheme cluster — a base with its combining marks,

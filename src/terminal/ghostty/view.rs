@@ -117,6 +117,13 @@ mod imp {
             self.obj().fit_grid(width, height);
         }
 
+        fn system_setting_changed(&self, setting: &gtk4::SystemSetting) {
+            self.parent_system_setting_changed(setting);
+            // The desktop's text scale (the DPI) and its font setup size
+            // the cell under an unchanged font.
+            self.obj().remeasure();
+        }
+
         fn realize(&self) {
             self.parent_realize();
             self.obj().im_realized(true);
@@ -212,6 +219,11 @@ impl GhosttyView {
 
     pub(super) fn set_font(&self, font: &pango::FontDescription) {
         self.imp().font.replace(Some(font.clone()));
+        self.remeasure();
+    }
+
+    /// Measure the cell afresh and fit the grid to it.
+    fn remeasure(&self) {
         self.imp().metrics.set(None);
         self.queue_resize();
         self.queue_draw();
