@@ -97,6 +97,23 @@ fn write_rect_fully_out_of_bounds_or_empty_is_a_no_op() {
 }
 
 #[test]
+fn write_rect_starting_right_of_the_buffer_writes_nothing() {
+    let mut fb = numbered(4, 4);
+    let before = fb.clone();
+    fb.write_rect((10, 3, 1, 1), &wire(&[1])).unwrap();
+    assert_eq!(fb, before);
+}
+
+#[test]
+fn copy_starting_right_of_the_buffer_moves_nothing() {
+    let mut fb = numbered(4, 4);
+    let before = fb.clone();
+    fb.copy((10, 3, 1, 1), (0, 0, 1, 1));
+    fb.copy((0, 0, 1, 1), (10, 3, 1, 1));
+    assert_eq!(fb, before);
+}
+
+#[test]
 fn write_rect_rejects_a_mismatched_stride_and_writes_nothing() {
     let mut fb = VncPixels::new(4, 4);
     let before = fb.clone();

@@ -117,6 +117,10 @@ impl VncPixels {
         let stride = usize::from(self.width);
         let visible_w = w.min(stride.saturating_sub(x));
         let visible_h = h.min(usize::from(self.height).saturating_sub(y));
+        if visible_w == 0 {
+            // Rows starting right of the buffer can index past its end.
+            return Ok(());
+        }
         for row in 0..visible_h {
             let src = &bytes[row * w * 4..(row * w + visible_w) * 4];
             let (src, _) = src.as_chunks::<4>();
@@ -143,6 +147,9 @@ impl VncPixels {
         let h = usize::from(dst.3.min(src.3))
             .min(usize::from(self.height).saturating_sub(dy))
             .min(usize::from(self.height).saturating_sub(sy));
+        if w == 0 {
+            return;
+        }
         let mut move_row = |row: usize| {
             let from = (sy + row) * stride + sx;
             let to = (dy + row) * stride + dx;
