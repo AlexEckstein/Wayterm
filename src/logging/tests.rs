@@ -165,6 +165,49 @@ fn an_invalid_wayterm_log_value_warns_and_falls_back_to_info() {
 }
 
 #[test]
+fn spaces_in_wayterm_log_are_ignored() {
+    let (buffer, guard) = capture(Some("wayterm::x=debug, warn"));
+    tracing::warn!("warn under a spaced list");
+    tracing::info!("info under a spaced list");
+    drop(guard);
+    let output = buffer.contents();
+    assert!(output.contains("warn under a spaced list"), "{output}");
+    assert!(!output.contains("info under a spaced list"), "{output}");
+
+    let (buffer, guard) = capture(Some(" wayterm = debug "));
+    tracing::debug!("debug under a spaced pair");
+    drop(guard);
+    let output = buffer.contents();
+    assert!(output.contains("debug under a spaced pair"), "{output}");
+
+    // Nothing but separators is as good as blank.
+    let (buffer, guard) = capture(Some(" , "));
+    tracing::info!("info under separators");
+    drop(guard);
+    let output = buffer.contents();
+    assert!(output.contains("info under separators"), "{output}");
+}
+
+#[test]
+fn an_unknown_word_in_wayterm_log_warns_and_falls_back_to_info() {
+    for value in ["warning", "wayterm::x=debug,eror"] {
+        let warning = filter_for(Some(value)).1.expect(value);
+        assert!(warning.contains(LOG_ENV), "{warning}");
+        assert!(warning.contains(value), "{warning}");
+        let (buffer, guard) = capture(Some(value));
+        tracing::info!("info under the fallback");
+        tracing::debug!("debug under the fallback");
+        drop(guard);
+        let output = buffer.contents();
+        assert!(output.contains("info under the fallback"), "{output}");
+        assert!(!output.contains("debug under the fallback"), "{output}");
+    }
+    for value in ["DEBUG", "off", "3", "wayterm", "wayterm::sftp,warn"] {
+        assert_eq!(filter_for(Some(value)).1, None, "{value}");
+    }
+}
+
+#[test]
 fn only_wayterm_targets_are_recorded() {
     let (buffer, guard) = capture(Some("trace"));
     tracing::error!(target: "zbus", "a dependency's event");
