@@ -131,7 +131,9 @@ flow control (doc 01 §Threading model).
   which emits `commit`, so injected input reaches every `commit` listener
   like a keystroke. The vte4 `commit` binding reads its text as a
   NUL-terminated UTF-8 string, so bytes it cannot carry (invalid UTF-8,
-  NUL) are queued as `DataOut` directly instead, still in order.
+  NUL) are queued as `DataOut` directly instead, still in order. A key
+  that types a NUL (Ctrl+Space, Ctrl+@) has only `commit`, so the handler
+  restores it from the byte count the signal carries.
 - **Search** sets a PCRE2 regex (case-sensitive) with wrap-around. The
   current match is the selection, and a lone match stays selected when
   stepped; an empty or invalid query clears it.

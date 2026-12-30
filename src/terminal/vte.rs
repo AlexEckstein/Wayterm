@@ -51,8 +51,12 @@ impl VteBackend {
 
         let input = sender.clone();
         let commit = sender.clone();
-        terminal.connect_commit(move |_, data, _| {
-            commit.send(TerminalEvent::DataOut(data.as_bytes().to_vec()));
+        terminal.connect_commit(move |_, data, size| {
+            // The binding reads the text as a C string, which stops at the
+            // NUL a key such as Ctrl+Space types. `size` counts it.
+            let mut bytes = data.as_bytes().to_vec();
+            bytes.resize(size as usize, 0);
+            commit.send(TerminalEvent::DataOut(bytes));
         });
 
         // `resize-window` reports child-initiated resizes as (cols, rows).
@@ -155,6 +159,7 @@ impl TerminalBackend for VteBackend {
     /// `commit` listeners included. The `commit` binding reads its text
     /// as a NUL-terminated UTF-8 string, so anything else (`<0xFF>`,
     /// `<Ctrl-@>`) joins the same queue directly instead — still in order.
+    /// A typed NUL has only that signal, whose byte count restores it.
     fn send_input(&self, data: &[u8]) {
         if std::str::from_utf8(data).is_ok() && !data.contains(&0) {
             self.terminal.feed_child(data);

@@ -1,5 +1,6 @@
-//! Search on a real VTE widget, under xvfb. Alone in its binary because GTK
-//! binds to the first thread that initializes it. To run:
+//! A real VTE widget under xvfb: search, and what else only the widget can
+//! show. Alone in its binary because GTK binds to the first thread that
+//! initializes it. To run:
 //!
 //! ```text
 //! xvfb-run -a cargo test --test vte_search -- --ignored
@@ -10,7 +11,9 @@ use std::time::Duration;
 
 use gtk4::glib;
 use gtk4::prelude::*;
-use wayterm::terminal::{TerminalBackend, VteBackend};
+use tokio::sync::mpsc;
+use vte4::prelude::*;
+use wayterm::terminal::{TerminalBackend, TerminalEvent, VteBackend};
 
 fn write(backend: &VteBackend, text: &str) {
     backend.write(text.as_bytes());
@@ -24,6 +27,16 @@ fn pump() {
         ctx.iteration(false);
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// What the program has been sent since the last call.
+fn sent(rx: &mut mpsc::Receiver<TerminalEvent>) -> Vec<Vec<u8>> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            TerminalEvent::DataOut(data) => Some(data),
+            _ => None,
+        })
+        .collect()
 }
 
 fn walk(backend: &VteBackend, query: &str, reverse: bool, steps: usize) -> Vec<String> {
@@ -49,7 +62,7 @@ fn vte_search_finds_steps_and_clears() {
         move |_, _, message| sink.lock().unwrap().push(message.to_string()),
     );
 
-    let (tx, _rx) = tokio::sync::mpsc::channel(256);
+    let (tx, mut rx) = mpsc::channel(256);
     let backend = VteBackend::new(tx);
     backend.set_size(24, 80);
     backend.set_scrollback_limit(1000);
@@ -103,6 +116,14 @@ fn vte_search_finds_steps_and_clears() {
         backend.search(clearing, false);
         assert_eq!(backend.selected_text(), None, "query {clearing:?}");
     }
+
+    // What a key types is a `commit`: Ctrl+Space is a NUL, Ctrl+Alt+Space
+    // ESC NUL, and the signal's string stops short of either.
+    let terminal = backend.widget().downcast::<vte4::Terminal>().unwrap();
+    sent(&mut rx);
+    terminal.feed_child(b"\0");
+    terminal.feed_child(b"\x1b\0");
+    assert_eq!(sent(&mut rx), [vec![0], vec![0x1b, 0]]);
 
     assert_eq!(*logged.lock().unwrap(), Vec::<String>::new(), "VTE log");
 }
