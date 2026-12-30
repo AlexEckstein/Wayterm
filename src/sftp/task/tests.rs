@@ -470,9 +470,10 @@ async fn a_slow_transfer_that_keeps_moving_completes() {
     assert_eq!(done, Ok(1 << 20), "upload");
 }
 
-/// A server with two directories. `/dir` holds a file, a directory, a link
+/// A server with three directories. `/dir` holds a file, a directory, a link
 /// to each and a link to nothing; `/many` holds `MANY` links to a
-/// directory. A listing reports a link as a link, as OpenSSH's does.
+/// directory, and so does `/hung`, where the target of one never answers.
+/// A listing reports a link as a link, as OpenSSH's does.
 #[derive(Default)]
 struct LinkServer {
     path: String,
@@ -511,7 +512,7 @@ impl russh_sftp::server::Handler for LinkServer {
             return Err(StatusCode::Eof);
         }
         let link = |name: String| File::new(name, attrs(0o120_777, 3, 0));
-        let files = if self.path == "/many" {
+        let files = if self.path != "/dir" {
             (0..MANY).map(|n| link(format!("{n}"))).collect()
         } else {
             vec![
@@ -533,7 +534,10 @@ impl russh_sftp::server::Handler for LinkServer {
         let attrs = match path.as_str() {
             "/dir/to-dir" => attrs(0o040_700, 4096, 86_400),
             "/dir/to-file" => attrs(0o100_600, 9, 86_400),
-            _ if path.starts_with("/many/") => attrs(0o040_700, 4096, 86_400),
+            "/hung/10" => std::future::pending().await,
+            _ if path.starts_with("/many/") || path.starts_with("/hung/") => {
+                attrs(0o040_700, 4096, 86_400)
+            }
             _ => return Err(StatusCode::NoSuchFile),
         };
         Ok(Attrs { id, attrs })
@@ -543,7 +547,8 @@ impl russh_sftp::server::Handler for LinkServer {
 #[tokio::test]
 async fn a_link_is_listed_as_what_it_points_to() {
     let sftp = Arc::new(session_with(LinkServer::default()).await);
-    let entries = list_dir(&sftp, "/dir").await.expect("a listing");
+    let failed = AtomicBool::new(false);
+    let entries = list_dir(&sftp, "/dir", &failed).await.expect("a listing");
     let shown: Vec<_> = entries
         .iter()
         .map(|entry| {
@@ -631,10 +636,49 @@ async fn links_are_followed_a_bounded_number_at_a_time() {
     }));
 
     let sftp = Arc::new(new_session(ours).await.expect("a session"));
-    let entries = list_dir(&sftp, "/many").await.expect("a listing");
+    let failed = AtomicBool::new(false);
+    let entries = list_dir(&sftp, "/many", &failed).await.expect("a listing");
     assert_eq!(entries.len(), MANY);
     assert!(entries.iter().all(|entry| entry.is_dir));
     assert_eq!(most.load(Ordering::SeqCst), LINK_STATS);
+}
+
+/// The listing of `path` the task answers with.
+async fn listed(tx: &mpsc::Sender<SftpCommand>, path: &str) -> Vec<DirEntry> {
+    let (reply, answer) = oneshot::channel();
+    let path = path.into();
+    tx.send(SftpCommand::Cd { path, reply }).await.unwrap();
+    let answer = timeout(Duration::from_secs(3600), answer).await;
+    answer
+        .expect("no end")
+        .expect("a reply")
+        .expect("a listing")
+}
+
+/// The server answers one request at a time, so a link whose target hangs
+/// holds every request behind it.
+#[tokio::test(start_paused = true)]
+async fn a_link_that_hangs_the_server_costs_one_wait() {
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(run_sftp_task(rx, CancellationToken::new(), || async {
+        Ok(session_with(LinkServer::default()).await)
+    }));
+
+    let started = Instant::now();
+    assert_eq!(listed(&tx, "/hung").await.len(), MANY);
+    let waited = started.elapsed().as_secs();
+    assert!(
+        waited <= REQUEST_TIMEOUT_SECS,
+        "the listing took {waited} s"
+    );
+
+    // That server is still stuck: the next command needs a new session.
+    let started = Instant::now();
+    assert_eq!(listed(&tx, "/dir").await.len(), 5);
+    assert_eq!(started.elapsed().as_secs(), 0);
+
+    drop(tx);
+    task.await.unwrap();
 }
 
 /// Notes the mode each OPEN asks a new file to have.

@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{Config, SftpSession};
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -217,7 +218,7 @@ async fn dispatch(
 ) {
     match cmd {
         SftpCommand::Cd { path, reply } => {
-            let _ = reply.send(noted(failed, list_dir(&session, &path).await));
+            let _ = reply.send(noted(failed, list_dir(&session, &path, failed).await));
         }
         SftpCommand::Delete { path, reply } => {
             let _ = reply.send(noted(failed, delete(&session, &path).await));
@@ -268,8 +269,13 @@ async fn dispatch(
 
 /// List `path`: directories first, then case-insensitive by name. A link
 /// shows as what it points to, so a linked directory opens; one that cannot
-/// be followed shows as itself.
-async fn list_dir(sftp: &Arc<SftpSession>, path: &str) -> Result<Vec<DirEntry>, String> {
+/// be followed shows as itself. A link that goes unanswered ends the
+/// following and is noted in `failed`.
+async fn list_dir(
+    sftp: &Arc<SftpSession>,
+    path: &str,
+    failed: &AtomicBool,
+) -> Result<Vec<DirEntry>, String> {
     let mut entries = Vec::new();
     let mut links = Vec::new();
     for entry in sftp.read_dir(path).await.map_err(text)? {
@@ -292,8 +298,15 @@ async fn list_dir(sftp: &Arc<SftpSession>, path: &str) -> Result<Vec<DirEntry>, 
         let Some(done) = stats.join_next().await else {
             break;
         };
-        if let Ok((index, Ok(target))) = done {
-            entries[index].1 = target;
+        match done {
+            Ok((index, Ok(target))) => entries[index].1 = target,
+            // The server answers one request at a time, so a target that
+            // hangs holds up every request behind it, in this session.
+            Ok((_, Err(SftpError::Timeout))) => {
+                failed.store(true, Ordering::SeqCst);
+                break;
+            }
+            _ => {}
         }
     }
 
