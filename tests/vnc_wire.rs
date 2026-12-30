@@ -315,7 +315,8 @@ async fn a_frame_of_many_rectangles_lands_promptly() {
     })
     .await;
     let took = sent.elapsed();
-    assert!(took < Duration::from_millis(250), "took {took:?}");
+    // A sleep per event takes over 1 s; a busy machine needs up to 0.4 s.
+    assert!(took < Duration::from_millis(600), "took {took:?}");
 
     engine.cancel();
     wait_event(&mut engine.events, |e| matches!(e, VncUiEvent::Ended(_))).await;
