@@ -76,17 +76,6 @@ fn cert_texts_carry_endpoint_and_fingerprints() {
 }
 
 #[test]
-fn newcomer_tracking_ignores_baseline_and_orphans() {
-    assert_eq!(track_newcomer(&[], &[]), None);
-    assert_eq!(track_newcomer(&[1, 2], &[1, 2]), None);
-    assert_eq!(track_newcomer(&[], &[3, 5]), Some(5));
-    assert_eq!(track_newcomer(&[1], &[1, 7]), Some(7));
-    // An orphan in the baseline is never tracked, even when youngest.
-    assert_eq!(track_newcomer(&[1, 9], &[1, 7, 9]), Some(7));
-    assert_eq!(track_newcomer(&[1, 7, 9], &[1, 7, 9]), None);
-}
-
-#[test]
 fn ended_message_names_the_cause_and_tails_stderr() {
     assert_eq!(
         ended_message(Some(3), None, &[]),

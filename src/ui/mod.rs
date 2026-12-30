@@ -153,6 +153,7 @@ mod gtk_tests {
         super::tabs::vnc::gtk_tests::vnc_view_draws_and_routes_input();
         super::tabs::rdp::gtk_tests::the_certificate_dialogs_open_with_no_text_selected();
         super::tabs::rdp::gtk_tests::rdp_embed_builds_and_tracks();
+        super::tabs::rdp::gtk_tests::rdp_tabs_track_only_their_own_windows();
         super::tabs::rdp::gtk_tests::rdp_child_follows_the_area_and_dies_with_the_page();
         super::tabs::key_offer::gtk_tests::the_bar_offers_and_leaves_the_keyboard_alone();
         super::tabs::key_offer::gtk_tests::each_answer_is_kept();

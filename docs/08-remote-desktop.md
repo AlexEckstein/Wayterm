@@ -31,21 +31,24 @@ subprocess and reparents its window into the tab (X11 or XWayland only):
 
 1. The tab realizes an X11-backed `DrawingArea` and polls (every 50 ms)
    until its surface downcasts to `gdk4_x11::X11Surface` and has an XID.
-2. xfreerdp is spawned with `/parent-window:<xid>` (the flag is
-   `/parent-window:`, not `/parent-window-id:`).
-3. One x11rb connection on the GTK thread snapshots the host window's
-   children *before* the spawn, then discovery (after about 1 s, again at
-   about 3 s) tracks only the newcomer past that baseline. A pre-existing
-   child is never ours: GTK keeps its own children under the toplevel, and
-   an orphan from a killed earlier run may linger.
-4. `ConfigureWindow` keeps the tracked child at the area's origin and
-   size, on every resize plus a 250 ms poll fallback; it is unmapped while
-   the tab is hidden.
-5. X input focus moves between the child and GTK (§Keyboard focus).
+2. Each attempt makes a window of its own in the toplevel, the container,
+   over an x11rb connection of its own on the GTK thread. It starts mapped
+   just outside the toplevel, where nothing shows, because xfreerdp waits
+   for its window to become viewable.
+3. xfreerdp is spawned with `/parent-window:<container>` (the flag is
+   `/parent-window:`, not `/parent-window-id:`), so only this attempt's
+   xfreerdp can open a window there, however many tabs are connecting.
+4. Discovery (after about 1 s, again at about 3 s) tracks the window in the
+   container.
+5. `ConfigureWindow` keeps the container at the area's origin and size with
+   the child filling it, on every resize plus a 250 ms poll fallback; both
+   are unmapped while the tab is hidden.
+6. X input focus moves between the child and GTK (§Keyboard focus).
 
-Only the tracked window is configured or focused, and teardown (close,
-Retry, a superseded attempt) terminates only our own process group:
-`SIGTERM`, then `SIGKILL` after 2 s.
+Only those two windows are configured, and focus moves only between the
+child and GTK. Teardown (close, Retry, a superseded attempt) terminates only
+our own process group: `SIGTERM`, then `SIGKILL` after 2 s. The server
+destroys the container when the attempt's connection closes.
 
 ### Keyboard focus
 
@@ -60,7 +63,10 @@ input focus, which Wayterm moves to match GTK's own focus widget:
   GTK focuses a 1×1 child of it, named in the toplevel's
   `_NET_WM_USER_TIME_WINDOW`. Focus is taken from either and handed back
   to that child; focus in any other window (a dialog, another application)
-  is never touched, nor is anything done while the tab is hidden.
+  is never touched, nor is anything done while the tab is hidden. X leaves
+  focus on the container when xfreerdp's window goes away, so it counts as
+  the desktop's and GTK's alike, and is handed back to GTK before the
+  container is hidden.
 - **Clicks on the desktop** go to xfreerdp alone, and X lets one client
   select a window's button presses. Wayterm watches XInput 2 raw presses
   instead and focuses the area when one lands on the child; the wheel does
