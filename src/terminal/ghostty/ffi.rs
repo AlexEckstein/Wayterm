@@ -126,6 +126,8 @@ pub struct WtFrame {
     /// Non-zero when the terminal asks for a blinking cursor (mode 12 or
     /// a DECSCUSR blink variant).
     pub cursor_blinking: u8,
+    /// Non-zero when the top row goes on from a row above the viewport.
+    pub continued: u8,
 }
 
 /// One viewport row's run of search highlight: cells `start..end`.

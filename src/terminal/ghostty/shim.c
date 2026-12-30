@@ -144,6 +144,7 @@ typedef struct {
   uint8_t cursor_has_rgb;
   uint8_t cursor_style; /* GhosttyCursorStyle */
   uint8_t cursor_blinking;
+  uint8_t continued; /* the top row goes on from a row above the viewport */
 } WtFrame;
 
 /* One viewport row's run of search highlight, cells [start, end). */
@@ -1503,6 +1504,7 @@ int wt_ghostty_snapshot(WtGhostty *g, WtFrame *frame, WtCell *cells,
   frame->cursor_y = cursor.viewport_y;
   frame->cursor_style = (uint8_t)cursor.visual_style;
   frame->cursor_blinking = cursor.blinking;
+  frame->continued = 0;
 
   size_t cols = frame->cols;
   if (cap < cols * (size_t)frame->rows) return GHOSTTY_OUT_OF_SPACE;
@@ -1525,8 +1527,14 @@ int wt_ghostty_snapshot(WtGhostty *g, WtFrame *frame, WtCell *cells,
     GhosttyRow row;
     bool row_links = false;
     if (ghostty_render_state_row_get(g->rows, GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
-                                     &row) == GHOSTTY_SUCCESS)
+                                     &row) == GHOSTTY_SUCCESS) {
       ghostty_row_get(row, GHOSTTY_ROW_DATA_HYPERLINK, &row_links);
+      bool continued = false;
+      if (y == 0 &&
+          ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
+                          &continued) == GHOSTTY_SUCCESS)
+        frame->continued = continued;
+    }
     size_t x = 0;
     while (x < cols && ghostty_render_state_row_cells_next(g->cells)) {
       WtCell *cell = &cells[y * cols + x];

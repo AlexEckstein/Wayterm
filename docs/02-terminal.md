@@ -578,6 +578,10 @@ says so (§Backend selection).
   - trailing `.` `,` `;` `:` `!` `?` `'` `*` `(` `[` are left out;
   - what remains has a target: a host name or bracketed IPv6 address, with
     an optional user and numeric port, or for `mailto:` an address.
+  A URL on a line that goes on from above the viewport is none either
+  when only URL characters lie between it and the top left corner: it may
+  be the tail of a longer one.
+
   An OSC 8 link's URI is the program's word: it is not put through
   these rules, only through `may_open`.
 
@@ -910,7 +914,9 @@ power, VTE 0.84.1, two runs agreeing within 10%:
   first one, and a host with an underscore is no link. A link cut off by the
   viewport is not detected: scrolled so its tail is below the bottom edge
   it would open the wrong address, and with its scheme above the top edge
-  nothing marks it as a link. A row broken by the program instead of
+  nothing marks it as a link — nor a whole URL further on in the same
+  wrapped line with no space or other break before it, which cannot be told
+  from the tail of a longer one. A row broken by the program instead of
   soft-wrapped ends a link, so one split by a pager or `tmux` pane is only
   its first row.
 - **Ghostty search:** a query is plain text, not a regular expression as
