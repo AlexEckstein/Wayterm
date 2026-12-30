@@ -19,6 +19,11 @@ fn has_warning(report: &ImportReport, needle: &str) -> bool {
     report.warnings.iter().any(|w| w.text.contains(needle))
 }
 
+/// [`ssh`] for the local user `me`, so that a missing `User` is known.
+fn ssh_as_me(text: &str, base: Option<&Path>) -> Parsed {
+    ssh_config::parse_as(text, base, None, Some("me".to_string()))
+}
+
 // ---- ~/.ssh/config scanner ----
 
 #[test]
@@ -60,11 +65,34 @@ Host bare
     }
     let bare = find(&sessions, "bare");
     assert_eq!(bare.username.as_deref(), Some("first"), "first value wins");
-    assert_eq!(bare.host, None, "host stays empty without HostName");
+    assert_eq!(bare.host.as_deref(), Some("bare"), "the alias is the host");
     assert_eq!(report.templates, 0);
     assert_eq!(report.skipped, 0);
     let others: Vec<_> = report.of_kind(WarningKind::Other).collect();
     assert!(others.is_empty(), "{others:?}");
+}
+
+/// Without `HostName` the alias is the host, and without `User` the login is
+/// this process's user, as ssh takes them. A template gets neither.
+#[test]
+fn ssh_config_defaults_to_the_alias_and_the_local_user() {
+    let id = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .unwrap();
+    let me = String::from_utf8(id.stdout).unwrap();
+    let text = "Host example.com\n  Port 2222\nHost *.corp\n  Port 23\n";
+    let (_, sessions, _) = ssh(text, None);
+    let session = find(&sessions, "example.com");
+    assert_eq!(session.username.as_deref(), Some(me.trim()));
+    assert_eq!(session.host.as_deref(), Some("example.com"));
+    let template = find(&sessions, "*.corp");
+    assert_eq!((&template.host, &template.username), (&None, &None));
+
+    let text = "Host named\n  User them\nHost unnamed\n";
+    let (_, sessions, _) = ssh_as_me(text, None);
+    assert_eq!(find(&sessions, "named").username.as_deref(), Some("them"));
+    assert_eq!(find(&sessions, "unnamed").username.as_deref(), Some("me"));
 }
 
 /// `IdentityFile` brings the key method with its path, unless the path
@@ -147,6 +175,22 @@ fn ssh_config_continuation_line() {
     assert_eq!(find(&sessions, "two").username.as_deref(), Some("u"));
 }
 
+/// A comment ends with its line, a backslash at its end included.
+#[test]
+fn ssh_config_comment_ending_in_a_backslash_ends_there() {
+    let text = "\
+# keys in C:\\ssh\\
+Host prod
+  HostName p
+  User ops # not C:\\ssh\\
+Host last
+  HostName l
+";
+    let (_, sessions, _) = ssh(text, None);
+    assert_eq!(find(&sessions, "last").host.as_deref(), Some("l"));
+    assert_eq!(find(&sessions, "prod").host.as_deref(), Some("p"));
+}
+
 #[test]
 fn ssh_config_wildcards_become_templates_and_negations_skip() {
     let text = "\
@@ -166,9 +210,265 @@ Host !nope
     assert_eq!(template.username.as_deref(), Some("ops"));
     assert_eq!(find(&sessions, "?b").port, Some(23));
     let exact = find(&sessions, "exact");
-    assert_eq!(exact.host.as_deref(), Some("%h.internal"));
+    assert_eq!(exact.host.as_deref(), Some("exact.internal"));
     assert_eq!(report.templates, 2);
     assert_eq!(report.skipped, 2);
+}
+
+/// `#` starts a comment only at the start of a word, as in ssh.
+#[test]
+fn ssh_config_hash_inside_a_word_is_kept() {
+    let text = "\
+Host a#b
+  HostName h#1
+  User ada#1 #a comment
+  IdentityFile \"/keys/a\"#b
+";
+    let (_, sessions, _) = ssh(text, None);
+    let session = find(&sessions, "a#b");
+    assert_eq!(session.host.as_deref(), Some("h#1"));
+    assert_eq!(session.username.as_deref(), Some("ada#1"));
+    assert_eq!(session.key_path.as_deref(), Some("/keys/a#b"));
+}
+
+#[test]
+fn ssh_config_identities_only_takes_true_and_false() {
+    let text = "\
+Host flagged
+  IdentitiesOnly TRUE
+Host unflagged
+  IdentitiesOnly false
+  IdentitiesOnly yes
+Host bad
+  IdentitiesOnly on
+";
+    let (_, sessions, report) = ssh(text, None);
+    assert_eq!(
+        find(&sessions, "flagged").auth_method,
+        Some(AuthMethod::Key)
+    );
+    assert_eq!(find(&sessions, "unflagged").auth_method, None);
+    assert_eq!(find(&sessions, "bad").auth_method, None);
+    assert!(
+        has_warning(&report, "bad: IdentitiesOnly \"on\""),
+        "{:?}",
+        report.warnings
+    );
+}
+
+/// `ServerAliveInterval` is a time (ssh_config(5) TIME FORMATS), and `none`
+/// leaves it for a later line.
+#[test]
+fn ssh_config_server_alive_interval_takes_a_time() {
+    let text = "\
+Host minute
+  ServerAliveInterval 1m
+Host long
+  ServerAliveInterval 1H30m
+Host later
+  ServerAliveInterval none
+  ServerAliveInterval 20
+Host bad
+  ServerAliveInterval +5
+";
+    let (_, sessions, report) = ssh(text, None);
+    let interval = |name| {
+        let options = find(&sessions, name).ssh_options.as_ref();
+        options.and_then(|options| options.keepalive_interval)
+    };
+    assert_eq!(interval("minute"), Some(60));
+    assert_eq!(interval("long"), Some(5400));
+    assert_eq!(interval("later"), Some(20));
+    assert_eq!(interval("bad"), None);
+    let warned: Vec<_> = report.of_kind(WarningKind::Other).collect();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(has_warning(&report, "bad: ServerAliveInterval \"+5\""));
+}
+
+/// `%h` in a `HostName` is the alias and `%%` a percent sign. ssh refuses
+/// any other token, so such a value is kept as written, with a warning.
+#[test]
+fn ssh_config_host_name_tokens() {
+    let text = "\
+Host web1 db1
+  HostName %h.corp.example.com
+Host app.lab
+Host *.lab
+  HostName %h.internal
+Host literal
+  HostName %%h.%h
+Host other
+  HostName %p.example
+Host dangling
+  HostName odd%
+";
+    let (_, sessions, report) = ssh(text, None);
+    let host = |name| find(&sessions, name).host.as_deref();
+    assert_eq!(host("web1"), Some("web1.corp.example.com"));
+    assert_eq!(host("db1"), Some("db1.corp.example.com"));
+    assert_eq!(host("app.lab"), Some("app.lab.internal"));
+    assert_eq!(host("literal"), Some("%h.literal"));
+    assert_eq!(host("other"), Some("%p.example"));
+    assert_eq!(host("dangling"), Some("odd%"));
+    let warned: Vec<_> = report.of_kind(WarningKind::Other).collect();
+    assert_eq!(warned.len(), 2, "{warned:?}");
+    assert!(has_warning(&report, "other: HostName \"%p.example\""));
+    assert!(has_warning(&report, "dangling: HostName \"odd%\""));
+}
+
+/// Every `Host` block matching an alias applies to it, in file order with
+/// the first value winning, negations excluding; a wildcard pattern's
+/// template has only what its own lines set.
+#[test]
+fn ssh_config_every_matching_block_applies_to_an_alias() {
+    let text = "\
+Host web
+  HostName web.example
+  Port 2201
+Host e?rly
+  User first
+Host early
+  User late
+Host bastion
+  HostName bastion.example
+Host *.lab !db.lab
+  User tester
+  ProxyJump bastion
+Host app.lab db.lab
+  Port 2300
+Host *
+  User deploy
+  Port 22
+  IdentityFile /keys/id_work
+  Compression yes
+  ServerAliveInterval 30
+";
+    let (_, sessions, report) = ssh(text, None);
+    let jump = sessions.iter().position(|s| s.name == "bastion").unwrap() as i64;
+
+    let web = find(&sessions, "web");
+    assert_eq!(web.username.as_deref(), Some("deploy"));
+    assert_eq!(web.key_path.as_deref(), Some("/keys/id_work"));
+    assert_eq!(web.auth_method, Some(AuthMethod::Key));
+    assert_eq!(web.port, Some(2201), "first value wins");
+    assert_eq!(
+        web.ssh_options,
+        Some(SshOptions {
+            compression: true,
+            keepalive_interval: Some(30),
+            ..SshOptions::default()
+        })
+    );
+    assert_eq!(web.jump_session_id, None);
+    assert_eq!(
+        find(&sessions, "early").username.as_deref(),
+        Some("first"),
+        "a wildcard block read first wins"
+    );
+    let app = find(&sessions, "app.lab");
+    assert_eq!(app.username.as_deref(), Some("tester"));
+    assert_eq!(app.port, Some(2300));
+    assert_eq!(app.jump_session_id, Some(jump));
+    let excluded = find(&sessions, "db.lab");
+    assert_eq!(excluded.username.as_deref(), Some("deploy"), "negated");
+    assert_eq!(excluded.jump_session_id, None, "negated");
+
+    let lab = find(&sessions, "*.lab");
+    assert_eq!(lab.username.as_deref(), Some("tester"));
+    assert_eq!((&lab.port, &lab.key_path), (&None, &None));
+    let any = find(&sessions, "*");
+    assert_eq!(any.username.as_deref(), Some("deploy"));
+    assert_eq!(any.host, None);
+    assert_eq!(report.templates, 3);
+    assert_eq!(report.skipped, 1);
+}
+
+/// `IdentitiesOnly no` is a value like any other: a later `yes` comes too
+/// late to set the key method.
+#[test]
+fn ssh_config_identities_only_no_wins_over_a_later_yes() {
+    let text = "\
+Host twice
+  IdentitiesOnly no
+Host twice
+  IdentitiesOnly yes
+Host once
+  IdentitiesOnly no
+Host *
+  IdentitiesOnly yes
+";
+    let (_, sessions, _) = ssh(text, None);
+    assert_eq!(find(&sessions, "twice").auth_method, None);
+    assert_eq!(find(&sessions, "once").auth_method, None);
+    assert_eq!(find(&sessions, "*").auth_method, Some(AuthMethod::Key));
+}
+
+/// A `ProxyJump` from a wildcard block reaches the jump host itself too,
+/// which cannot jump through itself.
+#[test]
+fn ssh_config_proxy_jump_from_a_wildcard_skips_the_jump_host() {
+    let text = "Host app\nHost bastion\nHost *\n  ProxyJump bastion\n";
+    let (_, sessions, report) = ssh(text, None);
+    let jump = sessions.iter().position(|s| s.name == "bastion").unwrap() as i64;
+    assert_eq!(find(&sessions, "app").jump_session_id, Some(jump));
+    assert_eq!(find(&sessions, "bastion").jump_session_id, None);
+    assert!(
+        has_warning(&report, "bastion: ProxyJump bastion is the session itself"),
+        "{:?}",
+        report.warnings
+    );
+}
+
+/// ssh ignores a `ProxyJump` that comes after a `ProxyCommand`, so a
+/// wildcard block's jump host does not reach such an alias.
+#[test]
+fn ssh_config_proxy_command_outranks_a_later_proxy_jump() {
+    let text = "\
+Host web
+  ProxyCommand nc %h %p
+Host app
+Host bastion
+Host *
+  ProxyJump bastion
+";
+    let (_, sessions, _) = ssh(text, None);
+    assert_eq!(find(&sessions, "web").jump_session_id, None);
+    assert!(find(&sessions, "app").jump_session_id.is_some());
+}
+
+/// As in ssh, a `Host` line in an included file applies only where the
+/// block holding the `Include` does.
+#[test]
+fn ssh_config_blocks_in_an_include_stay_inside_the_including_block() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("work"),
+        "Host *\n  User worker\nHost work-db home\n  Port 5\nHost lost\n  Port 6\n",
+    )
+    .unwrap();
+    let text = "Host work-*\n  Include work\nHost work-web home\n";
+    let (_, sessions, report) = ssh(text, Some(dir.path()));
+    assert_eq!(
+        find(&sessions, "work-web").username.as_deref(),
+        Some("worker")
+    );
+    let db = find(&sessions, "work-db");
+    assert_eq!(db.username.as_deref(), Some("worker"));
+    assert_eq!(db.port, Some(5));
+    for name in ["home", "lost"] {
+        let s = find(&sessions, name);
+        assert_ne!(s.username.as_deref(), Some("worker"), "{name}");
+        assert_eq!(s.port, None, "{name}");
+    }
+    assert!(
+        has_warning(
+            &report,
+            "lost: ssh never applies the Host block that names it"
+        ),
+        "{:?}",
+        report.warnings
+    );
+    assert!(!has_warning(&report, "home: ssh never"));
 }
 
 #[test]
@@ -199,8 +499,8 @@ Host b
 
 #[test]
 fn ssh_config_global_options_are_reported() {
-    let (_, sessions, report) = ssh("User everyone\nHost a\n", None);
-    assert_eq!(find(&sessions, "a").username, None);
+    let (_, sessions, report) = ssh_as_me("User everyone\nHost a\n", None);
+    assert_eq!(find(&sessions, "a").username.as_deref(), Some("me"));
     assert!(has_warning(&report, "outside any Host block"));
 }
 
@@ -241,6 +541,40 @@ fn ssh_config_include_chain() {
     );
 }
 
+/// `~/` is the home directory, also when more slashes follow it.
+#[test]
+fn ssh_config_include_from_the_home_directory() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("one-slash"), "Host one\n").unwrap();
+    fs::write(home.path().join("two-slashes"), "Host two\n").unwrap();
+    let text = "Include ~/one-slash\nInclude ~//two-slashes\n";
+    let (_, sessions, report) =
+        ssh_config::parse_as(text, None, Some(home.path().to_path_buf()), None);
+    let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["one", "two"], "{:?}", report.warnings);
+}
+
+/// As in glob(7), only a pattern that starts with a dot matches a dot file.
+#[test]
+fn ssh_config_include_glob_skips_dot_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    fs::create_dir(base.join("config.d")).unwrap();
+    fs::write(base.join("config.d/work"), "Host web\n  HostName visible\n").unwrap();
+    let hidden = "Host web\n  HostName hidden\nHost old\n";
+    fs::write(base.join("config.d/.work"), hidden).unwrap();
+
+    let (_, sessions, _) = ssh("Include config.d/*\n", Some(base));
+    assert_eq!(find(&sessions, "web").host.as_deref(), Some("visible"));
+    assert_eq!(sessions.len(), 1);
+    let (_, sessions, _) = ssh("Include config.d/?work\n", Some(base));
+    assert!(sessions.is_empty(), "`?` does not match a leading dot");
+    for pattern in ["config.d/.w*", "config.d/.work"] {
+        let (_, sessions, _) = ssh(&format!("Include {pattern}\n"), Some(base));
+        assert_eq!(find(&sessions, "web").host.as_deref(), Some("hidden"));
+    }
+}
+
 #[test]
 fn ssh_config_include_inside_host_applies_to_that_host() {
     let dir = tempfile::tempdir().unwrap();
@@ -249,7 +583,7 @@ fn ssh_config_include_inside_host_applies_to_that_host() {
         "User shared\nHost other\n  User o\n",
     )
     .unwrap();
-    let (_, sessions, _) = ssh("Host a\n  Include common\n  Port 7\n", Some(dir.path()));
+    let (_, sessions, _) = ssh_as_me("Host a\n  Include common\n  Port 7\n", Some(dir.path()));
     let a = find(&sessions, "a");
     assert_eq!(a.username.as_deref(), Some("shared"));
     assert_eq!(
@@ -257,7 +591,9 @@ fn ssh_config_include_inside_host_applies_to_that_host() {
         Some(7),
         "the including block resumes after the Include"
     );
-    assert_eq!(find(&sessions, "other").username.as_deref(), Some("o"));
+    // The included file's own `Host` line counts only inside `Host a`, so
+    // ssh gives `other` nothing from it.
+    assert_eq!(find(&sessions, "other").username.as_deref(), Some("me"));
 }
 
 #[test]

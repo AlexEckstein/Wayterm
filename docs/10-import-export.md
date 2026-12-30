@@ -91,21 +91,36 @@ source, though only the JSON reader sets more than a key path:
 
 - each exact alias on a `Host` line is one session; wildcard patterns
   become template sessions; negated patterns never do;
+- an alias takes its options from every `Host` block that matches it,
+  wildcard patterns and negations included, as `ssh` does; a template
+  takes them only from the `Host` lines that name its pattern;
 - `Match` blocks and options outside any `Host` are skipped and counted
   in the report;
 - like OpenSSH, the first value obtained for an alias wins;
+- without `HostName` an alias is its own host, and without `User` it gets
+  the local user name, both as `ssh` would take them; a template gets
+  neither;
 - `Include` is followed where it appears: relative paths resolve against
   the chosen file's directory (else `~/.ssh`), `~/` is expanded, globs
-  match files, at most 5 levels deep and cycle-safe; non-regular files
-  are skipped with a warning;
-- mapped: `HostName`, `Port`, `User`, `IdentityFile` (the key path, and
-  with it the key method unless the path holds a `%` token or a `${…}`
-  variable, §Limitations; `none` ignored), `IdentitiesOnly yes` (the key
-  method),
-  `ServerAliveInterval` (the stored keepalive interval), `Compression yes`
-  (doc 04 §Compression; a value other than `yes` or `no` is a warning)
-  and `ProxyJump` (the jump host, resolved to another imported alias).
-  Key files are never read.
+  match files (a dot file only if the pattern starts with a dot), at most
+  5 levels deep and cycle-safe; non-regular files are skipped with a
+  warning; an included file's `Host` lines count only where the block
+  holding the `Include` applies, and an alias `ssh` would never apply its
+  own block to is a warning;
+- mapped: `HostName` (`%h` and `%%` expanded; a value with any other
+  token is a warning and kept as written), `Port`, `User`, `IdentityFile`
+  (the key path, and with it the key method unless the path holds a `%`
+  token or a `${…}` variable, §Limitations; `none` ignored),
+  `IdentitiesOnly` (`yes` or `true`: the key method), `ServerAliveInterval`
+  (the stored keepalive interval, written as a time such as `90` or `1m30s`;
+  `none` sets nothing), `Compression yes` (doc 04 §Compression) and
+  `ProxyJump` (the jump host, resolved to another imported alias; ignored
+  after a `ProxyCommand`, which is not imported, as `ssh` ignores it). A
+  `Port`, `IdentitiesOnly`, `ServerAliveInterval` or `Compression` value
+  that cannot be read is a warning. Key files are never read;
+- `#` starts a comment at the start of a word, not inside one. A line
+  ending in `\` is joined with the next, which `ssh` itself does not do,
+  unless it ends in a comment.
 
 ### Remmina
 
@@ -187,6 +202,12 @@ The JSON import is also how fields the session dialog does not edit
   path is stored as written and cannot be loaded, so it brings no key
   method. `IdentitiesOnly yes` still sets one, and that session cannot
   authenticate.
+- Options before the first `Host` and in `Match` blocks are not applied,
+  so where `ssh` would take a value from one of them, a later one is
+  imported instead.
+- `ssh` tries every `IdentityFile` that applies to a host; an import keeps
+  only the first, so a wildcard block placed above a host's own block gives
+  that host the wildcard's key.
 - A document's `host_keys` are trusted as imported: whoever wrote it
   vouches for those keys, as for the host names. The warning counts them
   but does not show their fingerprints.
