@@ -156,7 +156,7 @@ fn session_persists_across_fresh_connection() {
 }
 
 /// Make session `id` in the database at `path` one the store cannot read.
-pub(super) fn make_unreadable(path: &std::path::Path, id: i64) {
+fn make_unreadable(path: &std::path::Path, id: i64) {
     rusqlite::Connection::open(path)
         .unwrap()
         .execute("UPDATE sessions SET type = 'floppy' WHERE id = ?1", [id])

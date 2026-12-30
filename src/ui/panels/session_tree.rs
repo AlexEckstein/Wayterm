@@ -664,7 +664,10 @@ impl SessionTree {
     fn edit_folder(&self, id: i64) {
         let folder = match self.store.get_folder(id) {
             Ok(folder) => folder,
-            Err(err) => return tracing::warn!(folder = id, error = %err, "failed to load folder"),
+            Err(err) => {
+                tracing::warn!(folder = id, error = %err, "failed to load folder");
+                return self.alert("Could not load the folder", &err);
+            }
         };
         if let Some(edit) = FolderDialog::new(self.parent().as_ref(), &folder).run() {
             self.finish(
@@ -682,7 +685,10 @@ impl SessionTree {
         };
         let folders = match collect_folders(&self.store) {
             Ok(folders) => folders,
-            Err(err) => return tracing::warn!(error = %err, "failed to list folders"),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to list folders");
+                return self.alert("Could not load the folders", &err);
+            }
         };
         let mut peers = collect_peer_sessions(&self.store);
         let dialog = match id {
@@ -696,7 +702,8 @@ impl SessionTree {
                     SessionDialog::edit(&parent, &config, &folders, &peers)
                 }
                 Err(err) => {
-                    return tracing::warn!(session = id, error = %err, "failed to load session");
+                    tracing::warn!(session = id, error = %err, "failed to load session");
+                    return self.alert("Could not load the session", &err);
                 }
             },
         };
@@ -1369,6 +1376,31 @@ pub(in crate::ui) mod gtk_tests {
         tree.finish("create a folder", tree.store.insert_folder("x", Some(999)));
         settle();
         assert_eq!(dismiss_alerts("Could not create a folder"), 1);
+    }
+
+    /// Edit and New that cannot load what they need say so instead of doing
+    /// nothing.
+    pub(in crate::ui) fn a_failed_load_is_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("wayterm.db");
+        let store = Rc::new(SessionStore::open(&path).unwrap());
+        let tree = SessionTree::new(store.clone(), |_| {});
+        let window = gtk4::Window::new();
+        window.set_child(Some(&tree.widget()));
+        let settle = || while glib::MainContext::default().iteration(false) {};
+
+        tree.edit_folder(999);
+        settle();
+        assert_eq!(dismiss_alerts("Could not load the folder"), 1);
+        tree.edit_session(Some(999));
+        settle();
+        assert_eq!(dismiss_alerts("Could not load the session"), 1);
+        let folder = store.insert_folder("A", None).unwrap();
+        super::tests::make_folder_unreadable(&path, folder);
+        tree.edit_session(None);
+        settle();
+        assert_eq!(dismiss_alerts("Could not load the folders"), 1);
+        window.destroy();
     }
 
     /// A long name ellipsizes: the rows fit the tree, and the tree stays

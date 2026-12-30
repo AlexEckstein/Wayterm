@@ -201,8 +201,8 @@ sessions — each with its icon.
 - **Failures:** a folder change, a move, a clone or a delete that the store
   refuses shows an alert; the session dialog shows its own (below). A level
   whose folders or sessions cannot be read is listed without them, the rest
-  as usual. Editing a session whose jump host cannot be read is refused with
-  an alert.
+  as usual. An alert also says why an editor cannot open: what it needs
+  cannot be read, a session's jump host included.
 - The session-tree shortcuts (`edit_session`, `duplicate_session`,
   `delete_session`, `connect_session`) act on the selected row (doc 11
   §Handlers).
