@@ -205,6 +205,20 @@ async fn exit_reports_session_ended_and_reaps_the_child() {
     t.disconnect().await.expect("disconnect after exit");
 }
 
+#[tokio::test]
+async fn an_ended_transport_connects_again() {
+    let (mut t, mut rx) = shell_on("/bin/sh", 256);
+    t.connect().await.expect("connect");
+    t.write(b"exit\n").await.expect("write exit");
+    output_until_ended(&mut rx).await;
+
+    t.connect().await.expect("connect again");
+    assert_eq!(t.state(), TransportState::Connected);
+    t.write(b"echo second-'shell'\n").await.expect("write");
+    output_until(&mut rx, |s| s.contains("second-shell")).await;
+    t.disconnect().await.expect("disconnect");
+}
+
 /// The terminal sends UTF-8, and the line discipline has to be told, or a
 /// Backspace in canonical mode erases one byte of a character.
 #[tokio::test]

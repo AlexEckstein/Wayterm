@@ -478,9 +478,11 @@ async fn read_loop(
 #[async_trait]
 impl Transport for LocalTransport {
     async fn connect(&mut self) -> Result<(), TransportError> {
-        if self.master.is_some() {
+        if self.state.get() == TransportState::Connected {
             return Err(TransportError::ChannelError("already connected".into()));
         }
+        // A shell that exited left its PTY and reader behind.
+        self.disconnect().await?;
         self.state.set(TransportState::Connecting);
 
         let spawned = resolve_shell(&self.shell).and_then(|shell| {

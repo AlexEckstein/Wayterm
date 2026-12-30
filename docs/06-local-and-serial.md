@@ -36,7 +36,8 @@ of a host.
   holds the PTY: what is queued on the master is forwarded first (at most
   64 KiB, so a job that keeps writing cannot delay the end), then the shell
   is reaped and reported as `SessionEnded` (doc 03 §Session end). `EIO` on
-  the master (every slave descriptor closed) ends it the same way.
+  the master (every slave descriptor closed) ends it the same way. An ended
+  transport can `connect` again, which starts a new shell.
   `disconnect` closes the master, which hangs up the PTY (`SIGHUP`); the
   transport reaps the child on disconnect and on drop, sending `SIGKILL`
   after 5 s if a hung-up shell lingers, so no zombie remains.
