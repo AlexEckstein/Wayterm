@@ -22,14 +22,16 @@
 //!   while a source pattern still holds it.
 //! - **GDK keyvals are X11 keysyms** (doc 08): forwarded unchanged, and
 //!   modifiers are plain key events of their own, so there is no modifier
-//!   state machine here.
+//!   state machine here. The view only keeps what is down, to release it when
+//!   the keyboard leaves.
 //! - **No shortcut controller** (doc 08 §Tabs): the page installs only the
-//!   four remote-input controllers; global shortcuts still fire first.
+//!   remote-input controllers; global shortcuts still fire first.
 //! - **Weak page refs in tasks:** a task holding the page strongly would keep
 //!   it alive after the tab is closed, and the engine is cancelled only when
 //!   the page's data drops (`EngineSlot`).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -184,6 +186,9 @@ pub(crate) struct View {
     widget_size: Cell<(i32, i32)>,
     pointer: Cell<(f64, f64)>,
     buttons: Cell<u8>,
+    /// The keys down on the remote, by hardware keycode: the keysym sent for
+    /// each.
+    held: RefCell<HashMap<u32, u32>>,
     surface: RefCell<Option<cairo::ImageSurface>>,
     scratch: RefCell<Vec<u32>>,
 }
@@ -205,6 +210,7 @@ impl View {
             widget_size: Cell::new((0, 0)),
             pointer: Cell::new((0.0, 0.0)),
             buttons: Cell::new(0),
+            held: RefCell::default(),
             surface: RefCell::default(),
             scratch: RefCell::default(),
         })
@@ -225,6 +231,31 @@ impl View {
             keycode: keysym,
             down,
         }))
+    }
+
+    fn key_pressed(&self, keycode: u32, keysym: u32) -> bool {
+        let sent = self.key(keysym, true);
+        if sent {
+            self.held.borrow_mut().insert(keycode, keysym);
+        }
+        sent
+    }
+
+    fn key_released(&self, keycode: u32, keysym: u32) {
+        self.held.borrow_mut().remove(&keycode);
+        self.key(keysym, false);
+    }
+
+    /// The keyboard left the desktop, so no release will reach it: let go of
+    /// every key and button held on the remote.
+    fn release_held(&self) {
+        for keysym in self.held.take().into_values() {
+            self.key(keysym, false);
+        }
+        if self.buttons.replace(0) != 0 {
+            let (x, y) = self.pointer.get();
+            self.send_pointer(x, y, 0);
+        }
     }
 
     fn send_pointer(&self, x: f64, y: f64, buttons: u8) -> bool {
@@ -344,12 +375,17 @@ pub(crate) fn build_area(view: &Rc<View>) -> gtk4::DrawingArea {
 
     let keys = gtk4::EventControllerKey::new();
     let v = view.clone();
-    keys.connect_key_pressed(move |_, key, _, _| propagation(v.key(keysym(key), true)));
+    keys.connect_key_pressed(move |_, key, code, _| propagation(v.key_pressed(code, keysym(key))));
     let v = view.clone();
-    keys.connect_key_released(move |_, key, _, _| {
-        v.key(keysym(key), false);
-    });
+    keys.connect_key_released(move |_, key, code, _| v.key_released(code, keysym(key)));
     area.add_controller(keys);
+
+    // GTK sends no releases to a widget that lost the keyboard, to another
+    // widget or to another window.
+    let keyboard = gtk4::EventControllerFocus::new();
+    let v = view.clone();
+    keyboard.connect_leave(move |_| v.release_held());
+    area.add_controller(keyboard);
 
     let motion = gtk4::EventControllerMotion::new();
     let v = view.clone();
@@ -672,6 +708,90 @@ pub(in crate::ui) mod gtk_tests {
         assert!(focus_within(&desktop), "the current tab's desktop");
 
         retire(&[&background, &current]);
+        window.destroy();
+    }
+
+    /// The controller of type `T` on `area`.
+    fn controller<T: IsA<glib::Object>>(area: &gtk4::DrawingArea) -> T {
+        let controllers = area.observe_controllers();
+        (0..controllers.n_items())
+            .filter_map(|i| controllers.item(i))
+            .find_map(|c| c.downcast::<T>().ok())
+            .expect("the controller")
+    }
+
+    /// The key releases, sorted, and the pointer events' button masks sent
+    /// since the last call.
+    fn released(seen: &RefCell<Vec<X11Event>>) -> (Vec<u32>, Vec<u8>) {
+        let (mut keys, mut masks) = (Vec::new(), Vec::new());
+        for event in seen.borrow_mut().drain(..) {
+            match event {
+                X11Event::KeyEvent(key) if !key.down => keys.push(key.keycode),
+                X11Event::PointerEvent(pointer) => masks.push(pointer.bottons),
+                _ => {}
+            }
+        }
+        keys.sort_unstable();
+        (keys, masks)
+    }
+
+    /// Keys and buttons held on the remote are let go when the desktop loses
+    /// the keyboard, to another widget or to another window.
+    pub(in crate::ui) fn losing_focus_releases_what_is_held() {
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        let (view, seen) = spy_view(false, red_4x2());
+        let area = build_area(&view);
+        let entry = gtk4::Entry::new();
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        root.append(&area);
+        root.append(&entry);
+        let window = gtk4::Window::new();
+        window.set_child(Some(&root));
+        window.present();
+        settle();
+
+        let keys: gtk4::EventControllerKey = controller(&area);
+        let none = gdk::ModifierType::empty();
+        let press = |key: gdk::Key, code: u32| {
+            let sym = keysym(key);
+            assert!(keys.emit_by_name::<bool>("key-pressed", &[&sym, &code, &none]));
+        };
+        let release = |key: gdk::Key, code: u32| {
+            keys.emit_by_name::<()>("key-released", &[&keysym(key), &code, &none]);
+        };
+        let mut held = [gdk::Key::Control_L, gdk::Key::Alt_L].map(keysym);
+        held.sort_unstable();
+
+        area.grab_focus();
+        press(gdk::Key::Control_L, 37);
+        press(gdk::Key::Alt_L, 64);
+        press(gdk::Key::a, 38);
+        release(gdk::Key::a, 38);
+        view.button(1, true, 2.0, 1.0);
+        released(&seen);
+        entry.grab_focus();
+        assert_eq!(released(&seen), (held.to_vec(), vec![0]), "another widget");
+
+        area.grab_focus();
+        entry.grab_focus();
+        assert_eq!(released(&seen), (vec![], vec![]), "nothing left to let go");
+
+        // As with Alt+Tab: the window loses the keyboard, the desktop stays
+        // its focus widget.
+        area.grab_focus();
+        wait_until("the window being active", || window.is_active());
+        press(gdk::Key::Alt_L, 64);
+        released(&seen);
+        let other = gtk4::Window::new();
+        other.present();
+        wait_until("the window losing the keyboard", || !window.is_active());
+        settle();
+        assert_eq!(
+            released(&seen),
+            (vec![keysym(gdk::Key::Alt_L)], vec![]),
+            "another window"
+        );
+        other.destroy();
         window.destroy();
     }
 

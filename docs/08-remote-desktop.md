@@ -213,6 +213,9 @@ MIT/Apache-2.0), so no FFI.
 - Keyboard focus: a connect the user started focuses the desktop, but only
   while its tab is current. One that finishes in the background leaves the
   keyboard where it is.
+- When the desktop loses the keyboard, to another widget, tab or window,
+  every key and mouse button held on it is released: a global shortcut or
+  Alt+Tab does not leave its modifier stuck down on the remote.
 - `vnc_options.view_only` suppresses all input.
 
 ### No encryption
