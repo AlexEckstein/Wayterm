@@ -64,6 +64,7 @@ mod gtk_tests {
         super::dialogs::session::gtk_tests::hidden_forward_rows_do_not_hold_ok();
         super::dialogs::session::gtk_tests::a_failed_save_keeps_the_dialog_open();
         super::dialogs::session::gtk_tests::the_port_box_takes_zero();
+        super::dialogs::session::gtk_tests::the_auth_method_is_in_the_ssh_group();
         super::dialogs::session::gtk_tests::terminal_overrides_prefill_and_follow_the_type();
         super::dialogs::session::gtk_tests::vnc_says_it_is_not_encrypted();
         super::dialogs::session::gtk_tests::fields_scroll_and_spins_leave_the_wheel();

@@ -543,11 +543,11 @@ impl SessionDialog {
         // 0 is the type's default port.
         let port = form.spin("Port:", 0.0, 65535.0);
         let username = form.entry("Username:", "");
-        let auth = form.dropdown("Auth Method:", &AUTH_LABELS);
         let icon = IconPicker::new(session_type_icon(&SessionType::SSH));
         form.add("Icon:", icon.widget());
 
         let mut ssh = FormGrid::new(6);
+        let auth = ssh.dropdown("Auth Method:", &AUTH_LABELS);
         let key_file = KeyFileField::new();
         ssh.span(key_file.widget());
         let secrets = [&PASSWORD, &KEY_PASSPHRASE].map(SecretRows::new);
@@ -1088,6 +1088,13 @@ pub(in crate::ui) mod gtk_tests {
         port.set_text("0");
         port.update();
         assert_eq!(port.value(), 0.0);
+    }
+
+    /// Auth Method shows and hides with the SSH group.
+    pub(in crate::ui) fn the_auth_method_is_in_the_ssh_group() {
+        let dialog = SessionDialog::new_session(&gtk4::Window::new(), &[], &[]);
+        let ssh = &dialog.groups.per_type[TYPE_INDEX_SSH as usize];
+        assert!(dialog.widgets.auth.is_ancestor(ssh));
     }
 
     pub(in crate::ui) fn a_saved_secret_shows_and_is_forgotten_on_ok_only() {

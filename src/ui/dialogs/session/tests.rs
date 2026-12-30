@@ -244,6 +244,24 @@ fn auth_dropdown_keeps_the_stored_method() {
     assert_eq!(saved(None), Some(AuthMethod::Password));
 }
 
+/// The method is part of the SSH group (doc 09): other types store none.
+#[test]
+fn only_ssh_stores_an_auth_method() {
+    let folders = sample_folders();
+    let stored = |type_index| {
+        let fields = DialogFields {
+            type_index,
+            auth_index: auth_index_for(Some(&AuthMethod::Key)),
+            ..Default::default()
+        };
+        config_from_fields(&fields, &folders, &[]).auth_method
+    };
+    assert_eq!(stored(TYPE_INDEX_SSH), Some(AuthMethod::Key));
+    for type_index in [1, 2, 3, 4] {
+        assert_eq!(stored(type_index), None, "type_index {type_index}");
+    }
+}
+
 #[test]
 fn edit_mode_preserves_identity_fields() {
     let folders = sample_folders();

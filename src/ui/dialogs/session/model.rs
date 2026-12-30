@@ -509,7 +509,6 @@ pub fn config_from_fields(
         host: trimmed_opt(&fields.host),
         port,
         username: trimmed_opt(&fields.username),
-        auth_method: Some(auth_method_from_index(fields.auth_index)),
         // Doc 09 defaults `rdp_compression` on; there is no widget for it.
         rdp_compression: kept.map_or(session_type == SessionType::RDP, |b| b.rdp_compression),
         tmux_enabled: fields.tmux_enabled,
@@ -586,9 +585,11 @@ pub fn config_from_fields(
                 config.host_key_policy = kept.host_key_policy.clone();
                 config.ssh_options = kept.ssh_options.clone();
             }
-            if config.auth_method == Some(AuthMethod::Key) {
+            let method = auth_method_from_index(fields.auth_index);
+            if method == AuthMethod::Key {
                 config.key_path = trimmed_opt(&fields.key_path);
             }
+            config.auth_method = Some(method);
             config.ssh_options = with_compression(config.ssh_options, fields.ssh_compression);
             config.jump_session_id = resolve_jump(peers, base.id, fields.jump_session_id);
             config.forward_rules = match rules_from_drafts(&fields.forward_drafts) {
