@@ -133,6 +133,7 @@ fn view_draws_sizes_and_types() {
     shell_marks(&backend, &view, &mut rx);
     input_method(&backend, &view, &mut rx);
     text_scale(&view);
+    bell_rings(&backend, &view);
     window.close();
 
     // The factory follows the installed preference; VTE is the default.
@@ -1260,6 +1261,23 @@ fn blinking_text(backend: &GhosttyBackend, view: &GhosttyView) {
     assert!(!timer() && !off());
     wait(phase * 2, &|| off());
     assert!(!timer() && !off(), "a blink-free frame toggled");
+}
+
+/// BEL rings the desktop's bell, once for a chunk of output; the BEL
+/// that ends an OSC string is none.
+fn bell_rings(backend: &GhosttyBackend, view: &GhosttyView) {
+    let rings: Rc<std::cell::Cell<u32>> = Rc::default();
+    let count = Rc::clone(&rings);
+    let stub = Rc::new(move |_: &GhosttyView| count.set(count.get() + 1));
+    let desktop = view.imp().ring.replace(Some(stub));
+    assert!(desktop.is_some(), "GTK's bell is the default");
+    backend.write(b"\x1b]0;title\x07");
+    assert_eq!(rings.get(), 0);
+    backend.write(b"\x07");
+    assert_eq!(rings.get(), 1);
+    backend.write(b"\x07\x07\x07");
+    assert_eq!(rings.get(), 2);
+    view.imp().ring.replace(desktop);
 }
 
 /// A new text scale, as Large Text sets it, measures the cell again and

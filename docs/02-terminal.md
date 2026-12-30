@@ -395,7 +395,9 @@ says so (§Backend selection).
   the view's directory hook instead (§Reported directory), a clipboard
   write to the view (§GhosttyBackend, Program clipboard), and a
   notification reaches the tray as `Notification` (doc 03 §Tray,
-  Desktop notifications).
+  Desktop notifications). For BEL the view also rings GTK's
+  `error_bell`, once for a chunk of output, which the desktop's own
+  switch for it silences.
 - **`GhosttyView`.** The GTK4 widget. Each frame snapshots the engine and
   paints it with `GtkSnapshot`: one background rectangle per run of equal
   color, and per run of equal style (bold, italic, strikethrough, faint;

@@ -36,6 +36,9 @@ pub use options::install_options;
 /// The font a view starts with, until `set_font`.
 const DEFAULT_FONT: &str = "Monospace 12";
 
+/// Rings the bell; GTK's `error_bell` unless a test stands in.
+type Ring = Rc<dyn Fn(&GhosttyView)>;
+
 mod imp {
     use super::*;
 
@@ -81,6 +84,7 @@ mod imp {
         /// The link a Ctrl+press landed on, until its release.
         pub(super) pressed_link: RefCell<Option<super::Link>>,
         pub(super) launcher: RefCell<Option<super::Launcher>>,
+        pub(super) ring: RefCell<Option<super::Ring>>,
         /// Whether the view has keyboard focus, from the focus controller.
         pub(super) focused: Cell<bool>,
         /// The blink's off phase; a stopped timer leaves it false.
@@ -162,6 +166,8 @@ impl GhosttyView {
         imp.requested.set(shared.engine.size());
         imp.opacity.set(1.0);
         imp.launcher.replace(Some(Rc::new(launch_uri)));
+        imp.ring
+            .replace(Some(Rc::new(|view: &Self| view.error_bell())));
         imp.shared.replace(Some(shared));
         view.set_focusable(true);
         view.set_hexpand(true);
@@ -171,7 +177,26 @@ impl GhosttyView {
         view.install_input();
         view.install_im(gtk4::IMMulticontext::new().upcast());
         view.install_clipboard();
+        view.install_bell();
         view
+    }
+
+    /// Ring for the program's BEL, holding the view weakly as
+    /// [`Self::install_clipboard`] does.
+    fn install_bell(&self) {
+        let view = self.downgrade();
+        let watch = move || {
+            let Some(view) = view.upgrade() else {
+                return;
+            };
+            let ring = view.imp().ring.borrow().clone();
+            if let Some(ring) = ring {
+                ring(&view);
+            }
+        };
+        if let Some(shared) = self.shared() {
+            shared.watchers.bell.borrow_mut().push(Rc::new(watch));
+        }
     }
 
     /// Apply what programs write to the clipboards. The watcher holds the

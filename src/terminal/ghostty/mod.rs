@@ -49,6 +49,8 @@ struct Watchers {
     input: WatchList<InputWatch>,
     output: WatchList<dyn Fn()>,
     directory: WatchList<dyn Fn(&str)>,
+    /// A BEL; [`GhosttyView`] rings.
+    bell: WatchList<dyn Fn()>,
     /// A program's clipboard write; [`GhosttyView`] applies it.
     clipboard: WatchList<ClipboardWatch>,
 }
@@ -68,10 +70,19 @@ impl Shared {
     /// output raises these, so past [`MAX_WAITING_EVENTS`] they are
     /// dropped.
     fn emit(&self, effects: Vec<Effect>) {
+        // One ring for all the BELs of one chunk of output.
+        let mut rung = false;
         for effect in effects {
             let event = match effect {
                 Effect::Pty(reply) => TerminalEvent::DataOut(reply),
-                Effect::Bell => TerminalEvent::Bell,
+                Effect::Bell => {
+                    if !std::mem::replace(&mut rung, true) {
+                        for ring in each(&self.watchers.bell) {
+                            ring();
+                        }
+                    }
+                    TerminalEvent::Bell
+                }
                 Effect::Notification { title, body } => TerminalEvent::Notification { title, body },
                 Effect::Pwd(dir) => {
                     for watch in each(&self.watchers.directory) {
