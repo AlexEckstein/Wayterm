@@ -419,9 +419,9 @@ impl SessionTree {
             "New Folder",
             "new-folder",
             Box::new(move |tree| {
-                if let Some(name) = prompt_text(tree.parent().as_ref(), "New Folder", "New Folder")
-                {
-                    tree.finish("create a folder", tree.store.insert_folder(&name, parent));
+                let typed = prompt_text(tree.parent().as_ref(), "New Folder", "New Folder");
+                if let Some(name) = typed.as_deref().and_then(folder_name) {
+                    tree.finish("create a folder", tree.store.insert_folder(name, parent));
                 }
             }),
         );
@@ -730,6 +730,12 @@ pub fn cloned_session(config: &SessionConfig) -> SessionConfig {
         name: format!("{} (copy)", config.name),
         ..config.clone()
     }
+}
+
+/// The name New Folder creates from what was typed: trimmed, and `None`,
+/// which creates nothing, if that leaves it blank.
+fn folder_name(typed: &str) -> Option<&str> {
+    Some(typed.trim()).filter(|name| !name.is_empty())
 }
 
 /// Add the jump host of `config` to `peers` if a level that cannot be read

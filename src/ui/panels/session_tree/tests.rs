@@ -3,7 +3,9 @@
 use crate::store::SessionStore;
 use crate::store::model::{SessionConfig, SessionType};
 
-use super::{SessionRow, cloned_session, collect_peer_sessions, collect_rows, keep_jump_host};
+use super::{
+    SessionRow, cloned_session, collect_peer_sessions, collect_rows, folder_name, keep_jump_host,
+};
 
 #[test]
 fn collect_rows_empty_store() {
@@ -213,6 +215,14 @@ fn a_jump_host_beside_an_unreadable_row_is_still_offered() {
 
     make_unreadable(&path, bastion);
     assert!(keep_jump_host(&store, &web, &mut Vec::new()).is_err());
+}
+
+#[test]
+fn a_blank_name_makes_no_folder() {
+    for typed in ["", "   ", "\t"] {
+        assert_eq!(folder_name(typed), None, "{typed:?}");
+    }
+    assert_eq!(folder_name("  Work "), Some("Work"));
 }
 
 #[test]
