@@ -86,8 +86,14 @@ pub struct RdpSpec {
 /// contract). `parent_xid` is the container's X11 window id when embedding;
 /// `None` opens a top-level window.
 pub fn build_args(spec: &RdpSpec, parent_xid: Option<u32>) -> Vec<String> {
+    // xfreerdp takes an IPv6 address only in brackets.
+    let host = if spec.host.contains(':') && !spec.host.starts_with('[') {
+        format!("[{}]", spec.host)
+    } else {
+        spec.host.clone()
+    };
     let mut args = vec![
-        format!("/v:{}:{}", spec.host, spec.port),
+        format!("/v:{host}:{}", spec.port),
         format!("/u:{}", spec.username),
     ];
     if let Some(domain) = &spec.domain {

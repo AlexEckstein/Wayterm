@@ -76,6 +76,17 @@ fn unset_optionals_disappear_and_off_toggles_spell_out() {
 }
 
 #[test]
+fn an_ipv6_host_goes_in_brackets() {
+    for host in ["2001:db8::5", "[2001:db8::5]"] {
+        let spec = RdpSpec {
+            host: host.to_string(),
+            ..full_spec()
+        };
+        assert_eq!(build_args(&spec, None)[0], "/v:[2001:db8::5]:3389");
+    }
+}
+
+#[test]
 fn legacy_rdp_security_is_always_refused() {
     // Without it a peer can skip TLS — and the pin — entirely.
     let mut spec = full_spec();

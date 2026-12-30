@@ -82,12 +82,13 @@ embedded window but does not change the remote resolution.
 
 ### Command line
 
-`rdp::process::build_args` emits, in order: `/v:<host>:<port>`,
-`/u:<username>`, `/d:<domain>` (if set), `/w:` and `/h:`, `/bpp:` (if
-set; 16, 24 or 32), `/from-stdin:force` and `/sec:rdp:off` (always), the
-feature toggles, `/parent-window:<xid>` (when embedded), and the
-certificate token (`/cert:fingerprint:sha256:<hex>`, when resolved).
-`/cert:ignore` and `/p:` are never emitted; a test pins both.
+`rdp::process::build_args` emits, in order: `/v:<host>:<port>` (an IPv6
+address in brackets), `/u:<username>`, `/d:<domain>` (if set), `/w:` and
+`/h:`, `/bpp:` (if set; 16, 24 or 32), `/from-stdin:force` and
+`/sec:rdp:off` (always), the feature toggles, `/parent-window:<xid>` (when
+embedded), and the certificate token (`/cert:fingerprint:sha256:<hex>`,
+when resolved). `/cert:ignore` and `/p:` are never emitted; a test pins
+both.
 
 - **Toggles** come from `rdp_options` (default: clipboard, fonts and
   printer on, audio off) and `rdp_compression` (default on). Clipboard,
