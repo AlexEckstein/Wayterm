@@ -820,13 +820,18 @@ The SSH tab's connect flow owns one `ForwardEngine` per live connection
 The header bar's **Tunnels…** button opens the current session tab's
 Tunnels dialog (`src/ui/dialogs/tunnels.rs`): one row per rule with its
 kind, bind, remote, Enabled toggle and live status. While the tab is
-connected, toggling Enabled applies to the engine at once; offline, the
-dialog still opens for editing and every status reads "no active
-connection". Add rule and Remove edit the list; OK validates (ports
-1–65535, required fields) and saves the rules to the session row; a help
-popover explains each control. The session dialog's SSH group embeds the
-same rule editor, so both accept exactly the same input. The dialog holds
-the tab's engine, and so its connection, only while it is open.
+connected, a row stands for the running forward with its kind, bind and
+remote, one row to a forward: the status is that forward's, and toggling
+Enabled applies to it at once. A row that describes none, because it was
+added or changed since the connect, reads "Not running" and its Enabled box
+reaches no forward: new or changed rules take effect at the tab's next
+connect, a reconnect included. Offline, the dialog still opens for editing
+and every status reads "no active connection". Add rule and Remove edit the
+list; OK validates (ports 1–65535, required fields) and saves the rules to
+the session row; a help popover explains each control. The session dialog's
+SSH group embeds the same rule editor, so both accept exactly the same
+input. The dialog holds the tab's engine, and so its connection, only while
+it is open.
 
 ## Version anchors
 
@@ -943,6 +948,11 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   connections), and have no SFTP sidebar.
 - Tunnels exist only while a tab is open; there are no tunnel-only
   sessions.
+- A running forward whose rule was removed or changed since the connect has
+  no row in the Tunnels dialog, so it cannot be stopped there: it runs until
+  the tab reconnects or closes.
+- A Tunnels dialog left open while the connection drops stays with that
+  connection: open it again to see and toggle the forwards of the next one.
 - Plain (non-tmux) shells on one shared connection cannot be told apart
   by the SFTP sidebar's directory probe (doc 07 §Limitations).
 - Server figures need a POSIX `sh`: a Windows OpenSSH server, or a

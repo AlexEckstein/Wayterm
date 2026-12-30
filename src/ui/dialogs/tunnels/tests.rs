@@ -4,8 +4,8 @@
 
 use super::model::{
     ForwardRuleDraft, KIND_INDEX_DYNAMIC, KIND_INDEX_LOCAL, KIND_INDEX_REMOTE, OFFLINE_STATUS,
-    V2_NOTE, draft_from_rule, drafts_from_rules, kind_from_index, kind_index_for, lookup_status,
-    rules_from_drafts, status_text, validate_draft,
+    V2_NOTE, bind_rows, draft_from_rule, drafts_from_rules, kind_from_index, kind_index_for,
+    lookup_status, rules_from_drafts, status_text, validate_draft,
 };
 use super::status_source::{
     EngineStatusBridge, FakeStatusSource, ForwardEvent, ForwardState, ForwardStatusSource,
@@ -127,6 +127,51 @@ fn rules_from_drafts_reports_per_row_errors() {
     assert_eq!(errors.len(), 2);
     assert_eq!(errors[0], None);
     assert!(errors[1].is_some(), "the failing row carries the message");
+}
+
+#[test]
+fn identical_rows_share_out_the_identical_forwards() {
+    let (one, mut other) = (sample_rule(), sample_rule());
+    other.bind_port = 9090;
+    let running = [one.clone(), other, one];
+    let row = || Some(sample_draft());
+
+    // One row per forward, in order; a third row finds none left.
+    assert_eq!(
+        bind_rows(&[row(), row(), row()], &[None; 3], &running),
+        [Some(0), Some(2), None]
+    );
+    // A row keeps the forward it had, so the other one takes what is left.
+    assert_eq!(
+        bind_rows(&[row(), row()], &[None, Some(0)], &running),
+        [Some(2), Some(0)]
+    );
+    // It gives up a forward it no longer describes.
+    assert_eq!(bind_rows(&[row()], &[Some(1)], &running), [Some(0)]);
+    // A removed row frees its forward.
+    assert_eq!(
+        bind_rows(&[None, row()], &[Some(0), None], &running),
+        [None, Some(0)]
+    );
+}
+
+#[test]
+fn a_row_matches_on_kind_bind_and_remote() {
+    let running = [sample_rule()];
+    let matches = |edit: fn(&mut ForwardRuleDraft)| {
+        let mut draft = sample_draft();
+        edit(&mut draft);
+        bind_rows(&[Some(draft)], &[None], &running) == [Some(0)]
+    };
+    assert!(matches(|draft| draft.enabled = false), "Enabled is state");
+    assert!(matches(|draft| draft.bind_addr = String::new()), "loopback");
+    assert!(matches(|draft| draft.bind_port = " 8080 ".to_string()));
+    assert!(!matches(|draft| draft.kind_index = KIND_INDEX_REMOTE));
+    assert!(!matches(|draft| draft.bind_addr = "0.0.0.0".to_string()));
+    assert!(!matches(|draft| draft.bind_port = "8081".to_string()));
+    assert!(!matches(|draft| draft.bind_port = "http".to_string()));
+    assert!(!matches(|draft| draft.remote_host = "web2.lan".to_string()));
+    assert!(!matches(|draft| draft.remote_port = String::new()));
 }
 
 #[test]

@@ -46,11 +46,20 @@ use crate::transport::types::TransportError;
 /// How long a listener waits after a failed `accept` before the next.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
-/// Index into the rules slice handed to [`ForwardEngine::start`]. Rule
-/// identity is positional: reordering rules across a restart reassigns ids,
-/// so the Tunnels dialog must treat events as applying to the latest
-/// `start()` call's ordering.
+/// Index into the rules slice handed to [`ForwardEngine::start`]. It names a
+/// rule of that call only: whoever holds another rule list matches its
+/// entries against [`ForwardEngine::rules`], never by position.
 pub type RuleId = usize;
+
+/// The address a rule binds. An empty one means loopback, never 0.0.0.0:
+/// doc 09's example binds 127.0.0.1, and a tunnel that silently listens on
+/// every interface would be a safety hole, not a convenience.
+pub(crate) fn bind_address(bind_addr: &str) -> &str {
+    match bind_addr.trim() {
+        "" => "127.0.0.1",
+        addr => addr,
+    }
+}
 
 /// A rule's forwarding state, reported once per transition; `Active`
 /// carries the live connection count.
@@ -256,6 +265,12 @@ impl ForwardEngine {
         }
     }
 
+    /// The rules of the latest [`start`](Self::start), in [`RuleId`] order,
+    /// each with `enabled` as it is now; none once stopped.
+    pub fn rules(&self) -> Vec<ForwardRule> {
+        lock(&self.inner.rules).clone()
+    }
+
     /// Live enable toggle for the Tunnels dialog: starts or stops one
     /// rule's listener without touching the others. Unknown ids are
     /// ignored, as is every id once the engine was stopped; disabling aborts
@@ -351,13 +366,7 @@ async fn serve_rule(
     rule: ForwardRule,
     socket: Arc<Mutex<Socket>>,
 ) {
-    // An empty bind means loopback, never 0.0.0.0: doc 09's example binds
-    // 127.0.0.1, and a tunnel that silently listens on every interface
-    // would be a safety hole, not a convenience.
-    let bind_addr = match rule.bind_addr.trim() {
-        "" => "127.0.0.1",
-        addr => addr,
-    };
+    let bind_addr = bind_address(&rule.bind_addr);
     let opened = match lookup_host((bind_addr, rule.bind_port)).await {
         Ok(addrs) => {
             let addrs: Vec<SocketAddr> = addrs.collect();

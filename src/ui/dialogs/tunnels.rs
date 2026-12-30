@@ -7,7 +7,10 @@
 //! editing, every status cell reads "no active connection", and engine
 //! controls stay insensitive. With `Some`, the enable toggle applies live
 //! through [`ForwardStatusSource::set_rule_enabled`] and status arrives on
-//! an unbounded channel drained on the main context. On OK,
+//! an unbounded channel drained on the main context. Each row stands for the
+//! running forward with its kind, bind and remote, one to one: the engine
+//! runs the rules of the connect, which the stored ones may no longer match.
+//! On OK,
 //! [`TunnelsDialog::run`] returns the validated rules for the caller to
 //! save.
 //!
@@ -32,7 +35,7 @@ use crate::store::model::{ForwardRule, SessionConfig};
 use crate::ui::widgets::{Modal, button_row, dim_label, error_label, set_margins};
 
 use editor::{Live, RuleEditor};
-use model::{ForwardRuleDraft, HELP_ENTRIES, V2_NOTE, drafts_from_rules, lookup_status};
+use model::{ForwardRuleDraft, HELP_ENTRIES, V2_NOTE, drafts_from_rules};
 
 /// The window action id, registered in `main_window.rs` like the other
 /// `win.*` actions.
@@ -75,7 +78,6 @@ impl TunnelsDialog {
         source: Option<Arc<dyn ForwardStatusSource>>,
     ) -> Self {
         let online = source.is_some();
-        let snapshot = source.as_ref().map(|s| s.snapshot()).unwrap_or_default();
         let modal = Modal::new(&format!("Tunnels — {}", session.name), Some(parent));
         modal.window.set_default_size(640, 420);
 
@@ -107,27 +109,24 @@ impl TunnelsDialog {
             .min_content_height(220)
             .build();
 
-        for (rule_id, draft) in drafts_from_rules(session.forward_rules.as_ref())
-            .iter()
-            .enumerate()
-        {
-            rules.add(draft, lookup_status(&snapshot, rule_id));
-        }
-        let error = error_label();
-
-        // Live updates (the tab.rs pattern): the source broadcasts into
-        // this drain, which paints the row's status cell on the GTK thread.
-        // `recv().await` never blocks the UI; dropping the dialog ends it.
+        // Subscribed before the rows are painted, so that no change falls
+        // between the two.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         if let Some(source) = &source {
             source.subscribe(tx);
         }
+        for draft in drafts_from_rules(session.forward_rules.as_ref()) {
+            rules.add(&draft, None);
+        }
+        let error = error_label();
+
+        // Live updates (the tab.rs pattern): the source broadcasts into
+        // this drain, which repaints the rows on the GTK thread.
+        // `recv().await` never blocks the UI; dropping the dialog ends it.
         let for_status = rules.clone();
         let drain = glib::MainContext::default().spawn_local(async move {
-            while let Some(update) = rx.recv().await {
-                if let Some(row) = for_status.rows().get(update.rule_id) {
-                    row.show_status(&update.state);
-                }
+            while rx.recv().await.is_some() {
+                for_status.refresh();
             }
         });
 
@@ -226,6 +225,8 @@ fn help_button() -> gtk4::MenuButton {
 pub(in crate::ui) mod gtk_tests {
     use super::*;
     use crate::store::model::ForwardKind;
+    use crate::transport::forward::{ChannelOpener, ForwardEngine};
+    use crate::transport::types::TransportError;
     use model::KIND_INDEX_REMOTE;
     use status_source::{ForwardEvent, ForwardState};
 
@@ -292,6 +293,105 @@ pub(in crate::ui) mod gtk_tests {
         parent.destroy();
     }
 
+    /// A free loopback port. The socket never listens, so a copy held by a
+    /// forked child cannot keep the port.
+    fn free_port() -> u16 {
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        socket.set_reuseaddr(true).expect("reuseaddr");
+        let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        socket.bind(loopback).expect("bind");
+        socket.local_addr().expect("its address").port()
+    }
+
+    /// An engine serving `rules` whose channels never open, the bridge that
+    /// has seen it come up, and the events it sends from then on.
+    fn serving(
+        rules: Vec<ForwardRule>,
+    ) -> (
+        ForwardEngine,
+        Arc<EngineStatusBridge>,
+        tokio::sync::mpsc::Receiver<ForwardEvent>,
+    ) {
+        let opener: ChannelOpener =
+            Arc::new(|_, _| Box::pin(async { Err(TransportError::Cancelled) }));
+        let (tx, mut events) = tokio::sync::mpsc::channel(64);
+        let engine = ForwardEngine::with_opener(opener, tx);
+        let bridge = Arc::new(EngineStatusBridge::new(engine.clone()));
+        let count = rules.len();
+        engine.start(rules);
+        for _ in 0..count {
+            bridge.handle_event(events.blocking_recv().expect("a first state"));
+        }
+        (engine, bridge, events)
+    }
+
+    /// The tab's engine runs the rules it was started with, while the dialog
+    /// shows the stored ones, which may have changed since: each row stands
+    /// for the forward it describes, and no other.
+    pub(in crate::ui) fn a_row_controls_only_the_forward_it_describes() {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _entered = runtime.enter();
+        let rule = |bind_port| ForwardRule {
+            kind: ForwardKind::Local,
+            bind_addr: "127.0.0.1".to_string(),
+            bind_port,
+            remote_host: "db.lan".to_string(),
+            remote_port: 5432,
+            enabled: true,
+        };
+        let (removed, kept) = (free_port(), free_port());
+        let (engine, bridge, mut events) = serving(vec![rule(removed), rule(kept)]);
+        bridge.handle_event(ForwardEvent {
+            rule_id: 0,
+            state: ForwardState::Active { conns: 3 },
+        });
+        let open = |port| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+
+        // The first rule was removed from the session since the connect.
+        let session = SessionConfig {
+            forward_rules: Some(vec![rule(kept)]),
+            ..session_with_rules()
+        };
+        let parent = gtk4::Window::new();
+        let dialog = TunnelsDialog::new(&parent, &session, Some(bridge.clone()));
+        let status = |index: usize| {
+            let rows = dialog.rules.rows();
+            let status = rows[index].status.as_ref().expect("a live row").text();
+            status.to_string()
+        };
+        let set = |index: usize, on| dialog.rules.rows()[index].enabled.set_active(on);
+
+        let shown = status(0);
+        set(0, false);
+        bridge.handle_event(events.blocking_recv().expect("the toggle's echo"));
+        assert_eq!(
+            (shown.as_str(), open(removed), open(kept)),
+            ("Listening", true, false),
+            "(status shown, removed rule's port open, row's port open)"
+        );
+
+        // Edited, the row no longer describes what runs, and drives nothing;
+        // edited back, it does again.
+        let edit = |port: u16| dialog.rules.rows()[0].bind_port.set_text(&port.to_string());
+        edit(1);
+        assert_eq!(status(0), "Not running");
+        set(0, true);
+        assert!(!engine.rules()[1].enabled, "it drove its former forward");
+        edit(kept);
+        assert_eq!(status(0), "Stopped");
+
+        // A row added here stands for nothing that runs; its box is still
+        // there for the rule to be saved.
+        dialog.rules.add(&ForwardRuleDraft::default(), None);
+        assert_eq!(status(1), "Not running");
+        assert!(dialog.rules.rows()[1].enabled.is_sensitive());
+        set(1, false);
+        assert!(engine.rules()[0].enabled && open(removed));
+        assert!(!dialog.rules.drafts()[1].enabled);
+        engine.stop();
+        dialog.modal.window.close();
+    }
+
     pub(in crate::ui) fn rows_status_and_toggle() {
         let parent = gtk4::Window::new();
         let session = session_with_rules();
@@ -321,10 +421,10 @@ pub(in crate::ui) mod gtk_tests {
 
         // Online through the fake: the snapshot paints, the toggle reaches
         // the source, and a broadcast repaints the cell.
-        let source = Arc::new(FakeStatusSource::new(vec![
-            ForwardState::Listening,
-            ForwardState::Stopped,
-        ]));
+        let source = Arc::new(
+            FakeStatusSource::new(vec![ForwardState::Listening, ForwardState::Stopped])
+                .running(session.forward_rules.clone().unwrap()),
+        );
         let dialog = TunnelsDialog::new(&parent, &session, Some(source.clone()));
         assert_eq!(
             dialog.rules.rows()[0].status.as_ref().unwrap().text(),

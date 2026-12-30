@@ -1,19 +1,20 @@
 //! The forward-rule editor both dialogs embed — the Tunnels dialog and the
 //! session dialog's SSH group — so they build rows, read drafts back and
-//! report bad input the same way. Positions never shift: Remove hides a
-//! row and marks it, so a status update's rule id always finds its row.
+//! report bad input the same way. Remove hides a row and marks it, so the
+//! others keep their place. A connected row stands for the running forward
+//! it describes, which need not be at the same position (see [`bind_rows`]).
 
-use std::cell::{Cell, Ref, RefCell};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gtk4::prelude::*;
 
 use super::model::{
-    FORWARD_KIND_LABELS, ForwardRuleDraft, KIND_INDEX_LOCAL, V2_NOTE, rules_from_drafts,
-    status_text,
+    FORWARD_KIND_LABELS, ForwardRuleDraft, KIND_INDEX_LOCAL, NEXT_CONNECT_NOTE, NOT_RUNNING_STATUS,
+    V2_NOTE, bind_rows, lookup_status, rules_from_drafts, status_text,
 };
-use super::status_source::{ForwardState, ForwardStatusSource, RuleId};
+use super::status_source::{ForwardEvent, ForwardState, ForwardStatusSource, RuleId};
 use crate::store::model::ForwardRule;
 use crate::ui::widgets::{dim_label, set_margins};
 
@@ -30,13 +31,15 @@ pub(crate) struct Live {
 pub(crate) struct RuleRow {
     pub(crate) kind: gtk4::DropDown,
     bind: gtk4::Entry,
-    bind_port: gtk4::Entry,
+    pub(crate) bind_port: gtk4::Entry,
     remote: gtk4::Entry,
     remote_port: gtk4::Entry,
     pub(crate) enabled: gtk4::CheckButton,
     /// The live status cell (Tunnels dialog only).
     pub(crate) status: Option<gtk4::Label>,
     removed: Rc<Cell<bool>>,
+    /// The running forward the row stands for, which its toggle drives.
+    bound: Rc<Cell<Option<RuleId>>>,
 }
 
 impl RuleRow {
@@ -55,11 +58,32 @@ impl RuleRow {
         })
     }
 
-    /// Show the engine's `state` for this rule, unless it was removed.
-    pub(crate) fn show_status(&self, state: &ForwardState) {
-        if let (Some(status), false) = (&self.status, self.removed.get()) {
-            status.set_text(&status_text(Some(state), true));
+    /// Stand for the running forward `bound` and show its state, or say
+    /// that there is none.
+    fn show_rule(&self, bound: Option<RuleId>, states: &[ForwardEvent]) {
+        self.bound.set(bound);
+        if let Some(status) = &self.status {
+            let (text, note) = match bound {
+                Some(id) => (status_text(lookup_status(states, id), true), None),
+                None => (NOT_RUNNING_STATUS.to_string(), Some(NEXT_CONNECT_NOTE)),
+            };
+            status.set_text(&text);
+            status.set_tooltip_text(note);
         }
+    }
+}
+
+/// Match `rows` to the forwards `live` is running and repaint them. Offline
+/// there is nothing to match.
+fn refresh(rows: &[RuleRow], live: &Live) {
+    let Some(source) = &live.source else {
+        return;
+    };
+    let drafts: Vec<_> = rows.iter().map(RuleRow::draft).collect();
+    let held: Vec<_> = rows.iter().map(|row| row.bound.get()).collect();
+    let states = source.snapshot();
+    for (row, bound) in rows.iter().zip(bind_rows(&drafts, &held, &source.rules())) {
+        row.show_rule(bound, &states);
     }
 }
 
@@ -88,7 +112,8 @@ impl RuleEditor {
     }
 
     /// Every row ever added, in rule order, removed ones included.
-    pub(crate) fn rows(&self) -> Ref<'_, Vec<RuleRow>> {
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> std::cell::Ref<'_, Vec<RuleRow>> {
         self.rows.borrow()
     }
 
@@ -116,11 +141,30 @@ impl RuleEditor {
         })
     }
 
-    /// Append a row for `draft`; `state` is what the engine last reported
-    /// for it (live rows only). Only Local converts on save: Remote and
-    /// Dynamic stay selectable so their refusal is visible.
+    /// Repaint the connected rows from what the engine runs now.
+    pub(crate) fn refresh(&self) {
+        if let Some(live) = &self.live {
+            refresh(&self.rows.borrow(), live);
+        }
+    }
+
+    /// [`Self::refresh`] for the rows' own handlers, which must not keep the
+    /// rows alive.
+    fn refresher(&self) -> impl Fn() + Clone + 'static {
+        let rows = Rc::downgrade(&self.rows);
+        let live = self.live.clone();
+        move || {
+            if let (Some(rows), Some(live)) = (rows.upgrade(), &live) {
+                refresh(&rows.borrow(), live);
+            }
+        }
+    }
+
+    /// Append a row for `draft`. A live row's status cell starts from
+    /// `state`; a connected one then shows the forward the row describes.
+    /// Only Local converts on save: Remote and Dynamic stay selectable so
+    /// their refusal is visible.
     pub(crate) fn add(&self, draft: &ForwardRuleDraft, state: Option<&ForwardState>) {
-        let rule_id = self.rows.borrow().len();
         let kind = gtk4::DropDown::builder()
             .model(&gtk4::StringList::new(&FORWARD_KIND_LABELS))
             .tooltip_text(V2_NOTE)
@@ -143,8 +187,9 @@ impl RuleEditor {
         hbox.append(&remote);
         hbox.append(&remote_port);
         hbox.append(&enabled);
+        let bound = Rc::new(Cell::new(None));
         let status = match &self.live {
-            Some(live) => Some(live_cells(&hbox, live, rule_id, &kind, &enabled, state)),
+            Some(live) => Some(live_cells(&hbox, live, &kind, &enabled, &bound, state)),
             None => {
                 enabled.set_tooltip_text(Some("Enabled rules start at connect (Local only)"));
                 None
@@ -159,13 +204,22 @@ impl RuleEditor {
         {
             // Weak: the button lives inside the row.
             let (list_row, removed) = (list_row.downgrade(), removed.clone());
+            let rebind = self.refresher();
             remove.connect_clicked(move |_| {
                 removed.set(true);
                 if let Some(list_row) = list_row.upgrade() {
                     list_row.set_visible(false);
                 }
+                rebind();
             });
         }
+        // An edit can change which forward the row describes.
+        let rebind = self.refresher();
+        for field in [&bind, &bind_port, &remote, &remote_port] {
+            let rebind = rebind.clone();
+            field.connect_changed(move |_| rebind());
+        }
+        kind.connect_selected_notify(move |_| rebind());
         self.rows.borrow_mut().push(RuleRow {
             kind,
             bind,
@@ -175,19 +229,22 @@ impl RuleEditor {
             enabled,
             status,
             removed,
+            bound,
         });
+        self.refresh();
     }
 }
 
 /// Append the Tunnels dialog's cells to `hbox` and wire them: the status
-/// cell, the unsupported-kind note, and the engine toggle, sensitive only for a Local
-/// rule while online — re-armed whenever the kind changes (doc 04).
+/// cell, the unsupported-kind note, and the engine toggle, sensitive only for
+/// a Local rule while online — re-armed whenever the kind changes (doc 04).
+/// It drives the forward `bound` to the row, if there is one.
 fn live_cells(
     hbox: &gtk4::Box,
     live: &Live,
-    rule_id: RuleId,
     kind: &gtk4::DropDown,
     enabled: &gtk4::CheckButton,
+    bound: &Rc<Cell<Option<RuleId>>>,
     state: Option<&ForwardState>,
 ) -> gtk4::Label {
     let online = live.source.is_some();
@@ -210,11 +267,14 @@ fn live_cells(
     arm(kind);
     kind.set_sensitive(online);
     kind.connect_notify_local(Some("selected"), move |kind, _| arm(kind));
-    // Live application: flipping Enabled starts/stops the rule's listener;
-    // the resulting state paints through the dialog's subscription.
+    // Live application: flipping Enabled starts/stops the bound forward's
+    // listener; the resulting state paints through the dialog's subscription.
     if let Some(source) = live.source.clone() {
+        let bound = bound.clone();
         enabled.connect_toggled(move |button| {
-            source.set_rule_enabled(rule_id, button.is_active());
+            if let Some(rule_id) = bound.get() {
+                source.set_rule_enabled(rule_id, button.is_active());
+            }
         });
     }
     status
