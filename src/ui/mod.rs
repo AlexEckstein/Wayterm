@@ -127,6 +127,7 @@ mod gtk_tests {
         super::settings::general::gtk_tests::clear_reminders_follows_the_rows();
         super::settings::backup::gtk_tests::a_long_warning_list_keeps_the_dialog_small();
         super::settings::backup::gtk_tests::closing_the_window_frees_the_page();
+        super::settings::credentials::gtk_tests::only_the_newest_bitwarden_check_is_shown();
         super::settings::credentials::saved::gtk_tests::the_table_changes_and_forgets();
         super::settings::credentials::saved::gtk_tests::a_change_needs_the_secret_typed_twice();
         super::settings::hotkeys::gtk_tests::override_moves_the_chord_to_the_captured_action();

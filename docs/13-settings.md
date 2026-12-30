@@ -95,7 +95,9 @@ drops lines from open tabs.
 ### Credentials
 
 The Bitwarden switch and CLI path, whether the CLI and the keyring answer
-(doc 05 §Settings), and under the keyring a table of the saved credentials,
+(doc 05 §Settings; turning the switch on or pressing Enter in the path
+checks the CLI again, and only the newest check's answer is shown), and
+under the keyring a table of the saved credentials,
 each with Change and Forget (doc 05 §Saved credentials). No secret is
 shown.
 
