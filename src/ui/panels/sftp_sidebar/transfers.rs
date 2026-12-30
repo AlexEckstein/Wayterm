@@ -23,11 +23,14 @@ type Target = (bool, String);
 /// The files being written, each with the transfers waiting their turn.
 pub(super) type Writers = RefCell<HashMap<Target, VecDeque<Queued>>>;
 
+/// What runs when a transfer ends, told whether it succeeded.
+type OnDone = Box<dyn FnOnce(&Rc<SidebarInner>, bool)>;
+
 /// A transfer as [`SidebarInner::run_transfer`] was asked for it.
 pub(super) struct Queued {
     label: String,
     transfer: Transfer,
-    on_done: Box<dyn FnOnce(&Rc<SidebarInner>, bool)>,
+    on_done: OnDone,
 }
 
 /// A file transfer to queue.
