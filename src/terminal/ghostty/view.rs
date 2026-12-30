@@ -25,8 +25,8 @@ use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, glib, pango};
 
-use super::Shared;
 use super::engine::{ClipboardDestination, Frame};
+use super::{INITIAL_GRID, Shared};
 use crate::terminal::TerminalEvent;
 use crate::terminal::options::GhosttyOptions;
 use input::Route;
@@ -259,6 +259,13 @@ impl GhosttyView {
     pub(super) fn set_opacity(&self, opacity: f32) {
         self.imp().opacity.set(opacity);
         self.queue_draw();
+    }
+
+    /// `(rows, cols)` of the grid: once allocated, what fits the view.
+    pub fn grid(&self) -> (u32, u32) {
+        let size = self.shared().map(|shared| shared.engine.size());
+        let (cols, rows) = size.unwrap_or(INITIAL_GRID);
+        (rows.into(), cols.into())
     }
 
     /// `set_size`: resize the grid now and make it the natural size.

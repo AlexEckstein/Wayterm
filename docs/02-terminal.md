@@ -429,7 +429,9 @@ says so (§Backend selection).
   text, with images between them (§Kitty graphics). A changed allocation
   or cell size resizes the grid, sends `SizeChange` once per new grid,
   and sends the in-band size report to a program that asked for it (mode
-  2048).
+  2048). A connect requests its PTY with the grid of the view's first
+  allocation (`GhosttyView::grid`), as it reads VTE's row and column
+  counts.
 - **Cursor.** It takes the shape the terminal asks for: block, underline
   or bar, per DECSCUSR, starting from the configured default (§View
   options). The block swaps its cell's colors. The others are

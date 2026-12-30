@@ -141,6 +141,85 @@ fn view_draws_sizes_and_types() {
     assert_eq!(create_terminal().backend.name(), "ghostty");
     install_backend_preference(BackendKind::Vte);
     assert_eq!(create_terminal().backend.name(), "vte");
+    a_tab_starts_its_shell_at_the_view_grid();
+}
+
+/// Run the main loop until `ready` has something.
+fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+    let context = glib::MainContext::default();
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "timed out");
+        if !context.iteration(false) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// The Ghostty view in `widget` or below it.
+fn find_view(widget: &gtk4::Widget) -> Option<GhosttyView> {
+    if let Some(view) = widget.downcast_ref::<GhosttyView>() {
+        return Some(view.clone());
+    }
+    let children = std::iter::successors(widget.first_child(), gtk4::Widget::next_sibling);
+    children.into_iter().find_map(|child| find_view(&child))
+}
+
+/// A local shell's tab starts its PTY at the grid of its allocated view:
+/// the size the shell finds before anything has resized it.
+fn a_tab_starts_its_shell_at_the_view_grid() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::store::db::SessionStore;
+    use crate::store::model::{SessionConfig, SessionType};
+    use crate::ui::tabs::SessionTab;
+
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let _entered = runtime.enter();
+    // A shell that notes its size, then reads what was sent to it.
+    let dir = tempfile::tempdir().expect("directory");
+    let shell = dir.path().join("shell");
+    let script = "#!/bin/sh\n\
+                  stty size >\"$0.part\" && mv \"$0.part\" \"$0.size\"\n\
+                  exec cat >/dev/null\n";
+    std::fs::write(&shell, script).expect("script");
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).expect("mode");
+    let session = SessionConfig {
+        name: "local".into(),
+        session_type: SessionType::LocalShell,
+        local_shell: Some(shell.to_string_lossy().into_owned()),
+        preferred_backend: Some("ghostty".into()),
+        ..Default::default()
+    };
+    let notebook = gtk4::Notebook::new();
+    let window = gtk4::Window::new();
+    window.set_default_size(640, 400);
+    window.set_child(Some(&notebook));
+    window.present();
+    let store = Rc::new(SessionStore::in_memory().expect("store"));
+    let page = SessionTab::open(&notebook, &session, &store);
+
+    let view = wait_for(|| find_view(&page));
+    // Input the shell has yet to read holds back whatever is sent after it,
+    // the size the first allocation reports included.
+    assert_eq!(view.width(), 0, "allocated before the input was queued");
+    view.shared().unwrap().input(b"x\n".repeat(128 * 1024));
+    let noted = dir.path().join("shell.size");
+    let size = wait_for(|| std::fs::read_to_string(&noted).ok());
+    let (cols, rows) = view.shared().unwrap().engine.size();
+    assert_ne!((cols, rows), (80, 24));
+    assert_eq!(size, format!("{rows} {cols}\n"));
+
+    notebook.remove_page(notebook.page_num(&page));
+    let context = glib::MainContext::default();
+    for _ in 0..100 {
+        context.iteration(false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    window.close();
 }
 
 /// Buttons, the wheel and focus changes go local or to the program as
