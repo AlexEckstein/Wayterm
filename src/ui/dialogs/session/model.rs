@@ -209,7 +209,9 @@ pub fn jump_candidates(peers: &[SessionConfig], self_id: i64) -> Vec<&SessionCon
 }
 
 /// Why `desired` cannot be the jump host, if it cannot. `None` (direct) is
-/// always fine; a stale id reports the peer as missing.
+/// always fine; a stale id reports the peer as missing. The depth limit
+/// counts from both ends, so a session that another jumps through has no
+/// valid choice.
 pub fn jump_error(peers: &[SessionConfig], self_id: i64, desired: Option<i64>) -> Option<String> {
     let id = desired?;
     if id == self_id {
@@ -231,6 +233,14 @@ pub fn jump_error(peers: &[SessionConfig], self_id: i64, desired: Option<i64>) -
         return Some(format!(
             "“{}” itself jumps through another session — depth > 1 is not supported.",
             peer.name
+        ));
+    }
+    if let Some(via) = peers.iter().find(|s| {
+        s.id != self_id && s.session_type == SessionType::SSH && s.jump_session_id == Some(self_id)
+    }) {
+        return Some(format!(
+            "“{}” jumps through this session — depth > 1 is not supported.",
+            via.name
         ));
     }
     None

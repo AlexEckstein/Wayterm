@@ -1233,6 +1233,34 @@ fn jump_stale_ids_report_missing_and_resolve_to_none() {
     assert_eq!(resolve_jump(&peers, 9, Some(1)), Some(1));
 }
 
+/// The depth rule holds from both ends: a session that another jumps through
+/// takes no jump host, or that other one would be two hops out.
+#[test]
+fn a_jump_host_takes_no_jump_host_of_its_own() {
+    let peers = vec![
+        ssh_peer(1, "bastion", None),
+        ssh_peer(2, "via-bastion", Some(1)),
+        ssh_peer(3, "other", None),
+    ];
+    let reason = jump_error(&peers, 1, Some(3)).expect("via-bastion still jumps through it");
+    assert!(reason.contains("“via-bastion”"), "{reason}");
+    assert_eq!(resolve_jump(&peers, 1, Some(3)), None);
+    assert_eq!(jump_error(&peers, 1, None), None, "direct is always fine");
+    assert_eq!(jump_error(&peers, 3, Some(1)), None, "sharing it is fine");
+
+    // A row that names itself is not someone else's jump, and only SSH
+    // sessions use the column.
+    let peers = vec![
+        ssh_peer(1, "loop", Some(1)),
+        SessionConfig {
+            session_type: SessionType::RDP,
+            ..ssh_peer(2, "win", Some(1))
+        },
+        ssh_peer(3, "other", None),
+    ];
+    assert_eq!(jump_error(&peers, 1, Some(3)), None);
+}
+
 #[test]
 fn jump_picker_model_lists_candidates_and_flags_stale() {
     let peers = sample_peers();

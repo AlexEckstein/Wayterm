@@ -220,7 +220,8 @@ and is display-free; the GTK part only gathers `DialogFields`.
     as `~/…`. While the file is a key without a passphrase, an empty
     passphrase field takes none. Any other method hides the key file and
     keeps the stored path; jump host (only
-    SSH sessions that do not themselves jump; depth > 1 and self-jump are
+    SSH sessions that do not themselves jump, and none for a session that
+    another jumps through: depth > 1 and self-jump are
     refused); forward rules (the Tunnels dialog's editor, doc 04
     §Tunnels dialog); tmux toggle and name (doc 04 §Tmux session
     persistence); **Compress traffic** (`ssh_options.compression`, doc 04
