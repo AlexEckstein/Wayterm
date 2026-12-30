@@ -73,7 +73,8 @@ output      reader task ─► bridge task ─► drain (main context) ─► ba
 
 - The GTK side never blocks: overflow is parked and drained by a
   main-context future that waits for channel capacity (doc 02
-  §Backpressure).
+  §Backpressure). The VNC engine takes its parked input itself (doc 08
+  §Engine).
 - Output channels are bounded, so a stalled UI backs up into the reader
   and then into SSH flow control: the server slows down instead of memory
   growing.
@@ -99,7 +100,8 @@ output      reader task ─► bridge task ─► drain (main context) ─► ba
    host means close quits; a missing keyring means the user is prompted.
 5. **Secrets stay in the keyring.** Never in SQLite, logs, argv, or the
    environment of a child that does not need them (doc 05; what the log
-   leaves out is doc 16 §What is logged).
+   leaves out is doc 16 §What is logged). The local shell is the user's
+   own and gets Wayterm's whole environment (doc 06 §Local shell).
 6. **Logic is display-free.** Each widget has a plain-data model beside it
    (`*/model.rs`, `status_view_from`, `Draft`, …), so behavior is unit
    tested without a display (doc 15).

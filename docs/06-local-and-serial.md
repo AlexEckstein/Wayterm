@@ -22,10 +22,12 @@ of a host.
   missing or cannot be entered is a connect error. Unset, the child
   inherits Wayterm's.
 - **Environment:** Wayterm's own, with `TERM=xterm-256color` and
-  `COLORTERM=truecolor` on top. The child closes every inherited
-  descriptor above stderr (`close_range`, or one by one on kernels before
-  5.9), but for a pipe on which it reports a failed `chdir` or `execve`,
-  and which `execve` closes. `connect` reads that pipe before it succeeds.
+  `COLORTERM=truecolor` on top. A `BW_SESSION` Wayterm was started with is
+  part of it: the shell is the user's own, as in any terminal. The child
+  closes every inherited descriptor above stderr (`close_range`, or one by
+  one on kernels before 5.9), but for a pipe on which it reports a failed
+  `chdir` or `execve`, and which `execve` closes. `connect` reads that pipe
+  before it succeeds.
 - **I/O:** an `AsyncFd` reader on the master pushes `DataReceived`, the
   same push model as SSH. `resize` sets `TIOCSWINSZ`; the kernel delivers
   `SIGWINCH` to the child's foreground process group. The PTY opens at the

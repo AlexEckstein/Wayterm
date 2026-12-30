@@ -20,11 +20,13 @@ const OPAQUE_BLACK: u32 = 0xFF00_0000;
 const ALPHA_OPAQUE: u32 = 0xFF00_0000;
 
 /// The widest or tallest desktop the engine holds. Cairo image surfaces
-/// stop at 32767; this still covers multi-monitor 8K walls.
+/// stop at 32767. vnc-rs 0.6.0 refuses a desktop well below this and
+/// [`MAX_PIXELS`] (doc 08 §Limitations), so the two only guard against a
+/// version without its limits.
 pub const MAX_DIMENSION: u16 = 16_384;
-/// The most pixels the engine holds (64 Mi — 256 MiB of `u32`, dual 8K
-/// fits). The server picks the size and every pixel is filled up front,
-/// so an unchecked 65535 × 65535 would commit ~17 GB before a frame.
+/// The most pixels the engine holds (64 Mi — 256 MiB of `u32`). The server
+/// picks the size and every pixel is filled up front, so an unchecked
+/// 65535 × 65535 would commit ~17 GB before a frame.
 pub const MAX_PIXELS: usize = 1 << 26;
 
 #[derive(Debug, Error, PartialEq, Eq)]
