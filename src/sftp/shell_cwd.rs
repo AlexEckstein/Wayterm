@@ -5,11 +5,12 @@
 //!
 //! A tmux tab asks tmux for its session's active pane. A plain tab walks
 //! up from the probe to this connection's SSH server process and takes its
-//! one child on a terminal that is not running tmux: the tab's shell. The
+//! one child on a terminal that is not a tmux tab's: the tab's shell. The
 //! answer is the working directory of that terminal's foreground process
 //! (the shell itself at a prompt), read from `/proc`, so plain tabs need a
 //! Linux remote. Two plain tabs on one connection cannot be told apart and
-//! get no answer.
+//! get no answer, and neither does a shell running tmux by hand: tmux's
+//! client is not where the pane is.
 
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -28,8 +29,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT: usize = 64 * 1024;
 
 /// The plain-shell walk. Children come from `/proc/<pid>/task/<pid>/children`,
-/// or a `PPid` scan where the kernel lacks it; a terminal whose shell,
-/// foreground process, or child is tmux belongs to a tmux tab.
+/// or a `PPid` scan where the kernel lacks it. A tmux tab's terminal runs
+/// `SSHTransport`'s `tmux new -A -s wayterm-…`, itself or under the login
+/// shell's `-c`.
 const SHELL_SCRIPT: &str = r#"p=$$
 while :; do
   c=$(cat /proc/$p/comm 2>/dev/null) || exit 0
@@ -42,16 +44,16 @@ kids=$(cat /proc/$p/task/$p/children 2>/dev/null)
 shell=
 for k in $kids; do
   case $(readlink /proc/$k/fd/0 2>/dev/null) in /dev/pts/*|/dev/tty*) ;; *) continue ;; esac
+  case $(tr '\0' ' ' 2>/dev/null </proc/$k/cmdline) in
+    *" new -A -s wayterm-"*|*" new -A -s 'wayterm-"*) continue ;;
+  esac
   stat=$(cat /proc/$k/stat 2>/dev/null) || continue
   set -- ${stat##*)}
-  t=$6
-  for q in $k $t $(cat /proc/$k/task/$k/children 2>/dev/null); do
-    case $(cat /proc/$q/comm 2>/dev/null) in tmux*) continue 2 ;; esac
-  done
   [ -z "$shell" ] || exit 0
-  shell=$k fg=$t
+  shell=$k fg=$6
 done
 [ -n "$shell" ] || exit 0
+case $(cat /proc/$fg/comm 2>/dev/null) in tmux*) exit 0 ;; esac
 dir=$(readlink /proc/$fg/cwd 2>/dev/null) || dir=$(readlink /proc/$shell/cwd 2>/dev/null) || exit 0
 printf 'wayterm-cwd:%s\n' "$dir"
 "#;

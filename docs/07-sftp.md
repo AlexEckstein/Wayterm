@@ -276,10 +276,13 @@ It learns that two ways:
   same way, doc 04 §Server figures). A tmux tab asks
   `tmux display-message -p -t '=<name>:' '#{pane_current_path}'`. A plain
   tab walks `/proc` from the probe up to this connection's SSH server
-  process, takes its one child on a terminal that is not running tmux (the
+  process, takes its one child on a terminal that is not a tmux tab's (the
   tab's shell), and reads the working directory of that terminal's
-  foreground process. Attaching and ticking the check box probe once too.
-  Probing stops once the shell sends an OSC 7 report.
+  foreground process. A tmux tab's terminal is known by its command,
+  `tmux new -A -s wayterm-…`. A shell running tmux by hand is a plain
+  shell like any other, and gets no answer: tmux's client is not where the
+  pane is. Attaching and ticking the check box probe once too. Probing
+  stops once the shell sends an OSC 7 report.
 
 Rules both sources share:
 
@@ -389,7 +392,8 @@ system to browse. On their tabs the SFTP panel shows its placeholder and
 - Following the shell: plain-tab probes need a Linux remote. Tabs to the
   same user@host share one connection, and probing tells their shells
   apart only while at most one of them is a plain shell; with two, it
-  gives no answer. A tmux tab follows the active pane, so switching panes
+  gives no answer. A shell running tmux by hand counts, and is not
+  followed itself. A tmux tab follows the active pane, so switching panes
   shows after the next command. Probes see physical paths where OSC 7
   reports `$PWD`, so a symlinked directory may show under its target's
   name.
