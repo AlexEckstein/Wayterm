@@ -310,6 +310,20 @@ mod tests {
         (shared_with(tx), rx)
     }
 
+    /// Everything sent and parked, taken one event at a time: each lets the
+    /// drain on the main context fill the channel again.
+    fn drained(rx: &mut mpsc::Receiver<TerminalEvent>) -> impl Iterator<Item = TerminalEvent> {
+        let ctx = glib::MainContext::default();
+        std::iter::from_fn(move || {
+            for _ in 0..1000 {
+                if !ctx.iteration(false) {
+                    break;
+                }
+            }
+            rx.try_recv().ok()
+        })
+    }
+
     /// OSC 9 and OSC 777 leave the backend as `Notification`, on the same
     /// queue as every other event and in order with them.
     #[test]
@@ -332,25 +346,37 @@ mod tests {
     #[test]
     fn a_flood_of_queries_does_not_pile_up_replies() {
         let _owned = acquire_default_ctx();
-        let ctx = glib::MainContext::default();
         let (tx, mut rx) = mpsc::channel(1);
         let shared = shared_with(tx);
         shared.output(&b"\x1b[c".repeat(100_000));
         shared.output(&b"\x07\x1b]9;n\x1b\\".repeat(1_000));
         shared.input(b"x".to_vec());
 
-        // Each event taken lets the drain fill the channel again.
-        let events: Vec<TerminalEvent> = std::iter::from_fn(|| {
-            for _ in 0..1000 {
-                if !ctx.iteration(false) {
-                    break;
-                }
-            }
-            rx.try_recv().ok()
-        })
-        .collect();
+        let events: Vec<TerminalEvent> = drained(&mut rx).collect();
         // One in the channel, the cap behind it, and the key.
         assert_eq!(events.len(), MAX_WAITING_EVENTS + 2);
         assert_eq!(events.last(), Some(&TerminalEvent::DataOut(b"x".to_vec())));
+    }
+
+    /// The cap counts events, and one can be large: a query that names as
+    /// many colors as the parser takes is answered with 12 KB.
+    #[test]
+    fn the_largest_replies_waiting_stay_within_megabytes() {
+        let _owned = acquire_default_ctx();
+        let (tx, mut rx) = mpsc::channel(1);
+        let shared = shared_with(tx);
+        let query = format!("\x1b]4{}\x07", ";1;?".repeat(510));
+        for _ in 0..6_000 {
+            shared.output(query.as_bytes());
+        }
+
+        let waited: usize = drained(&mut rx)
+            .map(|event| match event {
+                TerminalEvent::DataOut(reply) => reply.len(),
+                other => panic!("{other:?}"),
+            })
+            .sum();
+        assert!(waited > 4 << 20, "the queries were answered: {waited}");
+        assert!(waited < 64 << 20, "{waited} bytes of replies waited");
     }
 }

@@ -117,10 +117,11 @@ exercise the queue. The SFTP sidebar sends its commands the same way
 
 The remote side's output raises events too — replies to its queries,
 bells and notifications — and a remote that asks without reading the
-answers must not grow the queue without end: once 65,536 events wait,
-more of these are dropped. Keystrokes, pastes and new sizes are never
-dropped on Ghostty. VTE hands Wayterm its replies and the typed input
-through the one `commit` signal, so there the cap counts for both.
+answers must not grow the queue without end: once 4,096 events wait,
+more of these are dropped (the reply to a query naming many colors is
+13 KB, so that is some 50 MB at worst). Keystrokes, pastes and new sizes
+are never dropped on Ghostty. VTE hands Wayterm its replies and the typed
+input through the one `commit` signal, so there the cap counts for both.
 
 Output flows the other way through a bounded channel drained on the main
 context, so a stalled UI backs up into the transport and, for SSH, into

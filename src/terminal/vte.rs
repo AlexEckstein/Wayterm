@@ -132,8 +132,9 @@ fn clear_css_background_when_translucent() {
 pub(super) type EventSender = IdleSender<TerminalEvent>;
 
 /// How many events may wait for the pump before more of what remote output
-/// raises is dropped ([`IdleSender::send_capped`]).
-pub(super) const MAX_WAITING_EVENTS: usize = 65_536;
+/// raises is dropped ([`IdleSender::send_capped`]). A reply can be 13 KB (a
+/// query that names many colors), so this is tens of megabytes at worst.
+pub(super) const MAX_WAITING_EVENTS: usize = 4_096;
 
 /// VTE reports signed cell counts; never emit a zero or negative grid.
 fn grid_from_counts(rows: i64, cols: i64) -> (u32, u32) {
