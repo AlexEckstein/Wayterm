@@ -615,3 +615,21 @@ fn the_default_cursor_takes_effect_and_outlives_a_reset() {
     engine.reset();
     assert_eq!(cursor(&engine), (ffi::CURSOR_BAR, 1));
 }
+
+/// A cursor setting changed while a sequence of the program's is half
+/// here goes in once the sequence is complete, and no later.
+#[test]
+fn a_new_default_cursor_does_not_cut_a_sequence_in_two() {
+    let engine = engine();
+    engine.write(b"\x1b[38;5;");
+    assert!(engine.set_cursor_default(ffi::CURSOR_BAR, false));
+    engine.write(b"196mX\x1b[4 q");
+    assert_eq!(frame(&engine).row_text(0).trim_end(), "X");
+    // The program's own shape, sent after that sequence, stays.
+    assert_eq!(cursor(&engine), (ffi::CURSOR_UNDERLINE, 0));
+
+    engine.write(b"\x1b[6");
+    assert!(engine.set_cursor_default(ffi::CURSOR_BAR, true));
+    assert_eq!(engine.write(b"n"), [Effect::Pty(b"\x1b[1;2R".to_vec())]);
+    assert_eq!(cursor(&engine), (ffi::CURSOR_BAR, 1));
+}

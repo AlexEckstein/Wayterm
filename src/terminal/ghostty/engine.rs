@@ -67,6 +67,9 @@ pub struct Engine {
     raw: NonNull<ffi::WtGhostty>,
     /// The effect callback's userdata; boxed so its address is stable.
     effects: Box<RefCell<Vec<Effect>>>,
+    /// A `CSI 0 q` of ours waits for the program's stream to be between
+    /// sequences ([`Engine::set_cursor_default`]).
+    cursor_reset: std::cell::Cell<bool>,
 }
 
 /// A byte slice the shim lends for the length of a callback.
@@ -134,7 +137,11 @@ impl Engine {
             );
             ffi::wt_ghostty_set_notification(raw.as_ptr(), Some(on_notification));
         }
-        Some(Self { raw, effects })
+        Some(Self {
+            raw,
+            effects,
+            cursor_reset: Default::default(),
+        })
     }
 
     pub(super) fn ptr(&self) -> *mut ffi::WtGhostty {
@@ -146,10 +153,35 @@ impl Engine {
     }
 
     /// Feed remote bytes through the VT parser.
-    pub fn write(&self, data: &[u8]) -> Vec<Effect> {
+    pub fn write(&self, mut data: &[u8]) -> Vec<Effect> {
+        if self.cursor_reset.get() {
+            data = self.reset_cursor(data);
+        }
+        self.feed(data);
+        self.take_effects()
+    }
+
+    fn feed(&self, data: &[u8]) {
         // SAFETY: valid terminal; the slice is borrowed for the call.
         unsafe { ffi::wt_ghostty_write(self.ptr(), data.as_ptr(), data.len()) };
-        self.take_effects()
+    }
+
+    /// Put `CSI 0 q` in at the first point of `data` that is between
+    /// sequences, so that it cuts none of the program's in two. Returns
+    /// what is still to be written.
+    fn reset_cursor<'a>(&self, data: &'a [u8]) -> &'a [u8] {
+        let mut consumed = 0;
+        // SAFETY: valid terminal and out-pointer; the slice is borrowed
+        // for the call.
+        let ground = unsafe {
+            ffi::wt_ghostty_write_to_ground(self.ptr(), data.as_ptr(), data.len(), &mut consumed)
+        };
+        if !ground {
+            return &[];
+        }
+        self.feed(b"\x1b[0 q");
+        self.cursor_reset.set(false);
+        &data[consumed..]
     }
 
     /// Resize the grid (reflowing it); cell pixels feed size reports. A
@@ -181,11 +213,13 @@ impl Engine {
     }
 
     /// Make `style`, a `ffi::CURSOR_*`, the default cursor, and put the
-    /// cursor there now: a shape a program set gives way to it.
+    /// cursor there: a shape a program set gives way to it. That happens
+    /// at once, or with the rest of a sequence that is only half here.
     pub fn set_cursor_default(&self, style: u8, blink: bool) -> bool {
         // SAFETY: valid terminal.
         let result = unsafe { ffi::wt_ghostty_set_cursor_default(self.ptr(), style, blink) };
-        self.write(b"\x1b[0 q");
+        self.cursor_reset.set(true);
+        self.reset_cursor(&[]);
         result == ffi::SUCCESS
     }
 

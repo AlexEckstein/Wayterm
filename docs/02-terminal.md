@@ -301,7 +301,9 @@ for a new view and from `set_options` when they change. libghostty-vt's
 default cursor applies only at `CSI 0 q`, so the engine sends one: a cursor
 setting changed by hand takes the cursor from a program that set its own,
 and for that reason only a change to it does. A program's own cursor
-otherwise holds, and a full reset goes back to the default.
+otherwise holds, and a full reset goes back to the default. The engine's
+`CSI 0 q` waits until the program's output is between sequences, so it
+never splits an escape sequence or a UTF-8 character.
 
 To add a setting:
 

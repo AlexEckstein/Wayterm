@@ -233,6 +233,15 @@ unsafe extern "C" {
     );
     pub fn wt_ghostty_set_notification(g: *mut WtGhostty, notification: Option<NotificationFn>);
     pub fn wt_ghostty_write(g: *mut WtGhostty, data: *const u8, len: usize);
+    /// Writes up to the first byte at which the stream is between
+    /// sequences, nothing if it already is; `false` if `data` ran out
+    /// first. `consumed` is set to the bytes taken.
+    pub fn wt_ghostty_write_to_ground(
+        g: *mut WtGhostty,
+        data: *const u8,
+        len: usize,
+        consumed: *mut usize,
+    ) -> bool;
     pub fn wt_ghostty_resize(
         g: *mut WtGhostty,
         cols: u16,

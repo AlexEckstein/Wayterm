@@ -399,6 +399,20 @@ void wt_ghostty_write(WtGhostty *g, const uint8_t *data, size_t len) {
   ghostty_terminal_vt_write(g->terminal, data, len);
 }
 
+/* Write up to the first byte at which the stream is between sequences,
+ * nothing if it is there already. True then, with `consumed` the bytes
+ * taken; false if all of `data` went in and a sequence is still open. */
+bool wt_ghostty_write_to_ground(WtGhostty *g, const uint8_t *data, size_t len,
+                                size_t *consumed) {
+  GhosttyTerminalWriteStop stop =
+      GHOSTTY_INIT_SIZED(GhosttyTerminalWriteStop);
+  GhosttyResult r = ghostty_terminal_vt_write_until(
+      g->terminal, len ? data : NULL, len, GHOSTTY_TERMINAL_BOUNDARY_GROUND,
+      &stop);
+  *consumed = stop.consumed;
+  return r == GHOSTTY_SUCCESS;
+}
+
 int wt_ghostty_resize(WtGhostty *g, uint16_t cols, uint16_t rows,
                       uint32_t cell_w, uint32_t cell_h) {
   return ghostty_terminal_resize(g->terminal, cols, rows, cell_w, cell_h);
