@@ -605,3 +605,59 @@ async fn links_are_followed_a_bounded_number_at_a_time() {
     assert!(entries.iter().all(|entry| entry.is_dir));
     assert_eq!(most.load(Ordering::SeqCst), LINK_STATS);
 }
+
+/// Notes the mode each OPEN asks a new file to have.
+struct OpenRecorder(Arc<std::sync::Mutex<Vec<Option<u32>>>>);
+
+impl russh_sftp::server::Handler for OpenRecorder {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        _: SftpString,
+        _: OpenFlags,
+        attrs: FileAttributes,
+    ) -> Result<Handle, StatusCode> {
+        self.0.lock().unwrap().push(attrs.permissions);
+        Ok(Handle {
+            id,
+            handle: "file".into(),
+        })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        _: SftpHandle,
+        _: u64,
+        _: Vec<u8>,
+    ) -> Result<Status, StatusCode> {
+        Ok(ok_status(id))
+    }
+
+    async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+        Ok(ok_status(id))
+    }
+}
+
+#[tokio::test]
+async fn an_upload_asks_for_the_mode_of_its_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let asked = Arc::default();
+    let sftp = serve(OpenRecorder(Arc::clone(&asked))).await;
+    let (progress, _keep) = mpsc::channel(4);
+
+    for (source, wanted) in [(0o600, 0o600), (0o755, 0o755), (0o4750, 0o750), (0o444, 0o644)] {
+        let local = tmp.path().join(format!("{source:o}"));
+        std::fs::write(&local, b"secret").unwrap();
+        std::fs::set_permissions(&local, PermissionsExt::from_mode(source)).unwrap();
+        let done = upload_file(&sftp, &local.to_string_lossy(), "/remote", &progress).await;
+        assert_eq!(done, Ok(6), "{source:o}");
+        assert_eq!(asked.lock().unwrap().pop(), Some(Some(wanted)), "{source:o}");
+    }
+}

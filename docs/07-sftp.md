@@ -216,14 +216,16 @@ folder, chosen or dropped, is refused before the server is asked to
 create a file of its name. A download gives a new file the remote file's
 permission bits, less the umask, from the moment it is created, and
 `0600` when the server reports no mode: a file private on the server
-arrives private. Its owner can always read and write it, whatever the
-remote mode, since a retry has to reopen the file and an editor to save
-it (§Opening files). Setuid, setgid and sticky bits are not taken over. A
-file already there is replaced in place and keeps its own mode. Every
-successful operation
-refreshes the listing. Cancel takes effect at whatever step a transfer is
-on, even one waiting on a stalled server. Ending the tab's session, or
-closing the tab, cancels every running transfer, as Cancel does (§Layout).
+arrives private. An upload asks the server to create its file with the
+local file's bits, less the server's umask, in the same way. Either way
+the owner can always read and write the new file, whatever the source's
+mode, since a retry has to reopen it and an editor to save it (§Opening
+files). Setuid, setgid and sticky bits are not taken over. A file already
+there is replaced in place and keeps its own mode. Every successful
+operation refreshes the listing. Cancel takes effect at whatever step a
+transfer is on, even one waiting on a stalled server. Ending the tab's
+session, or closing the tab, cancels every running transfer, as Cancel
+does (§Layout).
 
 A request to the server may wait 120 s for its reply (`new_session`).
 Replies come in order, so a request also waits for the data ahead of it —

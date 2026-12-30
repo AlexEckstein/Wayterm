@@ -1,10 +1,12 @@
 //! The per-sidebar SFTP task and its client handle.
 
 use std::future::Future;
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use russh_sftp::client::{Config, SftpSession};
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendError;
@@ -313,10 +315,11 @@ async fn delete(sftp: &SftpSession, path: &str) -> Result<(), String> {
     .map_err(text)
 }
 
-/// The mode a download creates its file with. Its owner can always read
-/// and write it: a retry has to reopen the file, and an editor to save it.
-fn download_mode(remote: Option<u32>) -> u32 {
-    remote.unwrap_or(0) & 0o777 | 0o600
+/// The mode a transfer creates its file with, from the source's. Its owner
+/// can always read and write it: a retry has to reopen the file, and an
+/// editor to save it.
+fn new_file_mode(source: Option<u32>) -> u32 {
+    source.unwrap_or(0) & 0o777 | 0o600
 }
 
 async fn download_file(
@@ -332,7 +335,7 @@ async fn download_file(
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(download_mode(attrs.permissions))
+        .mode(new_file_mode(attrs.permissions))
         .open(local_path)
         .await
         .map_err(text)?;
@@ -352,7 +355,17 @@ async fn upload_file(
     progress: &mpsc::Sender<Progress>,
 ) -> Result<u64, String> {
     let (local, meta) = open_source(local_path).await?;
-    let mut remote = sftp.create(remote_path).await.map_err(text)?;
+    // Sent with the OPEN, so a private file is never readable by others on
+    // the way; a server applies it only to a file it creates.
+    let attrs = FileAttributes {
+        permissions: Some(new_file_mode(Some(meta.mode()))),
+        ..FileAttributes::empty()
+    };
+    let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
+    let mut remote = sftp
+        .open_with_flags_and_attributes(remote_path, flags, attrs)
+        .await
+        .map_err(text)?;
     let transferred = copy_with_progress(local, &mut remote, meta.len(), progress).await?;
     remote.flush().await.map_err(text)?;
     remote.close().await.map_err(text)?;
