@@ -10,8 +10,9 @@ per page), `src/store/db.rs` (`settings` table, seed, boolean rows),
 ## Settings window
 
 The header bar's **Settings** button opens it: a sidebar of pages beside
-the selected one. Every page saves each change at once and applies it
-live; there is no Apply button.
+the selected one. There is only ever one: while it is open, the button
+and its shortcut present that window again, on General. Every page saves
+each change at once and applies it live; there is no Apply button.
 
 ### General
 

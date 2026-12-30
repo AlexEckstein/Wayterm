@@ -304,13 +304,16 @@ impl MainWindow {
             );
         }
 
-        // Settings on one of its pages; an import there refreshes the tree.
+        // Settings on one of its pages, in the window already open if there is
+        // one; an import there refreshes the tree.
         let show_settings = {
             let (store, parent) = (store.clone(), window.clone());
             let tree = session_tree.clone();
             let on_import: Rc<dyn Fn()> = Rc::new(move || tree.refresh());
+            let open = gtk4::glib::WeakRef::new();
             move |page: &str| {
                 settings::show_settings(
+                    &open,
                     hotkeys.clone(),
                     store.clone(),
                     on_import.clone(),
