@@ -205,6 +205,9 @@ The JSON import is also how fields the session dialog does not edit
 - Options before the first `Host` and in `Match` blocks are not applied,
   so where `ssh` would take a value from one of them, a later one is
   imported instead.
+- `ssh` tries every `IdentityFile` that applies to a host; an import keeps
+  only the first, so a wildcard block placed above a host's own block gives
+  that host the wildcard's key.
 - A document's `host_keys` are trusted as imported: whoever wrote it
   vouches for those keys, as for the host names. The warning counts them
   but does not show their fingerprints.
