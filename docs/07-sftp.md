@@ -188,6 +188,11 @@ The enum is a module boundary (AGENTS.md).
   ending. Any failure drops the cached SFTP session and the
   next command reopens it, so a server closing the subsystem shows up as
   an error ("SFTP session ended — reconnect?") and recovers.
+- A task runs its commands one at a time, in the order sent; a transfer
+  is only started there, and runs on by itself (§Transfers). `Cancel`
+  does not wait its turn: while the task opens its session or waits for a
+  listing or another command, it still stops the transfer named, running
+  or not yet started.
 - `Cd` doubles as the listing command. There is no `getcwd`, so the path
   bar shows the requested path; browsing starts at `.`, the SFTP home,
   unless the shell's directory is known by then. From `.` the `..` row

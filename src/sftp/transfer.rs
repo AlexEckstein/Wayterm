@@ -1,8 +1,8 @@
-//! What the SFTP task and the local file task share: running transfers
-//! that `Cancel` and a shutdown can stop, and the copy loop (doc 07
-//! §Transfers).
+//! What the SFTP task and the local file task share: their command queue,
+//! running transfers that `Cancel` and a shutdown can stop, and the copy
+//! loop (doc 07 §Transfers).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -10,12 +10,78 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::sftp::commands::Progress;
+use crate::sftp::commands::{Progress, SftpCommand};
 
 const TRANSFER_BUF_SIZE: usize = 32 * 1024;
+/// How a cancelled transfer is answered.
+const CANCELLED: &str = "transfer cancelled";
 
 pub(super) fn text(err: impl std::fmt::Display) -> String {
     err.to_string()
+}
+
+/// A task's commands, in the order they came. While one runs, the task
+/// still takes what follows, so that a `Cancel` acts at once.
+pub(super) struct Commands {
+    rx: mpsc::Receiver<SftpCommand>,
+    /// Taken off `rx` and not yet run, oldest first.
+    waiting: VecDeque<SftpCommand>,
+}
+
+impl Commands {
+    pub(super) fn new(rx: mpsc::Receiver<SftpCommand>) -> Self {
+        Self {
+            rx,
+            waiting: VecDeque::new(),
+        }
+    }
+
+    /// The next to run; `None` once every sender is gone.
+    pub(super) async fn next(&mut self) -> Option<SftpCommand> {
+        match self.waiting.pop_front() {
+            Some(cmd) => Some(cmd),
+            None => self.rx.recv().await,
+        }
+    }
+
+    /// Have `cmd` be the next again.
+    pub(super) fn put_back(&mut self, cmd: SftpCommand) {
+        self.waiting.push_front(cmd);
+    }
+
+    /// Run `work` to its end. A `Cancel` that comes meanwhile stops its
+    /// transfer, running or waiting; other commands wait their turn.
+    pub(super) async fn during<T>(
+        &mut self,
+        transfers: &Transfers,
+        work: impl Future<Output = T>,
+    ) -> T {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut work => return done,
+                Some(cmd) = self.rx.recv() => match cmd {
+                    SftpCommand::Cancel { transfer_id } => self.cancel(transfers, transfer_id),
+                    cmd => self.waiting.push_back(cmd),
+                },
+            }
+        }
+    }
+
+    /// Cancel transfer `id`. One still waiting is answered here, and what is
+    /// left in its place does nothing.
+    fn cancel(&mut self, transfers: &Transfers, id: u64) {
+        transfers.cancel(id);
+        for cmd in &mut self.waiting {
+            if matches!(cmd, SftpCommand::Download { transfer_id, .. }
+                | SftpCommand::Upload { transfer_id, .. } if *transfer_id == id)
+            {
+                let cancelled = SftpCommand::Cancel { transfer_id: id };
+                std::mem::replace(cmd, cancelled).fail(CANCELLED);
+            }
+        }
+    }
 }
 
 /// One task's running transfers, by id. Each runs on its own tokio task,
@@ -39,7 +105,7 @@ impl Transfers {
         tokio::spawn(async move {
             let result = tokio::select! {
                 biased;
-                () = cancel.cancelled() => Err("transfer cancelled".into()),
+                () = cancel.cancelled() => Err(CANCELLED.into()),
                 result = op => result,
             };
             transfers.lock().remove(&id);

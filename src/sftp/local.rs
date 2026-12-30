@@ -10,49 +10,54 @@ use tokio_util::sync::CancellationToken;
 
 use crate::sftp::commands::{DirEntry, Progress, SftpCommand};
 use crate::sftp::listing::sort_entries;
-use crate::sftp::transfer::{Transfers, copy_with_progress, open_source, text};
+use crate::sftp::transfer::{Commands, Transfers, copy_with_progress, open_source, text};
 
 /// Serve commands until every sender is gone or `shutdown` fires.
-pub async fn local_task(mut rx: mpsc::Receiver<SftpCommand>, shutdown: CancellationToken) {
+pub async fn local_task(rx: mpsc::Receiver<SftpCommand>, shutdown: CancellationToken) {
     let transfers = Transfers::default();
-    let serving = serve(&mut rx, &transfers);
+    let serving = serve(Commands::new(rx), &transfers);
     transfers.serve_until(&shutdown, serving).await;
 }
 
-async fn serve(rx: &mut mpsc::Receiver<SftpCommand>, transfers: &Transfers) {
-    while let Some(cmd) = rx.recv().await {
-        match cmd {
-            SftpCommand::Cd { path, reply } => {
-                let _ = reply.send(list_dir(path).await);
-            }
-            SftpCommand::Delete { path, reply } => {
-                let _ = reply.send(delete(&path).await);
-            }
-            SftpCommand::Rename { from, to, reply } => {
-                let _ = reply.send(rename(&from, &to).await);
-            }
-            SftpCommand::Mkdir { path, reply } => {
-                let _ = reply.send(tokio::fs::create_dir(&path).await.map_err(text));
-            }
-            // Either way a copy, from the first path to the second.
-            SftpCommand::Download {
-                transfer_id,
-                remote_path: from,
-                local_path: to,
-                progress,
-                reply,
-            }
-            | SftpCommand::Upload {
-                transfer_id,
-                local_path: from,
-                remote_path: to,
-                progress,
-                reply,
-            } => transfers.spawn(transfer_id, reply, async move {
-                copy_file(&from, &to, &progress).await
-            }),
-            SftpCommand::Cancel { transfer_id } => transfers.cancel(transfer_id),
+async fn serve(mut commands: Commands, transfers: &Transfers) {
+    while let Some(cmd) = commands.next().await {
+        commands.during(transfers, run(cmd, transfers)).await;
+    }
+}
+
+/// Run one command. A copy runs on, answering when it ends.
+async fn run(cmd: SftpCommand, transfers: &Transfers) {
+    match cmd {
+        SftpCommand::Cd { path, reply } => {
+            let _ = reply.send(list_dir(path).await);
         }
+        SftpCommand::Delete { path, reply } => {
+            let _ = reply.send(delete(&path).await);
+        }
+        SftpCommand::Rename { from, to, reply } => {
+            let _ = reply.send(rename(&from, &to).await);
+        }
+        SftpCommand::Mkdir { path, reply } => {
+            let _ = reply.send(tokio::fs::create_dir(&path).await.map_err(text));
+        }
+        // Either way a copy, from the first path to the second.
+        SftpCommand::Download {
+            transfer_id,
+            remote_path: from,
+            local_path: to,
+            progress,
+            reply,
+        }
+        | SftpCommand::Upload {
+            transfer_id,
+            local_path: from,
+            remote_path: to,
+            progress,
+            reply,
+        } => transfers.spawn(transfer_id, reply, async move {
+            copy_file(&from, &to, &progress).await
+        }),
+        SftpCommand::Cancel { transfer_id } => transfers.cancel(transfer_id),
     }
 }
 

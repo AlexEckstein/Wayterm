@@ -417,7 +417,7 @@ fn ok_status(id: u32) -> Status {
 
 /// A session with `server`, set up as the task sets one up, over a pipe
 /// that takes as much as an SSH channel's window.
-async fn serve(server: impl russh_sftp::server::Handler + Send + 'static) -> SftpSession {
+async fn session_with(server: impl russh_sftp::server::Handler + Send + 'static) -> SftpSession {
     let (ours, theirs) = tokio::io::duplex(2 << 20);
     russh_sftp::server::run(theirs, server).await;
     new_session(ours).await.expect("a session")
@@ -426,7 +426,7 @@ async fn serve(server: impl russh_sftp::server::Handler + Send + 'static) -> Sft
 #[tokio::test(start_paused = true)]
 async fn a_slow_transfer_that_keeps_moving_completes() {
     let tmp = tempfile::tempdir().unwrap();
-    let sftp = serve(SlowServer).await;
+    let sftp = session_with(SlowServer).await;
     let (progress, _keep) = mpsc::channel(4);
 
     let local = tmp.path().join("down").to_string_lossy().into_owned();
@@ -511,7 +511,7 @@ impl russh_sftp::server::Handler for LinkServer {
 
 #[tokio::test]
 async fn a_link_is_listed_as_what_it_points_to() {
-    let sftp = Arc::new(serve(LinkServer::default()).await);
+    let sftp = Arc::new(session_with(LinkServer::default()).await);
     let entries = list_dir(&sftp, "/dir").await.expect("a listing");
     let shown: Vec<_> = entries
         .iter()
@@ -649,7 +649,7 @@ impl russh_sftp::server::Handler for OpenRecorder {
 async fn an_upload_asks_for_the_mode_of_its_source() {
     let tmp = tempfile::tempdir().unwrap();
     let asked = Arc::default();
-    let sftp = serve(OpenRecorder(Arc::clone(&asked))).await;
+    let sftp = session_with(OpenRecorder(Arc::clone(&asked))).await;
     let (progress, _keep) = mpsc::channel(4);
 
     for (source, wanted) in [
@@ -669,4 +669,115 @@ async fn an_upload_asks_for_the_mode_of_its_source() {
             "{source:o}"
         );
     }
+}
+
+/// A server that opens a file and then answers nothing: `reading` is told
+/// when it has stopped at a READ.
+struct StalledServer {
+    reading: Arc<tokio::sync::Notify>,
+}
+
+impl russh_sftp::server::Handler for StalledServer {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        _: SftpString,
+        _: OpenFlags,
+        _: FileAttributes,
+    ) -> Result<Handle, StatusCode> {
+        Ok(Handle {
+            id,
+            handle: "file".into(),
+        })
+    }
+
+    async fn read(&mut self, _: u32, _: SftpHandle, _: u64, _: u32) -> Result<Data, StatusCode> {
+        self.reading.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Send a download of `/remote` to `local`; its reply.
+async fn start_download(
+    tx: &mpsc::Sender<SftpCommand>,
+    transfer_id: u64,
+    local: &Path,
+) -> oneshot::Receiver<Result<u64, String>> {
+    let (progress, _) = mpsc::channel(4);
+    let (reply, answer) = oneshot::channel();
+    tx.send(SftpCommand::Download {
+        transfer_id,
+        remote_path: "/remote".into(),
+        local_path: local.to_string_lossy().into_owned(),
+        progress,
+        reply,
+    })
+    .await
+    .unwrap();
+    answer
+}
+
+/// Cancel transfer `transfer_id`, whose answer must not wait for anything
+/// the server is still owed.
+async fn cancel_at_once(
+    tx: &mpsc::Sender<SftpCommand>,
+    transfer_id: u64,
+    answer: oneshot::Receiver<Result<u64, String>>,
+) {
+    tx.send(SftpCommand::Cancel { transfer_id }).await.unwrap();
+    let result = timeout(Duration::from_secs(1), answer)
+        .await
+        .unwrap_or_else(|_| panic!("cancel of transfer {transfer_id} had to wait"))
+        .expect("a reply");
+    assert_eq!(result, Err("transfer cancelled".into()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_does_not_wait_for_a_listing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let reading = Arc::new(tokio::sync::Notify::new());
+    let server = Arc::clone(&reading);
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(run_sftp_task(rx, CancellationToken::new(), move || {
+        let reading = Arc::clone(&server);
+        async { Ok(session_with(StalledServer { reading }).await) }
+    }));
+
+    let running = start_download(&tx, 1, &tmp.path().join("first")).await;
+    reading.notified().await;
+    let (reply, listing) = oneshot::channel();
+    let path = "/".into();
+    tx.send(SftpCommand::Cd { path, reply }).await.unwrap();
+    let queued = start_download(&tx, 2, &tmp.path().join("second")).await;
+
+    cancel_at_once(&tx, 2, queued).await;
+    cancel_at_once(&tx, 1, running).await;
+    // The listing was left to run, to its time limit.
+    let listed = timeout(Duration::from_secs(600), listing).await;
+    let listed = listed.expect("no end").expect("a reply");
+    assert!(listed.is_err(), "the server never answered it");
+    // The transfer cancelled while it waited never started.
+    assert!(!tmp.path().join("second").exists());
+    drop(tx);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_does_not_wait_for_the_session_to_open() {
+    let (tx, rx) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(run_sftp_task(rx, shutdown.clone(), || {
+        std::future::pending::<Result<SftpSession, String>>()
+    }));
+
+    let waiting = start_download(&tx, 1, Path::new("/nowhere")).await;
+    cancel_at_once(&tx, 1, waiting).await;
+    shutdown.cancel();
+    task.await.unwrap();
 }

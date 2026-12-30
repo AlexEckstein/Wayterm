@@ -16,7 +16,9 @@ use tokio_util::sync::CancellationToken;
 use crate::sftp::commands::{DirEntry, Progress, SftpCommand};
 use crate::sftp::listing::sort_entries;
 use crate::sftp::local::local_task;
-use crate::sftp::transfer::{TransferRecord, Transfers, copy_with_progress, open_source, text};
+use crate::sftp::transfer::{
+    Commands, TransferRecord, Transfers, copy_with_progress, open_source, text,
+};
 use crate::transport::connection::SshConnection;
 
 const COMMAND_QUEUE: usize = 32;
@@ -141,7 +143,7 @@ async fn open_session(connection: &SshConnection) -> Result<SftpSession, String>
 /// The command loop; `open` is the session opener (stubbed in tests).
 /// `shutdown` interrupts it anywhere, even inside a command's own await.
 async fn run_sftp_task<Open, Fut>(
-    mut rx: mpsc::Receiver<SftpCommand>,
+    rx: mpsc::Receiver<SftpCommand>,
     shutdown: CancellationToken,
     open: Open,
 ) where
@@ -149,16 +151,13 @@ async fn run_sftp_task<Open, Fut>(
     Fut: Future<Output = Result<SftpSession, String>>,
 {
     let transfers = Transfers::default();
-    let serving = serve(&mut rx, open, &transfers);
+    let serving = serve(Commands::new(rx), open, &transfers);
     transfers.serve_until(&shutdown, serving).await;
     tracing::debug!("SFTP task ended");
 }
 
-async fn serve<Open, Fut>(
-    rx: &mut mpsc::Receiver<SftpCommand>,
-    mut open: Open,
-    transfers: &Transfers,
-) where
+async fn serve<Open, Fut>(mut commands: Commands, mut open: Open, transfers: &Transfers)
+where
     Open: FnMut() -> Fut,
     Fut: Future<Output = Result<SftpSession, String>>,
 {
@@ -167,7 +166,7 @@ async fn serve<Open, Fut>(
     // command after a failed one, or a failed transfer, opens a new one.
     let failed = Arc::new(AtomicBool::new(false));
 
-    while let Some(cmd) = rx.recv().await {
+    while let Some(cmd) = commands.next().await {
         if failed.swap(false, Ordering::SeqCst) {
             sftp = None;
         }
@@ -175,18 +174,28 @@ async fn serve<Open, Fut>(
             transfers.cancel(transfer_id);
             continue;
         }
-        let session = match &sftp {
-            Some(session) => Arc::clone(session),
-            None => match open().await {
-                Ok(session) => Arc::clone(sftp.insert(Arc::new(session))),
-                Err(err) => {
-                    tracing::warn!(error = %err, "SFTP session failed to open");
-                    cmd.fail(&err);
-                    continue;
+        let (session, cmd) = match &sftp {
+            Some(session) => (Arc::clone(session), cmd),
+            None => {
+                // Back in the queue while the session opens, where a
+                // Cancel finds it.
+                commands.put_back(cmd);
+                let opened = commands.during(transfers, open()).await;
+                let Some(cmd) = commands.next().await else {
+                    break;
+                };
+                match opened {
+                    Ok(session) => (Arc::clone(sftp.insert(Arc::new(session))), cmd),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "SFTP session failed to open");
+                        cmd.fail(&err);
+                        continue;
+                    }
                 }
-            },
+            }
         };
-        dispatch(session, cmd, transfers, &failed).await;
+        let running = dispatch(session, cmd, transfers, &failed);
+        commands.during(transfers, running).await;
     }
 }
 

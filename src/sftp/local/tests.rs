@@ -230,3 +230,49 @@ async fn shutdown_ends_the_task_unanswered() {
     let gone = timeout(Duration::from_secs(5), rx).await.expect("no end");
     assert!(gone.is_err(), "a stopped task answered");
 }
+
+/// A listing that waits for the blocking pool, as one of a hung file system
+/// does: the pool has one thread, and something else holds it.
+#[test]
+fn a_cancel_does_not_wait_for_a_listing() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("file"), b"data").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || held.recv());
+        let client = SftpClient::local();
+
+        let (progress, _samples) = mpsc::channel(4);
+        let (reply, copied) = oneshot::channel();
+        let transfer_id = client.next_transfer_id();
+        let cmd = SftpCommand::Upload {
+            transfer_id,
+            local_path: text_of(&dir.join("file")),
+            remote_path: text_of(&dir.join("copy")),
+            progress,
+            reply,
+        };
+        client.request(cmd).await.unwrap();
+        let (reply, listing) = oneshot::channel();
+        let path = text_of(dir);
+        client
+            .request(SftpCommand::Cd { path, reply })
+            .await
+            .unwrap();
+        client
+            .request(SftpCommand::Cancel { transfer_id })
+            .await
+            .unwrap();
+
+        assert_eq!(answer(copied).await, Err("transfer cancelled".into()));
+        release.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        answer(listing).await.expect("the listing was left to run");
+    });
+}
