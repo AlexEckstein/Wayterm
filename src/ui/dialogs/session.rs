@@ -65,9 +65,8 @@ const BACKEND_TOOLTIP: &str = "The terminal this session's tabs open in; Default
 const SCHEME_TOOLTIP: &str = "This session's colors; Default follows the backend's scheme \
                               in Settings. A text or background color set there still applies.";
 
-/// Persists the saved session: its id, or `None` when saving failed (the
-/// callback reports why).
-pub type SaveSessionFn = Box<dyn Fn(&SessionConfig) -> Option<i64>>;
+/// Persists the saved session: its id, or why saving failed.
+pub type SaveSessionFn = Box<dyn Fn(&SessionConfig) -> Result<i64, String>>;
 
 /// Labelled rows in a two-column grid.
 struct FormGrid {
@@ -420,21 +419,22 @@ impl SessionDialog {
     /// be one, keeps the dialog open with the error inline. A deleted jump
     /// host resolves to none through [`resolve_jump`] on save.
     ///
-    /// OK saves through `save`, then hands the keyring change, if there is
-    /// one, to `secrets` with the saved id, off the UI thread; the dialog
-    /// closes once that is done. A failed change leaves the session saved
-    /// and the dialog open on the reason, with OK turned into Close.
+    /// OK saves through `save`; when that fails the dialog stays open on the
+    /// reason. It then hands the keyring change, if there is one, to
+    /// `secrets` with the saved id, off the UI thread; the dialog closes
+    /// once that is done. A failed change leaves the session saved and the
+    /// dialog open on the reason, with OK turned into Close.
     pub fn run(self, save: SaveSessionFn, secrets: SecretActions) -> Option<SessionConfig> {
         let checks = self.check_saved_secrets(&secrets.is_saved);
         let ok = gtk4::Button::with_label("OK");
         let cancel = self.modal.button("Cancel", || None);
-        let keyring_error = error_label();
-        keyring_error.set_visible(false);
-        set_margins(&keyring_error, 12);
-        self.vbox.append(&keyring_error);
+        let failure = error_label();
+        failure.set_visible(false);
+        set_margins(&failure, 12);
+        self.vbox.append(&failure);
         let saved = Rc::new(Cell::new(false));
         {
-            let (window, result, cancel, widgets, base, folders, peers) = (
+            let (window, result, cancel, widgets, base, folders, peers, failure) = (
                 self.modal.window.clone(),
                 self.modal.result.clone(),
                 cancel.clone(),
@@ -442,6 +442,7 @@ impl SessionDialog {
                 self.base.clone(),
                 self.folders.clone(),
                 self.peers.clone(),
+                failure.clone(),
             );
             ok.connect_clicked(move |ok| {
                 if saved.get() {
@@ -454,9 +455,14 @@ impl SessionDialog {
                 }
                 let mut config = config_from_fields(&fields, &folders, &peers);
                 let change = widgets.secret_change();
-                let Some(id) = save(&config) else {
-                    window.close();
-                    return;
+                failure.set_visible(false);
+                let id = match save(&config) {
+                    Ok(id) => id,
+                    Err(reason) => {
+                        failure.set_text(&format!("Could not save the session: {reason}"));
+                        failure.set_visible(true);
+                        return;
+                    }
                 };
                 config.id = id;
                 let (name, opened_name) = (config.name.clone(), base.name.clone());
@@ -472,15 +478,14 @@ impl SessionDialog {
                 let work = tokio::task::spawn_blocking(move || {
                     secrets.apply(secret, &change, id, &name, &opened_name)
                 });
-                let (window, ok, keyring_error) =
-                    (window.clone(), ok.clone(), keyring_error.clone());
+                let (window, ok, failure) = (window.clone(), ok.clone(), failure.clone());
                 gtk4::glib::spawn_future_local(async move {
                     let changed = work.await.unwrap_or_else(|err| Err(err.to_string()));
                     if let Err(message) = changed {
                         // The window may have been closed meanwhile.
                         tracing::warn!(session = id, error = %message, "keyring change failed");
-                        keyring_error.set_text(&message);
-                        keyring_error.set_visible(true);
+                        failure.set_text(&message);
+                        failure.set_visible(true);
                         ok.set_label("Close");
                         ok.set_sensitive(true);
                     } else {
@@ -873,7 +878,7 @@ pub(in crate::ui) mod gtk_tests {
                     .lock()
                     .unwrap()
                     .push(format!("save {}", config.name));
-                Some(config.id)
+                Ok(config.id)
             }),
             SecretActions {
                 is_saved,
@@ -913,7 +918,7 @@ pub(in crate::ui) mod gtk_tests {
     /// `act` cannot unwind through GTK.
     fn drive<T: 'static>(
         dialog: SessionDialog,
-        save: impl Fn(&SessionConfig) -> Option<i64> + 'static,
+        save: impl Fn(&SessionConfig) -> Result<i64, String> + 'static,
         act: impl FnOnce(&Widgets, &gtk4::ApplicationWindow) -> T + 'static,
     ) -> (T, Vec<SessionConfig>) {
         let (widgets, window) = (dialog.widgets.clone(), dialog.modal.window.clone());
@@ -959,7 +964,7 @@ pub(in crate::ui) mod gtk_tests {
         let dialog = SessionDialog::edit(&parent, &peers[2], &[], &peers);
         let (stayed, saved) = drive(
             dialog,
-            |config| Some(config.id),
+            |config| Ok(config.id),
             |w, window| {
                 click_ok(window);
                 let stayed = window.is_visible();
@@ -989,7 +994,7 @@ pub(in crate::ui) mod gtk_tests {
         let dialog = SessionDialog::edit(&parent, &stored, &[], &[]);
         let (stayed, saved) = drive(
             dialog,
-            |config| Some(config.id),
+            |config| Ok(config.id),
             |w, window| {
                 let mut stayed = Vec::new();
                 for typed in ["1920*1080", "1920×1080", "1920x1080"] {
@@ -1017,7 +1022,7 @@ pub(in crate::ui) mod gtk_tests {
         let dialog = SessionDialog::new_session(&parent, &[], &[]);
         let (stayed, saved) = drive(
             dialog,
-            |_| Some(1),
+            |_| Ok(1),
             |w, window| {
                 w.forward_rules.add(&ForwardRuleDraft::default(), None);
                 click_ok(window);
@@ -1033,6 +1038,44 @@ pub(in crate::ui) mod gtk_tests {
             .map(|c| (&c.session_type, &c.forward_rules))
             .collect();
         assert_eq!(kinds, [(&SessionType::Serial, &None)]);
+    }
+
+    /// Whether a label on show under `widget` contains `text`.
+    fn shows(widget: &gtk4::Widget, text: &str) -> bool {
+        widget.is_visible()
+            && (widget
+                .downcast_ref::<gtk4::Label>()
+                .is_some_and(|label| label.text().contains(text))
+                || std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                    .any(|child| shows(&child, text)))
+    }
+
+    /// A save that fails keeps the dialog, and what was typed, open with the
+    /// reason; OK tries again.
+    pub(in crate::ui) fn a_failed_save_keeps_the_dialog_open() {
+        let parent = gtk4::Window::new();
+        let dialog = SessionDialog::new_session(&parent, &[], &[]);
+        let full = Rc::new(Cell::new(true));
+        let disk = full.clone();
+        let (seen, saved) = drive(
+            dialog,
+            move |_| match disk.get() {
+                true => Err("database or disk is full".into()),
+                false => Ok(1),
+            },
+            move |w, window| {
+                w.name.set_text("web");
+                click_ok(window);
+                let stayed = window.is_visible();
+                let reason = shows(window.upcast_ref(), "database or disk is full");
+                full.set(false);
+                click_ok(window);
+                (stayed, reason, window.is_visible())
+            },
+        );
+        assert_eq!(seen, (true, true, false), "stayed, reason shown, then open");
+        let names: Vec<_> = saved.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["web", "web"]);
     }
 
     pub(in crate::ui) fn a_saved_secret_shows_and_is_forgotten_on_ok_only() {

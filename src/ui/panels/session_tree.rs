@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, pango};
+use rusqlite::OptionalExtension;
 
 use crate::store::SessionStore;
 use crate::store::model::{AuthMethod, SessionConfig, SessionType};
@@ -36,7 +37,8 @@ pub struct SessionRow {
 }
 
 /// The whole tree depth-first: at each level folders first, then sessions,
-/// each by `sort_order` then name.
+/// each by `sort_order` then name. A level whose sessions cannot be read is
+/// listed without them: the store reads them all or none.
 pub fn collect_rows(store: &SessionStore) -> rusqlite::Result<Vec<SessionRow>> {
     fn walk(
         store: &SessionStore,
@@ -55,7 +57,11 @@ pub fn collect_rows(store: &SessionStore) -> rusqlite::Result<Vec<SessionRow>> {
             });
             walk(store, Some(id), rows)?;
         }
-        for session in store.list_sessions(parent)? {
+        let sessions = store.list_sessions(parent).unwrap_or_else(|err| {
+            tracing::warn!(folder = ?parent, error = %err, "failed to load a folder's sessions");
+            Vec::new()
+        });
+        for session in sessions {
             rows.push(SessionRow {
                 id: session.id,
                 is_folder: false,
@@ -331,6 +337,7 @@ impl SessionTree {
             Ok(false) => return false,
             Err(err) => {
                 tracing::warn!(item = ?dragged, error = %err, "failed to move a tree item");
+                self.alert("Could not move the item", &err);
                 return false;
             }
         }
@@ -370,12 +377,25 @@ impl SessionTree {
         None
     }
 
-    /// Log a failed mutation, or refresh after a successful one.
+    /// Log and show a failed mutation, or refresh after a successful one.
     fn finish<T>(&self, what: &str, result: rusqlite::Result<T>) {
         match result {
             Ok(_) => self.refresh(),
-            Err(err) => tracing::warn!(error = %err, "failed to {what}"),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to {what}");
+                self.alert(&format!("Could not {what}"), &err);
+            }
         }
+    }
+
+    /// Tell the user, over the tree's window, that something failed.
+    fn alert(&self, message: &str, err: &rusqlite::Error) {
+        gtk4::AlertDialog::builder()
+            .message(message)
+            .detail(err.to_string())
+            .modal(true)
+            .build()
+            .show(self.parent().as_ref());
     }
 
     /// The menu at the pointer: items depend on what is selected.
@@ -643,11 +663,17 @@ impl SessionTree {
             Ok(folders) => folders,
             Err(err) => return tracing::warn!(error = %err, "failed to list folders"),
         };
-        let peers = collect_peer_sessions(&self.store);
+        let mut peers = collect_peer_sessions(&self.store);
         let dialog = match id {
             None => SessionDialog::new_session(&parent, &folders, &peers),
             Some(id) => match self.store.get_session(id) {
-                Ok(config) => SessionDialog::edit(&parent, &config, &folders, &peers),
+                Ok(config) => {
+                    if let Err(err) = keep_jump_host(&self.store, &config, &mut peers) {
+                        tracing::warn!(session = id, error = %err, "failed to load the jump host");
+                        return self.alert("Could not load the session's jump host", &err);
+                    }
+                    SessionDialog::edit(&parent, &config, &folders, &peers)
+                }
                 Err(err) => {
                     return tracing::warn!(session = id, error = %err, "failed to load session");
                 }
@@ -659,9 +685,12 @@ impl SessionTree {
                 None => tree.store.insert_session(config),
                 Some(id) => tree.store.update_session(config).map(|()| id),
             };
-            let id = saved.as_ref().ok().copied();
-            tree.finish("save the session", saved);
-            id
+            // The dialog shows why a save failed.
+            match &saved {
+                Ok(_) => tree.refresh(),
+                Err(err) => tracing::warn!(error = %err, "failed to save the session"),
+            }
+            saved.map_err(|err| err.to_string())
         });
         let secrets = SecretActions {
             is_saved: Arc::new(|id, name, secret_type| {
@@ -704,6 +733,22 @@ pub fn cloned_session(config: &SessionConfig) -> SessionConfig {
         name: format!("{} (copy)", config.name),
         ..config.clone()
     }
+}
+
+/// Add the jump host of `config` to `peers` if a level that cannot be read
+/// left it out: the session dialog takes a jump host it is not given for a
+/// deleted one, which saving clears. Fails if the host cannot be read either.
+fn keep_jump_host(
+    store: &SessionStore,
+    config: &SessionConfig,
+    peers: &mut Vec<SessionConfig>,
+) -> rusqlite::Result<()> {
+    if let Some(jump) = config.jump_session_id
+        && !peers.iter().any(|peer| peer.id == jump)
+    {
+        peers.extend(store.get_session(jump).optional()?);
+    }
+    Ok(())
 }
 
 /// Every secret type a session can have in the keyring (doc 05
@@ -1164,6 +1209,42 @@ pub(in crate::ui) mod gtk_tests {
         assert!(tree.move_to(Dragged::Folder(b), None));
         settle();
         assert_eq!(store.get_folder(b).unwrap().parent_id, None);
+    }
+
+    /// Close every window showing a label that reads `message`, and count
+    /// them: how an alert is told apart in here.
+    fn dismiss_alerts(message: &str) -> usize {
+        fn reads(widget: &gtk4::Widget, message: &str) -> bool {
+            widget
+                .downcast_ref::<gtk4::Label>()
+                .is_some_and(|label| label.text() == message)
+                || std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                    .any(|child| reads(&child, message))
+        }
+        gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk4::Window>().ok())
+            .filter(|window| reads(window.upcast_ref(), message))
+            .map(|window| window.destroy())
+            .count()
+    }
+
+    /// A folder or session change the store refuses is shown, not only
+    /// logged.
+    pub(in crate::ui) fn a_failed_change_is_shown() {
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        let id = store.insert_session(&Default::default()).unwrap();
+        let tree = SessionTree::new(store, |_| {});
+        tree.refresh();
+        let settle = || while glib::MainContext::default().iteration(false) {};
+
+        // There is no folder 999, so the store's foreign key refuses.
+        assert!(!tree.move_to(Dragged::Session(id), Some(999)));
+        settle();
+        assert_eq!(dismiss_alerts("Could not move the item"), 1);
+        tree.finish("create a folder", tree.store.insert_folder("x", Some(999)));
+        settle();
+        assert_eq!(dismiss_alerts("Could not create a folder"), 1);
     }
 
     /// A long name ellipsizes: the rows fit the tree, and the tree stays

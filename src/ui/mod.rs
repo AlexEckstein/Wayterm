@@ -62,6 +62,7 @@ mod gtk_tests {
         super::dialogs::session::gtk_tests::ok_waits_for_a_usable_jump_host();
         super::dialogs::session::gtk_tests::ok_waits_for_a_readable_resolution();
         super::dialogs::session::gtk_tests::hidden_forward_rows_do_not_hold_ok();
+        super::dialogs::session::gtk_tests::a_failed_save_keeps_the_dialog_open();
         super::dialogs::session::gtk_tests::terminal_overrides_prefill_and_follow_the_type();
         super::dialogs::session::gtk_tests::vnc_says_it_is_not_encrypted();
         super::dialogs::session::gtk_tests::fields_scroll_and_spins_leave_the_wheel();
@@ -87,6 +88,7 @@ mod gtk_tests {
         super::panels::session_tree::gtk_tests::rows_nest_expand_and_select();
         super::panels::session_tree::gtk_tests::moving_a_session_keeps_folders_open();
         super::panels::session_tree::gtk_tests::moving_a_folder_refuses_cycles();
+        super::panels::session_tree::gtk_tests::a_failed_change_is_shown();
         super::panels::session_tree::gtk_tests::a_long_name_ellipsizes();
         super::panels::sftp_sidebar::gtk_tests::listing_renders_and_selection_drives_toolbar();
         super::panels::sftp_sidebar::gtk_tests::the_header_menu_picks_the_columns();

@@ -195,6 +195,11 @@ sessions — each with its icon.
   original, and the copy trusts the original's host keys.
 - **Delete** also removes the session's keyring entries (doc 05 §Saving
   and deleting).
+- **Failures:** a folder change, a move, a clone or a delete that the store
+  refuses shows an alert; the session dialog shows its own (below). A level
+  whose sessions cannot be read is listed without them, folders and the
+  other levels as usual. Editing a session whose jump host cannot be read is
+  refused with an alert.
 - The session-tree shortcuts (`edit_session`, `duplicate_session`,
   `delete_session`, `connect_session`) act on the selected row (doc 11
   §Handlers).
@@ -249,9 +254,10 @@ and is display-free; the GTK part only gathers `DialogFields`.
   includes a stored jump host that can no longer be one (it has a jump
   host of its own now, or is not SSH any more): OK waits for another, or
   for none. A deleted jump host is cleared on save. What a hidden group
-  holds is neither checked nor stored.
-- The fields scroll, with OK, Cancel and a keyring error kept in view
-  below them. The port and baud spins ignore the mouse wheel, so
+  holds is neither checked nor stored. When the save itself fails, the
+  dialog stays open with the reason, and nothing is written to the keyring.
+- The fields scroll, with OK, Cancel and a save or keyring error kept in
+  view below them. The port and baud spins ignore the mouse wheel, so
   scrolling over one moves the dialog rather than the value.
 
 ## Folders
@@ -305,6 +311,9 @@ and a reset to the default.
   is, so a later change to a table's columns needs its own step for
   databases created before it.
 - `sort_order` is never edited: siblings sort by name.
+- One unreadable session row hides the other sessions of its folder, and one
+  at the root hides every session outside a folder: the store reads a
+  level's sessions all or none. The tree logs it and shows no notice.
 - The dialog edits none of `font_family`, `font_size`,
   `opacity`, `ssh_options` beyond its `compression`, `host_key_policy`,
   `host_keys`, `vnc_options` or `vnc_color_depth`; imports and JSON
