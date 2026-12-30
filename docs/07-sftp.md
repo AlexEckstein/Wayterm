@@ -192,9 +192,9 @@ The enum is a module boundary (AGENTS.md).
 - `Delete` stats first: russh-sftp 4 splits removal into file and
   directory calls (directories must be empty).
 
-russh-sftp 4.0 anchors: `SftpSession::new(channel.into_stream())`;
-`read_dir` is a sync iterator; `remove_file`/`remove_dir`; async
-`File::close`.
+russh-sftp 4.0 anchors:
+`SftpSession::new_with_config(channel.into_stream(), …)`; `read_dir` is a
+sync iterator; `remove_file`/`remove_dir`; async `File::close`.
 
 ## Transfers
 
@@ -221,6 +221,13 @@ successful operation
 refreshes the listing. Cancel takes effect at whatever step a transfer is
 on, even one waiting on a stalled server. Ending the tab's session, or
 closing the tab, cancels every running transfer, as Cancel does (§Layout).
+
+A request to the server may wait 120 s for its reply (`new_session`).
+Replies come in order, so a request also waits for the data ahead of it —
+a download keeps up to 8 reads in flight, as much as the SSH channel's
+window holds, an upload up to 16 writes of 32 KiB — and on a slow link a
+transfer only has to keep moving. A dead link is found by SSH keepalives
+(doc 04 §Keepalives), not by this limit.
 
 ## Following the shell
 
@@ -337,6 +344,10 @@ system to browse. On their tabs the SFTP panel shows its placeholder and
 - The row menu has only Open and Open With…; the toolbar's operations
   are not in it. No dragging files out of the listing.
 - A cancelled transfer leaves its partial file behind, local or remote.
+- A transfer fails when a request waits more than 120 s: below about
+  17 KiB/s for a download and 4 KiB/s for an upload, and sooner when
+  several run at once. A server that stops answering leaves a listing
+  pending that long before it shows as an error.
 - Opened files: a save overwrites the remote file as it is then, without
   checking whether it changed on the server since it was opened, and
   writes it in place, so a failed upload can leave it incomplete until

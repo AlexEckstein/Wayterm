@@ -4,8 +4,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use russh_sftp::client::SftpSession;
-use tokio::io::AsyncWriteExt;
+use russh_sftp::client::{Config, SftpSession};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendError;
 use tokio_util::sync::CancellationToken;
@@ -17,6 +17,11 @@ use crate::sftp::transfer::{TransferRecord, Transfers, copy_with_progress, open_
 use crate::transport::connection::SshConnection;
 
 const COMMAND_QUEUE: usize = 32;
+/// How long one request may wait for its reply.
+const REQUEST_TIMEOUT_SECS: u64 = 120;
+/// Reads in flight for one file. At OpenSSH's 255 KiB a read they fill the
+/// SSH channel's window, so more would only wait longer.
+const CONCURRENT_READS: usize = 8;
 
 /// Handle to one SFTP task; clones share it. When the last clone drops,
 /// or on [`shutdown`](Self::shutdown), the task cancels its transfers and
@@ -97,13 +102,29 @@ pub async fn sftp_task(
     .await
 }
 
-/// `SftpSession::new` consumes the channel, so the session is built here
-/// rather than in the connection seam.
+/// The session over `stream`, with time for a slow link: replies come in
+/// order, so a request also waits for the data ahead of it, and the
+/// library's 10 s fail a transfer that is still moving. A dead link is for
+/// SSH keepalives to find (doc 07 §Transfers).
+async fn new_session<S>(stream: S) -> Result<SftpSession, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let config = Config {
+        max_concurrent_reads: CONCURRENT_READS,
+        request_timeout_secs: REQUEST_TIMEOUT_SECS,
+        ..Config::default()
+    };
+    SftpSession::new_with_config(stream, config)
+        .await
+        .map_err(text)
+}
+
+/// The session consumes the channel, so it is built here rather than in the
+/// connection seam.
 async fn open_session(connection: &SshConnection) -> Result<SftpSession, String> {
     let channel = connection.open_sftp_channel().await.map_err(text)?;
-    let session = SftpSession::new(channel.into_stream())
-        .await
-        .map_err(text)?;
+    let session = new_session(channel.into_stream()).await?;
     tracing::info!(
         host = %connection.host(),
         port = connection.port(),

@@ -342,3 +342,97 @@ async fn a_download_over_a_file_keeps_that_files_mode() {
         assert_eq!(mode(&local), kept);
     }
 }
+
+/// A server behind a slow link: every read and write takes `REPLY`, one
+/// after the other, so each request also waits for those ahead of it.
+struct SlowServer;
+
+impl SlowServer {
+    const REPLY: Duration = Duration::from_secs(5);
+    const SIZE: u64 = 8 << 20;
+}
+
+impl russh_sftp::server::Handler for SlowServer {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        _: SftpString,
+        _: OpenFlags,
+        _: FileAttributes,
+    ) -> Result<Handle, StatusCode> {
+        Ok(Handle {
+            id,
+            handle: "file".into(),
+        })
+    }
+
+    async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+        Ok(ok_status(id))
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        _: SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, StatusCode> {
+        if offset >= Self::SIZE {
+            return Err(StatusCode::Eof);
+        }
+        tokio::time::sleep(Self::REPLY).await;
+        let len = u64::from(len).min(Self::SIZE - offset);
+        let data = vec![7; len as usize];
+        Ok(Data { id, data })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        _: SftpHandle,
+        _: u64,
+        _: Vec<u8>,
+    ) -> Result<Status, StatusCode> {
+        tokio::time::sleep(Self::REPLY).await;
+        Ok(ok_status(id))
+    }
+}
+
+fn ok_status(id: u32) -> Status {
+    Status {
+        id,
+        status_code: StatusCode::Ok,
+        error_message: String::new(),
+        language_tag: String::new(),
+    }
+}
+
+/// A session with `server`, set up as the task sets one up, over a pipe
+/// that takes as much as an SSH channel's window.
+async fn serve(server: impl russh_sftp::server::Handler + Send + 'static) -> SftpSession {
+    let (ours, theirs) = tokio::io::duplex(2 << 20);
+    russh_sftp::server::run(theirs, server).await;
+    new_session(ours).await.expect("a session")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_transfer_that_keeps_moving_completes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sftp = serve(SlowServer).await;
+    let (progress, _keep) = mpsc::channel(4);
+
+    let local = tmp.path().join("down").to_string_lossy().into_owned();
+    let done = download_file(&sftp, "/remote", &local, &progress).await;
+    assert_eq!(done, Ok(SlowServer::SIZE), "download");
+
+    let source = tmp.path().join("up");
+    std::fs::write(&source, vec![7; 1 << 20]).unwrap();
+    let done = upload_file(&sftp, &source.to_string_lossy(), "/remote", &progress).await;
+    assert_eq!(done, Ok(1 << 20), "upload");
+}
