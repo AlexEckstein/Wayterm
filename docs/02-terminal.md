@@ -453,10 +453,13 @@ says so (§Backend selection).
 - **Input.** Keys go to the input method first (§Input methods), then
   through libghostty-vt's key encoder, so cursor-key
   and Kitty keyboard modes apply. The encoder is told which key it was by
-  what the key types, so Latin layouts keep their own letters; a key that
+  what the key types, so Latin layouts keep their own letters. A key that
   types another script (Cyrillic, Greek, Hebrew, …: anything past the
-  Latin blocks) is told by its position, as a US keyboard labels it, so
-  Ctrl chords work there too. Shift that only chose the text is spent on
+  Latin blocks) is told by what the first configured layout with an ASCII
+  sign on it types there (`map_keycode`), so Ctrl chords follow the Latin
+  layout beside it; with no such layout, or a sign the encoder has no key
+  for, by its position, as a US keyboard labels it.
+  Shift that only chose the text is spent on
   it, so under the Kitty protocol a typed capital or symbol stays text;
   where a key is reported as a code, it is what the key types unshifted,
   from the keymap. With Num Lock off the keypad's navigation keys send

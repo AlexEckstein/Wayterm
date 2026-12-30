@@ -456,6 +456,7 @@ impl Engine {
         keysym: u32,
         keycode: u32,
         unshifted: u32,
+        latin: u32,
         mods: u32,
         text: &str,
     ) -> Vec<u8> {
@@ -463,6 +464,7 @@ impl Engine {
             keysym,
             keycode,
             unshifted,
+            latin,
             mods,
             utf8: text.as_ptr().cast(),
             utf8_len: text.len(),

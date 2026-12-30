@@ -394,7 +394,12 @@ impl GhosttyView {
             }
             Route::Arrows => {
                 let keysym = if rows < 0 { ARROW_UP } else { ARROW_DOWN };
-                shared.input(shared.engine.encode_key(keysym, 0, 0, 0, "").repeat(count));
+                shared.input(
+                    shared
+                        .engine
+                        .encode_key(keysym, 0, 0, 0, 0, "")
+                        .repeat(count),
+                );
             }
         }
         self.queue_draw();
@@ -531,9 +536,11 @@ impl GhosttyView {
         }
         let mods = mods(state);
         let unshifted = self.unshifted(keyval, keycode);
-        let bytes = shared
-            .engine
-            .encode_key(keyval.into_glib(), keycode, unshifted, mods, text);
+        let latin = self.latin(keycode);
+        let bytes =
+            shared
+                .engine
+                .encode_key(keyval.into_glib(), keycode, unshifted, latin, mods, text);
         if bytes.is_empty() {
             return false;
         }
@@ -557,6 +564,24 @@ impl GhosttyView {
             .or_else(|| keyval.to_lower().to_unicode())
             .map_or(0, u32::from)
     }
+
+    /// What a Latin layout types on the key `keycode` (see [`latin_keyval`]).
+    fn latin(&self, keycode: u32) -> u32 {
+        let keys = self.display().map_keycode(keycode).unwrap_or_default();
+        latin_keyval(keys.iter().map(|(at, key)| (at.group(), at.level(), *key)))
+    }
+}
+
+/// What the first layout that types ASCII on a key types there without Shift,
+/// as a keyval, else 0: how the encoder is told a key of another script.
+/// `keys` is what `map_keycode` says of the key, as `(group, level, keyval)`.
+fn latin_keyval(keys: impl IntoIterator<Item = (i32, i32, gdk::Key)>) -> u32 {
+    keys.into_iter()
+        .filter(|&(_, level, key)| {
+            level == 0 && key.to_unicode().is_some_and(|c| c.is_ascii_graphic())
+        })
+        .min_by_key(|&(group, ..)| group)
+        .map_or(0, |(.., key)| key.into_glib())
 }
 
 /// Where a mouse event goes.
@@ -709,6 +734,34 @@ mod tests {
         assert_eq!(scrolled(&[-0.3, 0.3], WHEEL, 16), 0);
         let (_, rest) = wheel_rows(-0.9, 0.125, WHEEL, 16, 3.0);
         assert!(rest > 0.0, "{rest}");
+    }
+
+    #[test]
+    fn a_latin_layout_is_the_first_to_type_ascii_on_a_key() {
+        use gdk::Key;
+        // Where a US keyboard has I, with Russian and Dvorak configured.
+        let both = [
+            (0, 0, Key::Cyrillic_sha),
+            (0, 1, Key::Cyrillic_SHA),
+            (1, 0, Key::c),
+            (1, 1, Key::C),
+        ];
+        assert_eq!(
+            latin_keyval(both),
+            Key::c.into_glib(),
+            "Dvorak beside Russian"
+        );
+        assert_eq!(latin_keyval(both[..2].iter().copied()), 0, "Russian alone");
+        let dvorak = both[2..].iter().copied();
+        assert_eq!(latin_keyval(dvorak), Key::c.into_glib(), "Dvorak alone");
+        // The first of two, and not by a letter that is not ASCII: German's
+        // o-umlaut, US semicolon, Dvorak s.
+        let three = [
+            (0, 0, Key::odiaeresis),
+            (1, 0, Key::semicolon),
+            (2, 0, Key::s),
+        ];
+        assert_eq!(latin_keyval(three), Key::semicolon.into_glib());
     }
 
     #[test]

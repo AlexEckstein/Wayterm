@@ -71,6 +71,7 @@ typedef struct {
   uint32_t keysym;    /* GDK keyval = X11 keysym */
   uint32_t keycode;   /* the physical key, as X11 numbers it; 0 if unknown */
   uint32_t unshifted; /* codepoint without Shift, 0 if none */
+  uint32_t latin;     /* what a Latin layout types on it, as a keysym; or 0 */
   uint32_t mods;      /* WT_MOD_* */
   const char *utf8;   /* the text the key produces; not NUL-terminated */
   size_t utf8_len;
@@ -1189,12 +1190,15 @@ static uint32_t us_keysym(uint32_t code) {
 #define WT_PAST_LATIN 0x250
 
 /* The key the press stands for: the one its keysym names, so Latin layouts
- * other than QWERTY keep their letters, and on another script the one at its
- * position, so that Ctrl chords work there too. */
+ * other than QWERTY keep their letters. On another script, the one a Latin
+ * layout configured beside it names, else the one at its position, so that
+ * Ctrl chords work there too. */
 static GhosttyKey physical_key(const WtKey *key) {
   GhosttyKey named = key_from_keysym(key->keysym);
   if (named != GHOSTTY_KEY_UNIDENTIFIED || key->unshifted < WT_PAST_LATIN)
     return named;
+  GhosttyKey latin = key_from_keysym(key->latin);
+  if (latin != GHOSTTY_KEY_UNIDENTIFIED) return latin;
   return key_from_keysym(us_keysym(key->keycode));
 }
 

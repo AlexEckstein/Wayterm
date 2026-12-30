@@ -189,6 +189,7 @@ pub struct WtKey {
     pub keycode: u32,
     /// The keysym's codepoint without Shift; 0 if none.
     pub unshifted: u32,
+    pub latin: u32,
     /// `MOD_*` bits.
     pub mods: u32,
     /// The text the key produces, UTF-8, not NUL-terminated.
