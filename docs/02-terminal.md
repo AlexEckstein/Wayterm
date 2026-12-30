@@ -146,8 +146,9 @@ flow control (doc 01 §Threading model).
   its colors. An unknown name changes nothing.
 - **Clear and reset** both call `reset(true, true)`: screen and
   scrollback.
-- **SIXEL** is reported from the runtime VTE version (≥ 0.62), never
-  hardcoded. VTE has no Kitty graphics.
+- **SIXEL** is turned on in the widget, and `features()` reports what the
+  widget then says, so a VTE library built without SIXEL reports none.
+  VTE has no Kitty graphics.
 - **Opacity** is the default background's alpha
   (`set_color_background`), kept across scheme changes (§Opacity).
   VTE's own stylesheet paints the widget's CSS background under the
@@ -844,7 +845,8 @@ power, VTE 0.84.1, two runs agreeing within 10%:
 - **The kept directory has no consumer** (§Reported directory), and only
   OSC 7 fills it: a shell that reports nothing, as many do over SSH (doc
   07 §Following the shell), leaves it empty, and probes do not update it.
-- **VTE:** no Kitty graphics. Search steps between rows, reaching only
+- **VTE:** no Kitty graphics, and SIXEL only where the distribution built
+  VTE with it. Search steps between rows, reaching only
   the first match on each. `features()` reports URL detection, but no
   match is registered with the widget, so links are not lit or opened.
   There are no OSC 133 prompt marks either, so prompt scrolling and

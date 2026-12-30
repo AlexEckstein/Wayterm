@@ -135,5 +135,13 @@ fn vte_search_finds_steps_and_clears() {
         }
     }
 
+    // SIXEL is on where the library was built with it, and the feature
+    // flag says what is on.
+    // SAFETY: a static string owned by the library.
+    let built = unsafe { std::ffi::CStr::from_ptr(vte4::ffi::vte_get_features()) };
+    let built = built.to_string_lossy().contains("+SIXEL");
+    assert_eq!(terminal.enables_sixel(), built, "the widget");
+    assert_eq!(backend.features().sixel_graphics, built, "features()");
+
     assert_eq!(*logged.lock().unwrap(), Vec::<String>::new(), "VTE log");
 }

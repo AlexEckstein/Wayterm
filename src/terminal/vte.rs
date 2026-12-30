@@ -77,6 +77,8 @@ impl VteBackend {
             }
         });
 
+        // Off by default. A library built without SIXEL stays off.
+        terminal.set_enable_sixel(true);
         clear_css_background_when_translucent();
         options::follow_options(&terminal);
         Self {
@@ -168,20 +170,13 @@ impl TerminalBackend for VteBackend {
     }
 
     fn features(&self) -> TerminalFeatures {
-        // SAFETY: plain getters for the loaded library's version.
-        let (major, minor) = unsafe {
-            (
-                vte4::ffi::vte_get_major_version(),
-                vte4::ffi::vte_get_minor_version(),
-            )
-        };
         TerminalFeatures {
             search: true,
             color_schemes: true,
             scrollback_search: true,
             url_detection: true,
-            // SIXEL landed in VTE 0.62 — a runtime check, never a hardcode.
-            sixel_graphics: (major, minor) >= (0, 62),
+            // What the widget says: only the library knows its build.
+            sixel_graphics: self.terminal.enables_sixel(),
             kitty_graphics: false,
             custom_fonts: true,
             reflow: true,
