@@ -124,6 +124,7 @@ mod gtk_tests {
         super::dialogs::folder::gtk_tests::edit_folder_prefills_name_and_icon();
         super::settings::gtk_tests::pages_and_general_switches();
         super::settings::gtk_tests::settings_opens_once();
+        super::settings::general::gtk_tests::clear_reminders_follows_the_rows();
         super::settings::backup::gtk_tests::a_long_warning_list_keeps_the_dialog_small();
         super::settings::backup::gtk_tests::closing_the_window_frees_the_page();
         super::settings::credentials::saved::gtk_tests::the_table_changes_and_forgets();
