@@ -72,10 +72,11 @@ Directories first, then files, case-insensitive; a `..` row except at `/`.
 A symbolic link shows as what it points to, so a linked directory opens,
 and one that cannot be followed shows as itself; Delete removes the link,
 never what it points to. An SFTP server lists the link itself, so each
-one costs a `STAT`, 32 at a time. A `STAT` still unanswered at the time
-limit (§Transfers) ends this: links not yet followed show as themselves,
-and the next command opens a new session, since the server may be stuck
-on that target. Four columns:
+one costs a `STAT`, 32 at a time. When 10 s pass without an answer to any
+of them, or one reaches the time limit of a request (§Transfers), this
+ends: links not yet followed show as themselves, and the next command
+opens a new session, since the server may be stuck on that target. A slow
+server that keeps answering has every link followed. Four columns:
 
 | Column | Shows |
 |---|---|
@@ -396,9 +397,13 @@ system to browse. On their tabs the SFTP panel shows its placeholder and
 - A transfer fails when a request waits more than 120 s: below about
   17 KiB/s for a download and 4 KiB/s for an upload, and up to four times
   those rates while four run at once. A server that stops answering leaves
-  a listing pending that long before it shows as an error. A link whose
-  target hangs the server, such as a dead network mount, delays a listing
-  of its directory as long.
+  a listing pending that long before it shows as an error.
+- A link whose target hangs the server, such as a dead network mount,
+  delays a listing of its directory by 10 s, and that link and those not
+  yet followed show as themselves. The same happens without a hang when no
+  `STAT` is answered for that long: a target that is slow to wake, or a slow
+  link on which running transfers have data queued ahead of the answers.
+  Refresh then asks on a new session.
 - While four transfers run, an opened file's download or save waits for
   one of them to end, however large they are.
 - Two paths are known to be one file only by their spelling and the

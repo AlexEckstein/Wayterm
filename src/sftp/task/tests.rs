@@ -478,6 +478,8 @@ async fn a_slow_transfer_that_keeps_moving_completes() {
 struct LinkServer {
     path: String,
     listed: bool,
+    /// What each `STAT` takes to answer.
+    stat_takes: Duration,
 }
 
 const MANY: usize = 100;
@@ -531,6 +533,7 @@ impl russh_sftp::server::Handler for LinkServer {
     }
 
     async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
+        tokio::time::sleep(self.stat_takes).await;
         let attrs = match path.as_str() {
             "/dir/to-dir" => attrs(0o040_700, 4096, 86_400),
             "/dir/to-file" => attrs(0o100_600, 9, 86_400),
@@ -665,12 +668,11 @@ async fn a_link_that_hangs_the_server_costs_one_wait() {
     }));
 
     let started = Instant::now();
-    assert_eq!(listed(&tx, "/hung").await.len(), MANY);
-    let waited = started.elapsed().as_secs();
-    assert!(
-        waited <= REQUEST_TIMEOUT_SECS,
-        "the listing took {waited} s"
-    );
+    let entries = listed(&tx, "/hung").await;
+    assert_eq!(started.elapsed().as_secs(), LINK_ANSWER_SECS);
+    assert_eq!(entries.len(), MANY);
+    // The ten answered before it were followed, the rest show as links.
+    assert_eq!(entries.iter().filter(|entry| entry.is_dir).count(), 10);
 
     // That server is still stuck: the next command needs a new session.
     let started = Instant::now();
@@ -679,6 +681,36 @@ async fn a_link_that_hangs_the_server_costs_one_wait() {
 
     drop(tx);
     task.await.unwrap();
+}
+
+/// The limit is on the wait for the next answer, not on the whole: a server
+/// that is slow but answers has every link followed.
+#[tokio::test(start_paused = true)]
+async fn a_slow_server_has_every_link_followed() {
+    let server = LinkServer {
+        stat_takes: Duration::from_secs(8),
+        ..LinkServer::default()
+    };
+    let sftp = Arc::new(session_with(server).await);
+    let failed = AtomicBool::new(false);
+    let started = Instant::now();
+    let entries = list_dir(&sftp, "/dir", &failed).await.expect("a listing");
+    assert_eq!(started.elapsed().as_secs(), 3 * 8, "three links in turn");
+    let followed: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.is_dir, entry.size))
+        .collect();
+    assert_eq!(
+        followed,
+        [
+            ("real", true, 4096),
+            ("to-dir", true, 4096),
+            ("dangling", false, 3),
+            ("plain", false, 5),
+            ("to-file", false, 9),
+        ]
+    );
+    assert!(!failed.load(Ordering::SeqCst), "the session is kept");
 }
 
 /// Notes the mode each OPEN asks a new file to have.
