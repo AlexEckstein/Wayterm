@@ -129,6 +129,7 @@ mod gtk_tests {
         super::panels::macros_panel::gtk_tests::playing_moves_the_focus_to_the_terminal();
         super::panels::macros_panel::gtk_tests::a_macro_that_cannot_be_saved_stays_in_the_editor();
         super::icons::gtk_tests::custom_svg_resolves_and_picker_round_trips();
+        super::icons::gtk_tests::an_icon_imported_during_the_run_is_found();
         super::dialogs::folder::gtk_tests::edit_folder_prefills_name_and_icon();
         super::settings::gtk_tests::pages_and_general_switches();
         super::settings::backup::gtk_tests::a_long_warning_list_keeps_the_dialog_small();
