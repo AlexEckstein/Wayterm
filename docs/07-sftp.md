@@ -404,9 +404,13 @@ system to browse. On their tabs the SFTP panel shows its placeholder and
   over an existing file writes it in place, so a failed or cancelled one
   leaves that file partial, its old contents gone. Rename's
   check for a taken name and the rename are two steps, so a file created
-  between them is replaced. A name that is not valid UTF-8 lists with
-  replacement characters and cannot be opened or changed. In the Flatpak
-  the sidebar sees what the sandbox does: the home directory, and the
-  runtime's files elsewhere (doc 14 §Flatpak).
+  between them is replaced. In the Flatpak the sidebar sees what the
+  sandbox does: the home directory, and the runtime's files elsewhere
+  (doc 14 §Flatpak).
+- Names are handled as UTF-8 text. On SFTP and local tabs alike, a name
+  that is not valid UTF-8 lists with replacement characters and cannot be
+  opened or changed. A local file whose path is not valid UTF-8, chosen
+  or dropped, cannot be uploaded, and a download cannot be saved under
+  such a path.
 - Dragged narrower than the sidebar needs, the SFTP panel is cut off on
   the left (doc 01 §Side dock).
