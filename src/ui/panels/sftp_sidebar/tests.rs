@@ -814,26 +814,50 @@ fn a_success_does_not_hide_a_concurrent_failure() {
 }
 
 #[test]
-fn concurrent_transfers_show_the_last_updated_one_and_cancel_targets_the_newest() {
+fn the_bar_keeps_to_one_transfer_until_it_ends_and_cancel_stops_that_one() {
+    // The bar, and what Cancel stops, after one step.
+    #[track_caller]
+    fn named(view: &SftpView, id: u64, fraction: f64, text: &str) {
+        assert_eq!(view.bar(), bar(fraction, text));
+        assert_eq!(view.cancel_target(), Some(id), "Cancel stops what is named");
+    }
     let mut view = SftpView::detached();
     view.attach();
     view.begin_transfer(1, "Upload a".to_string());
+    named(&view, 1, 0.0, "Upload a — starting…");
     view.begin_transfer(2, "Upload b".to_string());
+    named(&view, 1, 0.0, "Upload a — starting…");
 
-    assert_eq!(view.cancel_target(), Some(2));
+    // The first to send a sample is followed, whoever sends the next.
     view.on_progress(2, 256, 1024);
-    view.on_progress(1, 512, 1024);
-    assert_eq!(view.bar(), bar(0.5, "Upload a — 512 B / 1.0 KB"));
+    named(&view, 2, 0.25, "Upload b — 256 B / 1.0 KB");
+    view.begin_transfer(3, "Upload c".to_string());
+    named(&view, 2, 0.25, "Upload b — 256 B / 1.0 KB");
+    view.on_progress(3, 768, 1024);
+    named(&view, 2, 0.25, "Upload b — 256 B / 1.0 KB");
+    view.on_progress(2, 512, 1024);
+    named(&view, 2, 0.5, "Upload b — 512 B / 1.0 KB");
 
-    view.end_transfer(1, &Ok(1024));
-    assert_eq!(
-        view.bar(),
-        bar(0.25, "Upload b — 256 B / 1.0 KB"),
-        "the bar falls back to the one still running, at its last sample"
-    );
-    assert_eq!(view.status, "Upload a — done — 1.0 KB");
-
+    // Then the oldest other that has sent one: not `a`, which is older.
     view.end_transfer(2, &Ok(1024));
+    named(&view, 3, 0.75, "Upload c — 768 B / 1.0 KB");
+    assert_eq!(view.status, "Upload b — done — 1.0 KB");
+    view.on_progress(1, 512, 1024);
+    named(&view, 3, 0.75, "Upload c — 768 B / 1.0 KB");
+    view.end_transfer(3, &Ok(1024));
+    named(&view, 1, 0.5, "Upload a — 512 B / 1.0 KB");
+
+    // With no sample from any, the oldest, until one sends the first.
+    view.begin_transfer(4, "Upload d".to_string());
+    view.begin_transfer(5, "Upload e".to_string());
+    view.end_transfer(1, &Ok(1024));
+    named(&view, 4, 0.0, "Upload d — starting…");
+    view.on_progress(5, 256, 1024);
+    named(&view, 5, 0.25, "Upload e — 256 B / 1.0 KB");
+    view.end_transfer(5, &Ok(1024));
+    named(&view, 4, 0.0, "Upload d — starting…");
+
+    view.end_transfer(4, &Ok(1024));
     assert_eq!(view.cancel_target(), None);
     assert_eq!(view.bar(), None);
 }

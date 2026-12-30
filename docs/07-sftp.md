@@ -236,10 +236,14 @@ a file that another is writing waits in the sidebar until that one ends,
 since two would each truncate it and mix their blocks, and until then it
 is not shown and Cancel does not reach it. Transfers copy in 32 KiB
 chunks; progress samples go out with `try_send` (a stale-but-moving bar
-is fine, a stalled transfer is not). The bar shows whichever transfer
-updated last, named and with its byte counts
-(`Upload notes.txt — 1.2 KB / 4.0 MB`), and Cancel targets the newest;
-both go when the last transfer ends. A transfer's result shows
+is fine, a stalled transfer is not). The bar names one transfer, with its
+byte counts (`Upload notes.txt — 1.2 KB / 4.0 MB`), and Cancel stops that
+one. It keeps to the first that sends a sample until it ends, then to the
+oldest other one that has sent one; while none has, it names the oldest,
+which gives way to the first that does, since a free place goes to the
+newest waiting (below) and the oldest may be the last to move. Starting a
+transfer does not move it. The bar and Cancel go when the last transfer
+ends. A transfer's result shows
 in the status line: a success for 5 seconds, a failure until the next
 transfer starts, and a success never replaces a failure still shown. An
 upload's final flush and close must succeed or the transfer fails, since

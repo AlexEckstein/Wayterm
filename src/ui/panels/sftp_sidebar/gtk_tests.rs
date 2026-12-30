@@ -978,6 +978,45 @@ pub(in crate::ui) fn finished_transfers_share_a_listing() {
     assert_eq!(upload(1, &mut rx).len(), 1);
 }
 
+/// With several transfers running, Cancel stops the one the bar names.
+pub(in crate::ui) fn cancel_stops_the_transfer_the_bar_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    show_listing(inner, "/srv", &[]);
+    inner.queue_uploads("/srv", vec!["/local/a".into(), "/local/b".into()]);
+    let mut upload = || match next_transfer(&mut rx) {
+        SftpCommand::Upload {
+            transfer_id,
+            progress,
+            reply,
+            ..
+        } => (transfer_id, progress, reply),
+        _ => panic!("not an upload"),
+    };
+    let (a, b) = (upload(), upload());
+    // Samples from each in turn, as two running together send them.
+    for progress in [&a.1, &b.1, &a.1] {
+        let sample = Progress {
+            transferred: 1,
+            total: 2,
+        };
+        progress.try_send(sample).expect("room for a sample");
+        settle();
+    }
+
+    let shown = inner.widgets.progress_bar.text().expect("a bar");
+    assert!(shown.starts_with("Upload a"), "the bar says {shown}");
+    inner.widgets.buttons.cancel.emit_clicked();
+    match next_command(&mut rx) {
+        SftpCommand::Cancel { transfer_id } => {
+            assert_eq!(transfer_id, a.0, "not the one the bar names");
+        }
+        _ => panic!("no cancel"),
+    }
+    assert!(a.0 < b.0, "it is not the newest");
+}
+
 /// Dropping the last handle frees the sidebar, and with it the SFTP
 /// task's command sender, so the task ends (doc 07 §Connection model).
 pub(in crate::ui) fn a_dropped_sidebar_is_freed() {

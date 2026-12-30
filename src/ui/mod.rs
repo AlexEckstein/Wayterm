@@ -113,6 +113,7 @@ mod gtk_tests {
         super::panels::sftp_sidebar::gtk_tests::one_file_has_one_copy_however_it_is_spelled();
         super::panels::sftp_sidebar::gtk_tests::a_copy_that_cannot_be_watched_is_kept();
         super::panels::sftp_sidebar::gtk_tests::finished_transfers_share_a_listing();
+        super::panels::sftp_sidebar::gtk_tests::cancel_stops_the_transfer_the_bar_names();
         super::panels::sftp_sidebar::gtk_tests::a_dropped_sidebar_is_freed();
         super::status_bar::gtk_tests::segments_follow_the_state_with_tooltips();
         super::status_bar::gtk_tests::hidden_items_are_not_shown();

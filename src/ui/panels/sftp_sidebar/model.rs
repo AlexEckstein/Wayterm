@@ -225,7 +225,8 @@ pub struct SftpView {
     shell_reports: bool,
     /// Running transfers, oldest first.
     pub transfers: Vec<TransferState>,
-    /// The transfer that sent the last sample; the bar shows it.
+    /// The running transfer the bar keeps to: the first that sent a sample,
+    /// and on its end the oldest other one that has sent one.
     bar_follows: Option<u64>,
     /// The selected listing row, if any.
     selected: Option<RowView>,
@@ -359,14 +360,13 @@ impl SftpView {
         Some(join_path(self.current_path(), &row.name))
     }
 
-    /// A transfer started: the bar shows it, and the last result goes.
+    /// A transfer started, and the last result goes. The bar does not move.
     pub fn begin_transfer(&mut self, id: u64, label: String) {
         self.transfers.push(TransferState {
             id,
             label,
             sample: None,
         });
-        self.bar_follows = Some(id);
         self.set_status(String::new(), None);
     }
 
@@ -376,7 +376,7 @@ impl SftpView {
             return;
         };
         transfer.sample = Some((transferred, total));
-        self.bar_follows = Some(id);
+        self.bar_follows.get_or_insert(id);
     }
 
     /// The transfer ended and its result goes to the status line. A
@@ -387,7 +387,8 @@ impl SftpView {
         };
         let label = self.transfers.remove(index).label;
         if self.bar_follows == Some(id) {
-            self.bar_follows = None;
+            let moved = self.transfers.iter().find(|t| t.sample.is_some());
+            self.bar_follows = moved.map(|transfer| transfer.id);
         }
         match result {
             Ok(bytes) if !self.shows_failure() => {
@@ -405,13 +406,18 @@ impl SftpView {
         }
     }
 
-    /// The progress bar, while a transfer runs: the one that sent the last
-    /// sample, or else the newest.
-    pub fn bar(&self) -> Option<BarState> {
+    /// The transfer the bar names and Cancel stops: the one followed, or
+    /// while none running has sent a sample, the oldest.
+    fn named_transfer(&self) -> Option<&TransferState> {
         let followed = self
             .bar_follows
             .and_then(|id| self.transfers.iter().find(|t| t.id == id));
-        let transfer = followed.or(self.transfers.last())?;
+        followed.or(self.transfers.first())
+    }
+
+    /// The progress bar, while a transfer runs.
+    pub fn bar(&self) -> Option<BarState> {
+        let transfer = self.named_transfer()?;
         Some(match transfer.sample {
             Some((transferred, total)) => BarState {
                 fraction: progress_fraction(transferred, total),
@@ -433,9 +439,9 @@ impl SftpView {
         !self.status.is_empty() && self.done_by.is_none()
     }
 
-    /// Cancel targets the most recently started transfer.
+    /// Cancel targets the transfer the bar names.
     pub fn cancel_target(&self) -> Option<u64> {
-        self.transfers.last().map(|transfer| transfer.id)
+        self.named_transfer().map(|transfer| transfer.id)
     }
 
     /// Mark the sidebar shown; `true` on its first show.
