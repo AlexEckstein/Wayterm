@@ -157,6 +157,7 @@ mod gtk_tests {
         super::tabs::rdp::gtk_tests::rdp_finds_the_desktop_whenever_it_opens();
         super::tabs::rdp::gtk_tests::rdp_desktop_covers_the_area_on_a_scaled_display();
         super::tabs::rdp::gtk_tests::rdp_child_follows_the_area_and_dies_with_the_page();
+        super::tabs::rdp::gtk_tests::closing_or_cancelling_an_rdp_tab_cancels_its_attempt();
         super::tabs::key_offer::gtk_tests::the_bar_offers_and_leaves_the_keyboard_alone();
         super::tabs::key_offer::gtk_tests::each_answer_is_kept();
         super::tabs::key_offer::gtk_tests::only_a_newly_opened_tab_offers_and_only_once();

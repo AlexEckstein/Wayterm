@@ -26,6 +26,7 @@
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,9 +36,11 @@ use gtk4::prelude::*;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use x11rb::rust_connection::RustConnection;
 use zeroize::Zeroizing;
 
+use crate::app::default_db_path;
 use crate::rdp::cert::{PROBE_FINGERPRINT, parse_seen_fingerprint};
 use crate::rdp::{
     CERT_ARG_PREFIX, CertDecision, RdpProcess, RdpProcessEvent, RdpSpec, cert_arg, decide,
@@ -100,9 +103,34 @@ struct Attempt {
     port: u16,
     tab_gen: u64,
     our_gen: u64,
+    /// Fired when the attempt is cancelled, for its dial on the blocking
+    /// pool, which cannot look at the page.
+    cancel: CancellationToken,
 }
 
 impl Attempt {
+    /// Attempt `our_gen` of tab generation `tab_gen` on `page`; closing or
+    /// reconnecting the tab cancels it.
+    fn new(
+        notebook: &gtk4::Notebook,
+        page: &gtk4::Widget,
+        session: &Rc<SessionConfig>,
+        host: &str,
+        tab_gen: u64,
+        our_gen: u64,
+    ) -> Self {
+        Self {
+            notebook: notebook.clone(),
+            page: page.downgrade(),
+            session: session.clone(),
+            host: host.into(),
+            port: session.port.unwrap_or(DEFAULT_PORT),
+            tab_gen,
+            our_gen,
+            cancel: state(page).attempt.borrow().child_token(),
+        }
+    }
+
     /// The page, while it exists and this is still its newest attempt.
     fn page(&self) -> Option<gtk4::Widget> {
         self.page
@@ -209,33 +237,80 @@ struct ReadyDial {
     pinned: String,
 }
 
+/// What a dial takes from outside the attempt besides the password, so tests
+/// can stand in for each.
+struct DialEnv {
+    /// The FreeRDP to run, or why none can.
+    freerdp: Result<String, String>,
+    /// The database holding the certificate pins.
+    db: PathBuf,
+    /// Ask about an unknown certificate, unless the attempt was cancelled.
+    ask: AskCert,
+}
+
+type AskCert = Box<dyn Fn(&str, u16, &str, &CancellationToken) -> Option<AcceptRecord> + Send>;
+
+impl DialEnv {
+    fn new() -> Self {
+        Self {
+            freerdp: usable_freerdp().map(|(binary, _)| binary.clone()),
+            db: default_db_path(),
+            ask: Box::new(ask_unknown_cert),
+        }
+    }
+}
+
+/// [`unknown_cert_decision`] on the GTK thread. `cancel` is looked at there,
+/// where tabs are closed, so that none closes between the look and the dialog.
+fn ask_unknown_cert(
+    host: &str,
+    port: u16,
+    seen: &str,
+    cancel: &CancellationToken,
+) -> Option<AcceptRecord> {
+    let (host, seen, cancel) = (host.to_string(), seen.to_string(), cancel.clone());
+    let ask = move || {
+        let decision = (!cancel.is_cancelled()).then(|| unknown_cert_decision(&host, port, &seen));
+        decision.flatten()
+    };
+    run_on_gtk_main_thread(ask).flatten()
+}
+
 /// Resolve the password, then the certificate, then spawn. Blocks on the
 /// prompts and the probe, so it runs on the blocking pool. `base` is the
-/// session's spec without a certificate token.
+/// session's spec without a certificate token. Once `cancel` fires, nothing
+/// more is asked or started.
 fn dial(
+    env: &DialEnv,
     base: RdpSpec,
-    session_id: &str,
     parent_xid: Option<u32>,
     creds: &CredentialManager,
+    cancel: &CancellationToken,
 ) -> Dial {
-    let Some(password) = creds.lookup(session_id, PASSWORD_SECRET) else {
+    let saved = creds
+        .lookup_saved(PASSWORD_SECRET)
+        .map(|saved| saved.secret);
+    let Some(password) = saved.or_else(|| {
+        let answer = (!cancel.is_cancelled()).then(|| creds.ask(PASSWORD_SECRET));
+        answer.flatten()
+    }) else {
         return Dial::Cancelled;
     };
-    let (binary, _) = match usable_freerdp() {
-        Ok(probe) => probe,
-        Err(message) => return Dial::Failed(message),
+    let binary = match &env.freerdp {
+        Ok(binary) => binary,
+        Err(message) => return Dial::Failed(message.clone()),
     };
     // Fail closed: an unreadable store is not first contact. Treating it as
     // one would re-prompt for — and let the user re-pin — a host whose
     // stored pin we merely failed to read.
-    let stored = match rdp_trust_lookup(&base.host, base.port) {
+    let stored = match rdp_trust_lookup(&env.db, &base.host, base.port) {
         Ok(stored) => stored,
         Err(err) => return Dial::Failed(format!("RDP trust store unreadable: {err}")),
     };
     let pinned = match stored {
         // Known host: pass-through spawn, xfreerdp enforces the pin.
         Some(fingerprint) => fingerprint,
-        None => match first_contact(binary, &base, parent_xid) {
+        None => match first_contact(env, binary, &base, parent_xid, cancel) {
             Ok(fingerprint) => fingerprint,
             Err(dial) => return dial,
         },
@@ -246,6 +321,9 @@ fn dial(
         }),
         ..base
     };
+    if cancel.is_cancelled() {
+        return Dial::Cancelled;
+    }
     spawn_real(binary, &spec, parent_xid, &password, pinned)
 }
 
@@ -256,12 +334,21 @@ fn dial(
 /// (~1 s on 3.15, ~0.1 s on 3.32). It is fed an empty password regardless:
 /// nothing secret goes to a server the user has not accepted, whatever the
 /// peer negotiates. Returns the accepted (and recorded) fingerprint.
-fn first_contact(binary: &str, base: &RdpSpec, parent_xid: Option<u32>) -> Result<String, Dial> {
+fn first_contact(
+    env: &DialEnv,
+    binary: &str,
+    base: &RdpSpec,
+    parent_xid: Option<u32>,
+    cancel: &CancellationToken,
+) -> Result<String, Dial> {
     let (host, port) = (base.host.as_str(), base.port);
     let probe_spec = RdpSpec {
         cert_arg: Some(format!("{CERT_ARG_PREFIX}{PROBE_FINGERPRINT}")),
         ..base.clone()
     };
+    if cancel.is_cancelled() {
+        return Err(Dial::Cancelled);
+    }
     let mut probe = RdpProcess::new(binary, &probe_spec, parent_xid);
     let (tx, _) = mpsc::channel(8);
     let runtime = tokio::runtime::Handle::current();
@@ -286,11 +373,16 @@ fn first_contact(binary: &str, base: &RdpSpec, parent_xid: Option<u32>) -> Resul
             "could not read the certificate fingerprint of {host}:{port}{tail}"
         )));
     };
-    let dialog_host = host.to_string();
-    let accepted = run_on_gtk_main_thread(move || unknown_cert_decision(&dialog_host, port, &seen))
-        .flatten()
-        .ok_or(Dial::Cancelled)?;
-    if let Err(err) = rdp_trust_record(&accepted.host, accepted.port, &accepted.fingerprint) {
+    if cancel.is_cancelled() {
+        return Err(Dial::Cancelled);
+    }
+    let accepted = (env.ask)(host, port, &seen, cancel).ok_or(Dial::Cancelled)?;
+    if let Err(err) = rdp_trust_record(
+        &env.db,
+        &accepted.host,
+        accepted.port,
+        &accepted.fingerprint,
+    ) {
         tracing::warn!(
             host = %accepted.host,
             port = accepted.port,
@@ -401,15 +493,7 @@ pub(crate) fn start(
         Ok(probe) => probe,
         Err(message) => return show_error_view(notebook, page, session, &message),
     };
-    let attempt = Attempt {
-        notebook: notebook.clone(),
-        page: page.downgrade(),
-        session: session.clone(),
-        host: host.into(),
-        port: session.port.unwrap_or(DEFAULT_PORT),
-        tab_gen: generation,
-        our_gen,
-    };
+    let attempt = Attempt::new(notebook, page, session, host, generation, our_gen);
     // The FreeRDP version notice lives in the connecting overlay and
     // disappears at Connected with it.
     let warning = warn_below(version).then(|| {
@@ -445,6 +529,7 @@ fn connecting_overlay(attempt: &Attempt, warning: Option<&str>) -> gtk4::Widget 
         let Some(page) = attempt.page() else {
             return;
         };
+        attempt.cancel.cancel();
         bump_rdp_gen(&page);
         retire_slot(&page);
         attempt.disconnected(&page);
@@ -498,9 +583,9 @@ fn wait_for_xid(
 fn launch_dial(attempt: &Attempt, parent_xid: Option<u32>, embed: Option<Embed>) {
     let store = attempt.page().as_ref().and_then(page_store);
     let creds = credential_manager(attempt.session.id, &attempt.session.name, store.as_deref());
-    let session_id = attempt.session.id.to_string();
     let base = spec_from_session(&attempt.session, None);
-    let task = tokio::task::spawn_blocking(move || dial(base, &session_id, parent_xid, &creds));
+    let (env, cancel) = (DialEnv::new(), attempt.cancel.clone());
+    let task = tokio::task::spawn_blocking(move || dial(&env, base, parent_xid, &creds, &cancel));
     let attempt = attempt.clone();
     glib::MainContext::default().spawn_local(async move {
         let result = task.await;
@@ -598,6 +683,9 @@ fn attach(attempt: &Attempt, page: &gtk4::Widget, ready: ReadyDial, embed: Optio
 /// The pinned connect met a different certificate: warn, and only an
 /// explicit update records it and retries.
 fn changed_cert(attempt: &Attempt, stored: &str, seen: &str) {
+    if !attempt.live() {
+        return;
+    }
     let choice = changed_cert_decision(&attempt.host, attempt.port, stored, seen);
     // The modal ran a nested main loop: the tab may be closed or retried.
     let Some(page) = attempt.page() else {
@@ -605,7 +693,8 @@ fn changed_cert(attempt: &Attempt, stored: &str, seen: &str) {
     };
     match choice {
         ChangeChoice::UpdateAndRetry => {
-            if let Err(err) = rdp_trust_record(&attempt.host, attempt.port, seen) {
+            let db = default_db_path();
+            if let Err(err) = rdp_trust_record(&db, &attempt.host, attempt.port, seen) {
                 tracing::warn!(
                     host = %attempt.host,
                     port = attempt.port,
@@ -1009,15 +1098,10 @@ pub(in crate::ui) mod gtk_tests {
         page.append(&area);
         notebook.append_page(&page, None::<&gtk4::Widget>);
         let page: gtk4::Widget = page.upcast();
-        let attempt = Attempt {
-            notebook: notebook.clone(),
-            page: page.downgrade(),
-            session: Rc::new(SessionConfig::default()),
-            host: "rdp.example.lan".into(),
-            port: DEFAULT_PORT,
-            tab_gen: current_gen(&page),
-            our_gen: bump_rdp_gen(&page),
-        };
+        let session = Rc::new(SessionConfig::default());
+        let (tab_gen, our_gen) = (current_gen(&page), bump_rdp_gen(&page));
+        let host = "rdp.example.lan";
+        let attempt = Attempt::new(notebook, &page, &session, host, tab_gen, our_gen);
         (area, attempt)
     }
 
@@ -1269,6 +1353,22 @@ pub(in crate::ui) mod gtk_tests {
         set_display_scale(1);
     }
 
+    pub(in crate::ui) fn closing_or_cancelling_an_rdp_tab_cancels_its_attempt() {
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        let notebook = gtk4::Notebook::new();
+        let (_, attempt) = open_tab(&notebook);
+        let view = connecting_overlay(&attempt, None);
+        let cancel = view.last_child().and_downcast::<gtk4::Button>();
+        assert!(!attempt.cancel.is_cancelled());
+        cancel.expect("a Cancel button").emit_clicked();
+        assert!(attempt.cancel.is_cancelled(), "Cancel left the dial going");
+
+        // As closing the tab and reconnecting it do.
+        let (_, attempt) = open_tab(&notebook);
+        crate::ui::tabs::bump_gen(&attempt.page().expect("live"));
+        assert!(attempt.cancel.is_cancelled(), "the tab left the dial going");
+    }
+
     pub(in crate::ui) fn rdp_child_follows_the_area_and_dies_with_the_page() {
         use x11rb::connection::Connection;
         use x11rb::protocol::xproto::{
@@ -1467,15 +1567,10 @@ pub(in crate::ui) mod gtk_tests {
         let notebook = gtk4::Notebook::new();
         let page: gtk4::Widget = gtk4::Paned::new(gtk4::Orientation::Horizontal).upcast();
         notebook.append_page(&page, None::<&gtk4::Widget>);
-        let attempt = Attempt {
-            notebook: notebook.clone(),
-            page: page.downgrade(),
-            session: Rc::new(SessionConfig::default()),
-            host: "rdp.example.lan".into(),
-            port: DEFAULT_PORT,
-            tab_gen: current_gen(&page),
-            our_gen: bump_rdp_gen(&page),
-        };
+        let session = Rc::new(SessionConfig::default());
+        let (tab_gen, our_gen) = (current_gen(&page), bump_rdp_gen(&page));
+        let host = "rdp.example.lan";
+        let attempt = Attempt::new(&notebook, &page, &session, host, tab_gen, our_gen);
         assert!(attempt.live());
         bump_rdp_gen(&page);
         assert!(!attempt.live(), "a retry supersedes the attempt");

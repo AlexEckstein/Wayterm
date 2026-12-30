@@ -159,6 +159,9 @@ known-hosts store, so the table is the single source of truth.
 - An unreadable trust store fails the connect: it is not treated as first
   contact, which would let the user re-pin a host whose pin merely failed
   to load.
+- An attempt that is cancelled (Cancel, Retry, a closed tab) asks and starts
+  nothing more: the password prompt, the probe, these dialogs and the
+  session's xfreerdp are each skipped.
 - Fingerprints are 64 lowercase hex characters, no colons.
 
 ### Connected state
