@@ -10,8 +10,9 @@ per page), `src/store/db.rs` (`settings` table, seed, boolean rows),
 ## Settings window
 
 The header bar's **Settings** button opens it: a sidebar of pages beside
-the selected one. Every page saves each change at once and applies it
-live; there is no Apply button.
+the selected one. There is only ever one: while it is open, the button
+and its shortcut present that window again, on General. Every page saves
+each change at once and applies it live; there is no Apply button.
 
 ### General
 
@@ -24,7 +25,7 @@ live; there is no Apply button.
 | Open SFTP on connect | `sftp_on_connect` | to SSH tabs connected afterwards (doc 07 §Connection model); local tabs never open it (doc 07 §Local tabs) |
 | Minimize to tray on close | `minimize_to_tray` | at each window close (doc 03 §Tray) |
 | Ghostty terminal | `default_backend` (`ghostty`/`vte`) | to tabs opened afterwards, for sessions without their own; disabled with a "rebuild with the backend-ghostty feature to enable" tooltip in a build without the feature (doc 02 §Backend selection) |
-| Clear all reminders | writes `1` to `duplicate_tmux_notice`, `confirm_close_notice` and `key_setup_offer`, and empties `key_setup_declined` | every "Do not show me again" notice shows again, and key login is offered again; greyed out while nothing is silenced |
+| Clear all reminders | writes `1` to `duplicate_tmux_notice`, `confirm_close_notice` and `key_setup_offer`, and empties `key_setup_declined` | every "Do not show me again" notice shows again, and key login is offered again; greyed out while nothing is silenced, looked up again when the page comes into view or the window gets the focus |
 
 Each switch writes `1`/`0`. The stored values are pushed to the modules
 that act on them at startup and after every change.
@@ -94,7 +95,9 @@ drops lines from open tabs.
 ### Credentials
 
 The Bitwarden switch and CLI path, whether the CLI and the keyring answer
-(doc 05 §Settings), and under the keyring a table of the saved credentials,
+(doc 05 §Settings; turning the switch on or pressing Enter in the path
+checks the CLI again, and only the newest check's answer is shown), and
+under the keyring a table of the saved credentials,
 each with Change and Forget (doc 05 §Saved credentials). No secret is
 shown.
 

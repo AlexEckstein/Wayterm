@@ -200,6 +200,7 @@ fn clear_reminders_row(store: &Rc<SessionStore>) -> gtk4::ListBoxRow {
         Some(CLEAR_REMINDERS_SUBTITLE),
         &button,
     );
+    follow_reminders(&button, store);
     let store = Rc::clone(store);
     button.connect_clicked(move |button| {
         if let Err(err) = clear_reminders(&store) {
@@ -209,6 +210,33 @@ fn clear_reminders_row(store: &Rc<SessionStore>) -> gtk4::ListBoxRow {
         button.set_sensitive(false);
     });
     super::row(&[text.upcast_ref(), button.upcast_ref()])
+}
+
+/// Look up again whether `button` has work to do each time it may be seen
+/// anew: a notice is silenced in the main window, which this one does not
+/// block.
+fn follow_reminders(button: &gtk4::Button, store: &Rc<SessionStore>) {
+    let store = Rc::clone(store);
+    let look = Rc::new(move |button: &gtk4::Button| {
+        button.set_sensitive(any_reminder_silenced(&store));
+    });
+    // Back to this page.
+    let for_map = Rc::clone(&look);
+    button.connect_map(move |button| for_map(button));
+    // Back to this window, which kept the page on screen.
+    button.connect_realize(move |button| {
+        let Some(window) = button.root().and_downcast::<gtk4::Window>() else {
+            return;
+        };
+        let (button, look) = (button.downgrade(), Rc::clone(&look));
+        window.connect_is_active_notify(move |window| {
+            if window.is_active()
+                && let Some(button) = button.upgrade()
+            {
+                look(&button);
+            }
+        });
+    });
 }
 
 /// check box | title over subtitle. Disabled, with a tooltip, in a build
@@ -238,6 +266,77 @@ fn backend_row(store: &Rc<SessionStore>) -> gtk4::ListBoxRow {
         line.set_tooltip_text(Some(GHOSTTY_UNAVAILABLE));
     }
     row
+}
+
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(in crate::ui) mod gtk_tests {
+    use super::*;
+    use crate::ui::gtk_tests::FatalWarnings;
+    use crate::ui::settings::gtk_tests::{descendants, freed_with_its_window, wait_for};
+
+    pub(in crate::ui) fn closing_the_window_frees_the_page() {
+        let _fatal = FatalWarnings::new();
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        freed_with_its_window(page(Rc::clone(&store)));
+        assert_eq!(Rc::strong_count(&store), 1, "the store is still held");
+    }
+
+    /// Put the X focus on `window`, as a window manager does when it is
+    /// picked; the display these tests run on has none.
+    fn focus(window: &gtk4::Window) {
+        use x11rb::protocol::xproto::{ConnectionExt, InputFocus};
+        let surface = window.surface().unwrap();
+        let surface = surface.downcast::<gdk4_x11::X11Surface>().unwrap();
+        let xid = u32::try_from(surface.xid()).unwrap();
+        // The map has to reach the server before another client's request.
+        gtk4::prelude::WidgetExt::display(window).sync();
+        let (conn, _) = x11rb::connect(None).expect("x11rb connect under xvfb");
+        conn.set_input_focus(InputFocus::PARENT, xid, x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        wait_for(|| window.is_active());
+    }
+
+    /// A notice silenced while the window is open enables Clear once the
+    /// window has the focus again, or the page is back in view.
+    pub(in crate::ui) fn clear_reminders_follows_the_rows() {
+        let _fatal = FatalWarnings::new();
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        let page = page(Rc::clone(&store));
+        let mut buttons: Vec<gtk4::Button> = Vec::new();
+        descendants(&page, &mut buttons);
+        let clear = buttons
+            .into_iter()
+            .find(|button| button.label().as_deref() == Some("Clear"))
+            .unwrap();
+        let window = gtk4::Window::builder().child(&page).build();
+        window.present();
+        focus(&window);
+        assert!(!clear.is_sensitive(), "nothing is silenced yet");
+
+        // The focus moves to another window, a notice is silenced there.
+        let other = gtk4::Window::new();
+        other.present();
+        focus(&other);
+        wait_for(|| !window.is_active());
+        save(&store, resilience::CONFIRM_CLOSE_NOTICE_SETTING, false).unwrap();
+        focus(&window);
+        assert!(clear.is_sensitive(), "still greyed with the focus back");
+
+        clear.emit_clicked();
+        assert!(!clear.is_sensitive());
+
+        // Away from the page and back, as a switch in the sidebar does.
+        page.set_visible(false);
+        save(&store, tabs::TMUX_NOTICE_SETTING, false).unwrap();
+        page.set_visible(true);
+        assert!(clear.is_sensitive(), "still greyed back in view");
+
+        other.destroy();
+        window.destroy();
+    }
 }
 
 #[cfg(test)]

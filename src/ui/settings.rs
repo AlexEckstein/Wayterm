@@ -14,6 +14,7 @@ pub mod hotkeys;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use gtk4::glib;
 use gtk4::prelude::*;
 
 use crate::hotkeys::HotkeyEngine;
@@ -69,19 +70,39 @@ pub fn create_settings_window(
     window
 }
 
-/// Build and present the settings window (see [`create_settings_window`]).
+/// Present the settings window on the page named `page`: the one `open` still
+/// holds, else a new one (see [`create_settings_window`]), which `open` then
+/// holds.
 pub fn show_settings(
+    open: &glib::WeakRef<gtk4::Window>,
     engine: Rc<RefCell<HotkeyEngine>>,
     store: Rc<SessionStore>,
     on_import: Rc<dyn Fn()>,
     page: &str,
     parent: Option<&gtk4::Window>,
 ) {
+    // A closed window can still be referenced; only a shown one is reused.
+    if let Some(window) = open.upgrade().filter(|window| window.is_visible()) {
+        show_page(&window, page);
+        window.present();
+        return;
+    }
     let window = create_settings_window(engine, store, on_import, page);
     if let Some(parent) = parent {
         window.set_transient_for(Some(parent));
     }
+    open.set(Some(&window));
     window.present();
+}
+
+/// Switch a window of [`create_settings_window`] to the page named `page`.
+fn show_page(window: &gtk4::Window, page: &str) {
+    // The pages are the last child of its layout.
+    let layout = window.child();
+    let stack = layout.and_then(|layout| layout.last_child());
+    if let Some(stack) = stack.and_downcast::<gtk4::Stack>() {
+        stack.set_visible_child_name(page);
+    }
 }
 
 /// One stack page per sidebar entry; the first added is shown.
@@ -333,6 +354,78 @@ pub(super) mod gtk_tests {
             let at = texts.iter().position(|t| t == title).unwrap();
             assert_eq!(texts[at + 1], value, "{title}");
         }
+    }
+
+    /// The offer to import at a first start and every later press of
+    /// Settings share one window, which shows the page asked for; once it is
+    /// closed, the next press builds a new one.
+    pub(in crate::ui) fn settings_opens_once() {
+        use gtk4::gio;
+
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        let app = gtk4::Application::new(
+            Some("com.alex-eckstein.wayterm.settings-test"),
+            gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gio::Cancellable>).expect("register");
+        // An empty store: the first start, which offers to import.
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        let engine = Rc::new(RefCell::new(HotkeyEngine::new()));
+        let main = crate::ui::MainWindow::new(&app, store, engine);
+        let window = main.window().clone();
+        let press = || gio::prelude::ActionGroupExt::activate_action(&window, "settings", None);
+        let open = || -> Vec<gtk4::Window> {
+            gtk4::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk4::Window>().ok())
+                .filter(|w| w.is_visible() && w.title().as_deref() == Some("Settings"))
+                .collect()
+        };
+        let page = |settings: &gtk4::Window| {
+            let layout = settings.child().unwrap();
+            let stack = layout.last_child().and_downcast::<gtk4::Stack>().unwrap();
+            stack.visible_child_name().unwrap().to_string()
+        };
+
+        let first = open();
+        assert_eq!(first.len(), 1, "the offer");
+        assert_eq!(page(&first[0]), BACKUP_PAGE);
+        press();
+        assert_eq!(open(), first, "a second Settings window");
+        assert_eq!(page(&first[0]), GENERAL_PAGE);
+
+        first[0].close();
+        press();
+        let second = open();
+        assert_eq!(second.len(), 1);
+        assert_ne!(second, first, "the closed window came back");
+
+        second[0].destroy();
+        window.destroy();
+    }
+
+    /// Show `page` in a window, close that, and check that every widget of
+    /// the page went with it.
+    pub(super) fn freed_with_its_window(page: gtk4::Widget) {
+        // Weak handles only: a strong one here would keep its widget.
+        let widgets: Vec<_> = {
+            let mut widgets: Vec<gtk4::Widget> = Vec::new();
+            descendants(&page, &mut widgets);
+            widgets.iter().map(|widget| widget.downgrade()).collect()
+        };
+        let window = gtk4::Window::builder().child(&page).build();
+        window.present();
+        let context = gtk4::glib::MainContext::default();
+        while context.iteration(false) {}
+        window.close();
+        drop((page, window));
+        while context.iteration(false) {}
+        let left: Vec<_> = widgets
+            .iter()
+            .filter_map(|widget| widget.upgrade())
+            .map(|widget| widget.type_().name())
+            .collect();
+        assert!(left.is_empty(), "outlives its window: {left:?}");
     }
 
     /// Spin the main loop until `done`; numeric controls save on a timer.

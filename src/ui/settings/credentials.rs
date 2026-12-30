@@ -10,6 +10,7 @@
 
 pub mod saved;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk4::glib;
@@ -148,16 +149,18 @@ pub fn page(store: Rc<SessionStore>) -> gtk4::Widget {
     list.append(&super::row(&[keyring_status.upcast_ref()]));
 
     probe_keyring_into(&keyring_status);
+    let probe = PendingProbe::default();
     if settings.bitwarden_enabled {
-        probe_bitwarden_into(&bitwarden_status, settings.bitwarden_bin.clone());
+        probe_bitwarden_into(&bitwarden_status, &probe, settings.bitwarden_bin.clone());
     }
 
     {
-        let (store, row, label, bin) = (
+        let (store, row, label, bin, probe) = (
             store.clone(),
             bitwarden_row.clone(),
             bitwarden_status.clone(),
             bin.clone(),
+            probe.clone(),
         );
         switch.connect_active_notify(move |switch| {
             let on = switch.is_active();
@@ -166,7 +169,7 @@ pub fn page(store: Rc<SessionStore>) -> gtk4::Widget {
             }
             row.set_visible(on);
             if on {
-                probe_bitwarden_into(&label, bitwarden_bin(Some(&bin.text())));
+                probe_bitwarden_into(&label, &probe, bitwarden_bin(Some(&bin.text())));
             }
         });
     }
@@ -179,10 +182,12 @@ pub fn page(store: Rc<SessionStore>) -> gtk4::Widget {
         });
     }
     {
-        let (switch, label) = (switch.clone(), bitwarden_status.clone());
+        // Weak: the switch's handler holds this entry, and the two would
+        // keep each other, and the store, past the window.
+        let (switch, label) = (switch.downgrade(), bitwarden_status.clone());
         bin.connect_activate(move |entry| {
-            if switch.is_active() {
-                probe_bitwarden_into(&label, bitwarden_bin(Some(&entry.text())));
+            if switch.upgrade().is_some_and(|switch| switch.is_active()) {
+                probe_bitwarden_into(&label, &probe, bitwarden_bin(Some(&entry.text())));
             }
         });
     }
@@ -226,16 +231,95 @@ pub(crate) async fn on_runtime_pool<T: Send + 'static>(
     runtime.spawn_blocking(call).await.ok()
 }
 
-/// Run `<bin> status` off the UI thread and show the one-line result.
-fn probe_bitwarden_into(label: &gtk4::Label, bin: String) {
+/// The Bitwarden row's check still under way, if any.
+type PendingProbe = Rc<RefCell<Option<glib::JoinHandle<()>>>>;
+
+/// Run `<bin> status` off the UI thread and show the one-line result. It
+/// takes `pending`'s place, so only the newest check writes `label`.
+fn probe_bitwarden_into(label: &gtk4::Label, pending: &PendingProbe, bin: String) {
     label.set_text("Bitwarden: checking…");
     let label = label.clone();
-    glib::MainContext::default().spawn_local(async move {
+    let check = glib::MainContext::default().spawn_local(async move {
         let status = gtk4::gio::spawn_blocking(move || bitwarden_status(&bin))
             .await
             .unwrap_or_else(|_| BitwardenStatus::NotDetected("probe failed".into()));
         label.set_text(&bitwarden_status_text(&status));
     });
+    if let Some(older) = pending.replace(Some(check)) {
+        older.abort();
+    }
+}
+
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(in crate::ui) mod gtk_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::ui::gtk_tests::FatalWarnings;
+    use crate::ui::settings::gtk_tests::{descendants, freed_with_its_window, wait_for};
+
+    /// No runtime is entered, so the page reaches no keyring.
+    pub(in crate::ui) fn closing_the_window_frees_the_page() {
+        let _fatal = FatalWarnings::new();
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        freed_with_its_window(page(Rc::clone(&store)));
+        assert_eq!(Rc::strong_count(&store), 1, "the store is still held");
+    }
+
+    /// An executable shell script standing in for `bw`.
+    fn fake_bw(dir: &Path, name: &str, script: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    /// A check that answers after a newer one leaves that one's answer.
+    pub(in crate::ui) fn only_the_newest_bitwarden_check_is_shown() {
+        let _fatal = FatalWarnings::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (started, done) = (dir.path().join("started"), dir.path().join("done"));
+        let slow = fake_bw(
+            dir.path(),
+            "slow",
+            &format!(
+                ": > '{}'\nsleep 1\necho '{{\"status\":\"unauthenticated\"}}'\n: > '{}'",
+                started.display(),
+                done.display()
+            ),
+        );
+        let fast = fake_bw(dir.path(), "fast", "echo '{\"status\":\"locked\"}'");
+
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        save_enabled(&store, true).unwrap();
+        save_bin(&store, &slow).unwrap();
+        let page = page(store);
+        let mut labels: Vec<gtk4::Label> = Vec::new();
+        descendants(&page, &mut labels);
+        let status = labels
+            .into_iter()
+            .find(|label| label.text().starts_with("Bitwarden:"))
+            .unwrap();
+        let mut entries: Vec<gtk4::Entry> = Vec::new();
+        descendants(&page, &mut entries);
+
+        // The path is changed while the first check still runs.
+        wait_for(|| started.exists());
+        entries[0].set_text(&fast);
+        entries[0].emit_activate();
+        let newest = bitwarden_status_text(&BitwardenStatus::Detected {
+            state: Some("locked".into()),
+        });
+        wait_for(|| status.text() == newest);
+        wait_for(|| done.exists());
+        // The slow check's answer follows its script's end.
+        let answered = Instant::now() + Duration::from_millis(500);
+        wait_for(|| Instant::now() > answered);
+        assert_eq!(status.text(), newest, "an older check had the last word");
+    }
 }
 
 #[cfg(test)]

@@ -123,10 +123,18 @@ mod gtk_tests {
         super::icons::gtk_tests::custom_svg_resolves_and_picker_round_trips();
         super::dialogs::folder::gtk_tests::edit_folder_prefills_name_and_icon();
         super::settings::gtk_tests::pages_and_general_switches();
+        super::settings::gtk_tests::settings_opens_once();
+        super::settings::general::gtk_tests::clear_reminders_follows_the_rows();
+        super::settings::general::gtk_tests::closing_the_window_frees_the_page();
+        super::settings::customize::gtk_tests::closing_the_window_frees_the_page();
+        super::settings::about::gtk_tests::closing_the_window_frees_the_page();
         super::settings::backup::gtk_tests::a_long_warning_list_keeps_the_dialog_small();
         super::settings::backup::gtk_tests::closing_the_window_frees_the_page();
+        super::settings::credentials::gtk_tests::only_the_newest_bitwarden_check_is_shown();
+        super::settings::credentials::gtk_tests::closing_the_window_frees_the_page();
         super::settings::credentials::saved::gtk_tests::the_table_changes_and_forgets();
         super::settings::credentials::saved::gtk_tests::a_change_needs_the_secret_typed_twice();
+        super::settings::credentials::saved::gtk_tests::a_pending_scroll_goes_with_the_window();
         super::settings::hotkeys::gtk_tests::override_moves_the_chord_to_the_captured_action();
         super::settings::hotkeys::gtk_tests::reset_asks_before_taking_a_default_back();
         super::settings::hotkeys::gtk_tests::capture_waits_past_a_modifier_of_the_layout();
