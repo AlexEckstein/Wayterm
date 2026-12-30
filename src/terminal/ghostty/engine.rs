@@ -152,12 +152,14 @@ impl Engine {
         self.take_effects()
     }
 
-    /// Resize the grid (reflowing it); cell pixels feed size reports.
-    pub fn resize(&self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) -> bool {
+    /// Resize the grid (reflowing it); cell pixels feed size reports. A
+    /// report the program asked for (mode 2048) comes back as an effect;
+    /// `None` if the resize failed.
+    pub fn resize(&self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) -> Option<Vec<Effect>> {
         // SAFETY: valid terminal.
         let result =
             unsafe { ffi::wt_ghostty_resize(self.ptr(), cols.max(1), rows.max(1), cell_w, cell_h) };
-        result == ffi::SUCCESS
+        (result == ffi::SUCCESS).then(|| self.take_effects())
     }
 
     /// `(cols, rows)`.

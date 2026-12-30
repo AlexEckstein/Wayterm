@@ -414,8 +414,9 @@ says so (§Backend selection).
   The timer runs only while the view is mapped and text that would change
   shows on screen. A frame paints the whole grid's backgrounds, then its
   text, with images between them (§Kitty graphics). A changed allocation
-       resizes the grid and sends `SizeChange`
-  once per new grid.
+  or cell size resizes the grid, sends `SizeChange` once per new grid,
+  and sends the in-band size report to a program that asked for it (mode
+  2048).
 - **Cursor.** It takes the shape the terminal asks for: block, underline
   or bar, per DECSCUSR, starting from the configured default (§View
   options). The block swaps its cell's colors. The others are

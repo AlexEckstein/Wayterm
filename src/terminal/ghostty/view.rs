@@ -227,7 +227,8 @@ impl GhosttyView {
         self.imp().requested.set((cols, rows));
         if let Some(shared) = self.shared() {
             let (cell_w, cell_h) = self.cell_size();
-            shared.engine.resize(cols, rows, px(cell_w), px(cell_h));
+            let effects = shared.engine.resize(cols, rows, px(cell_w), px(cell_h));
+            shared.emit(effects.unwrap_or_default());
         }
         self.queue_resize();
         self.queue_draw();
@@ -294,15 +295,20 @@ impl GhosttyView {
             |pixels: i32, cell: i32| u16::try_from((pixels / cell).max(1)).unwrap_or(u16::MAX);
         let grid = (fit(width, cell_w), fit(height, cell_h));
         let cell_changed = self.imp().fitted_cell.replace((cell_w, cell_h)) != (cell_w, cell_h);
-        if cell_changed || shared.engine.size() != grid {
-            shared.engine.resize(grid.0, grid.1, px(cell_w), px(cell_h));
-        }
+        let effects = if cell_changed || shared.engine.size() != grid {
+            shared.engine.resize(grid.0, grid.1, px(cell_w), px(cell_h))
+        } else {
+            None
+        };
         if self.imp().reported.replace(Some(grid)) != Some(grid) {
             shared.events.send(TerminalEvent::SizeChange {
                 rows: grid.1.into(),
                 cols: grid.0.into(),
             });
         }
+        // After `SizeChange`, so the PTY has the size before the program
+        // reads its report.
+        shared.emit(effects.unwrap_or_default());
     }
 
     /// The viewport cell under a point, clamped to the grid.

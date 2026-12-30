@@ -72,7 +72,6 @@ fn view_draws_sizes_and_types() {
     let (cell_w, cell_h) = view.cell_size();
     let (width, height) = (i32::from(cols) * cell_w, i32::from(rows) * cell_h);
     view.fit_grid(width, height);
-    backend.write(b"");
     let report = format!("\x1b[48;{rows};{cols};{height};{width}t").into_bytes();
     assert_eq!(rx.try_recv(), Ok(TerminalEvent::DataOut(report)));
     backend.write(b"\x1b[?2048l");

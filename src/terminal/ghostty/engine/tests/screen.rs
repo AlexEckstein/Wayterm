@@ -188,7 +188,7 @@ fn cells_left_past_a_shrunk_grid_do_not_blink() {
     let mut frame = frame(&engine);
     assert!(frame.blinks());
     engine.reset();
-    assert!(engine.resize(20, 2, 10, 20));
+    assert!(engine.resize(20, 2, 10, 20).is_some());
     assert!(engine.snapshot(&mut frame));
     assert!(!frame.blinks());
 }
@@ -365,7 +365,7 @@ fn an_osc_7_report_raises_the_raw_uri() {
 #[test]
 fn resize_reflows_and_reports_the_new_grid() {
     let engine = engine();
-    assert!(engine.resize(40, 10, 8, 16));
+    assert!(engine.resize(40, 10, 8, 16).is_some());
     assert_eq!(engine.size(), (40, 10));
     assert_eq!(frame(&engine).cells.len(), 400);
 }
