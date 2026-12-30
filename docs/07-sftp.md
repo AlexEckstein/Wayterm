@@ -274,7 +274,7 @@ It learns that two ways:
   of the shared connection, its script on stdin so the login shell never
   parses it (`transport::remote_script`; the status bar's figures run the
   same way, doc 04 §Server figures). A tmux tab asks
-  `tmux display-message -p -t '=<name>:' '#{pane_current_path}'`. A plain
+  `tmux -u display-message -p -t '=<name>:' '#{pane_current_path}'`. A plain
   tab walks `/proc` from the probe up to this connection's SSH server
   process, takes its one child on a terminal that is not a tmux tab's (the
   tab's shell), and reads the working directory of that terminal's

@@ -31,7 +31,8 @@ const MAX_OUTPUT: usize = 64 * 1024;
 /// The plain-shell walk. Children come from `/proc/<pid>/task/<pid>/children`,
 /// or a `PPid` scan where the kernel lacks it. A tmux tab's terminal runs
 /// `SSHTransport`'s `tmux new -A -s wayterm-…`, itself or under the login
-/// shell's `-c`.
+/// shell's `-c`. The answer is printed between NULs, which no name holds,
+/// and `echo .` keeps a name's own final newlines from being stripped.
 const SHELL_SCRIPT: &str = r#"p=$$
 while :; do
   c=$(cat /proc/$p/comm 2>/dev/null) || exit 0
@@ -54,8 +55,8 @@ for k in $kids; do
 done
 [ -n "$shell" ] || exit 0
 case $(cat /proc/$fg/comm 2>/dev/null) in tmux*) exit 0 ;; esac
-dir=$(readlink /proc/$fg/cwd 2>/dev/null) || dir=$(readlink /proc/$shell/cwd 2>/dev/null) || exit 0
-printf 'wayterm-cwd:%s\n' "$dir"
+dir=$(readlink /proc/$fg/cwd 2>/dev/null && echo .) || dir=$(readlink /proc/$shell/cwd 2>/dev/null && echo .) || exit 0
+printf '\0wayterm-cwd:%s\0' "${dir%??}"
 "#;
 
 /// Asks the remote where one tab's shell is. Holds the connection weakly,
@@ -102,9 +103,11 @@ impl ShellCwdProbe {
 pub fn probe_script(tmux_session: Option<&str>) -> String {
     match tmux_session {
         // `=` matches the name exactly; the trailing `:` picks the
-        // session's current window, and with it the active pane.
+        // session's current window, and with it the active pane. `-u`
+        // has tmux print the path as it is in any locale.
         Some(name) => format!(
-            "tmux display-message -p -t {} '#{{pane_current_path}}' 2>/dev/null | sed 's/^/{MARKER}/'\n",
+            "dir=$(tmux -u display-message -p -t {} '#{{pane_current_path}}' 2>/dev/null && echo .) || exit 0\n\
+             printf '\\0{MARKER}%s\\0' \"${{dir%??}}\"\n",
             shell_quote(&format!("={}:", tmux_target_name(name)))
         ),
         None => SHELL_SCRIPT.to_string(),
@@ -117,15 +120,13 @@ fn tmux_target_name(name: &str) -> String {
     name.replace([':', '.'], "_")
 }
 
-/// The directory in the probe's output: the last marked line, if it holds
-/// an absolute path.
+/// The directory in the probe's output: the last answer a NUL ends, if it
+/// is marked and an absolute path.
 pub fn parse_probe_output(output: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(output);
-    let path = text
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix(MARKER))?;
-    path.starts_with('/').then(|| path.to_string())
+    let end = output.iter().rposition(|&byte| byte == 0)?;
+    let answer = output[..end].rsplit(|&byte| byte == 0).next()?;
+    let path = String::from_utf8_lossy(answer.strip_prefix(MARKER.as_bytes())?);
+    path.starts_with('/').then(|| path.into_owned())
 }
 
 #[cfg(test)]

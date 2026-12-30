@@ -65,6 +65,11 @@ fn walk(channels: &[Channel]) -> Option<String> {
     let script = SHELL_SCRIPT
         .replace("/proc", proc.to_str().unwrap())
         .replacen("p=$$\n", "p=10\n", 1);
+    answer(&script)
+}
+
+/// What the probe reads from `sh` running `script`.
+fn answer(script: &str) -> Option<String> {
     let mut sh = Command::new("sh")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -74,6 +79,26 @@ fn walk(channels: &[Channel]) -> Option<String> {
     stdin.write_all(script.as_bytes()).expect("write");
     drop(stdin);
     parse_probe_output(&sh.wait_with_output().expect("sh exits").stdout)
+}
+
+/// Neither a newline nor what ends one may turn the answer into another
+/// directory.
+#[test]
+fn the_plain_walk_answers_a_name_with_a_newline_whole() {
+    for cwd in ["/tmp/a\n/etc", "/tmp/a\nb", "/tmp/a\n\n"] {
+        let shell = Channel { cwd, ..PLAIN };
+        assert_eq!(walk(&[shell]).as_deref(), Some(cwd), "{cwd:?}");
+    }
+}
+
+#[test]
+fn a_tmux_tab_answers_a_name_with_a_newline_whole() {
+    for cwd in ["/tmp/a\n/etc", "/tmp/a\nb", "/tmp/a\n\n"] {
+        // A function in tmux's place, printing as `display-message -p` does.
+        let tmux = format!("tmux() {{ printf '%s\\n' '{cwd}'; }}\n");
+        let script = tmux + &probe_script(Some("wayterm-prod"));
+        assert_eq!(answer(&script).as_deref(), Some(cwd), "{cwd:?}");
+    }
 }
 
 /// Wayterm's tmux tabs are not the plain tab, whether or not the login
@@ -118,26 +143,31 @@ fn a_shell_running_tmux_by_hand_is_a_plain_shell() {
 
 #[test]
 fn the_answer_is_the_last_marked_absolute_path() {
-    assert_eq!(
-        parse_probe_output(b"wayterm-cwd:/srv/my site\n").as_deref(),
-        Some("/srv/my site")
-    );
-    assert_eq!(
-        parse_probe_output(b"Welcome!\nwayterm-cwd:/old\nwayterm-cwd:/tmp\n").as_deref(),
-        Some("/tmp"),
-        "startup files may print around it"
-    );
-    assert_eq!(parse_probe_output(b"wayterm-cwd:relative\n"), None);
-    assert_eq!(parse_probe_output(b"/tmp\n"), None, "unmarked");
-    assert_eq!(parse_probe_output(b""), None);
+    for (output, wanted) in [
+        (&b"\0wayterm-cwd:/srv/my site\0"[..], Some("/srv/my site")),
+        // Startup files may print before it.
+        (
+            b"Welcome!\nwayterm-cwd:/old\n\0wayterm-cwd:/tmp\0",
+            Some("/tmp"),
+        ),
+        (b"wayterm-cwd:/tmp/a\nb\0", Some("/tmp/a\nb")),
+        (b"\0wayterm-cwd:relative\0", None),
+        (b"\0/tmp\0", None),
+        (b"wayterm-cwd:/cut off", None),
+        (b"", None),
+    ] {
+        let parsed = parse_probe_output(output);
+        assert_eq!(parsed.as_deref(), wanted, "{}", output.escape_ascii());
+    }
 }
 
 #[test]
 fn a_tmux_tab_asks_tmux_for_its_session_exactly() {
     assert_eq!(
         probe_script(Some("wayterm-prod")),
-        "tmux display-message -p -t '=wayterm-prod:' '#{pane_current_path}' 2>/dev/null \
-         | sed 's/^/wayterm-cwd:/'\n"
+        "dir=$(tmux -u display-message -p -t '=wayterm-prod:' '#{pane_current_path}' \
+         2>/dev/null && echo .) || exit 0\n\
+         printf '\\0wayterm-cwd:%s\\0' \"${dir%??}\"\n"
     );
     let script = probe_script(Some("wayterm-it's a.b:c"));
     assert!(
@@ -150,7 +180,7 @@ fn a_tmux_tab_asks_tmux_for_its_session_exactly() {
 fn a_plain_tab_walks_proc_and_prints_the_marker() {
     let script = probe_script(None);
     assert_eq!(script, SHELL_SCRIPT);
-    assert!(script.contains(&format!("printf '{MARKER}%s\\n'")));
+    assert!(script.contains(&format!("printf '\\0{MARKER}%s\\0'")));
 }
 
 /// The walk is POSIX `sh`: it must at least parse there.
