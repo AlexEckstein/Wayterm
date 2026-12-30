@@ -573,7 +573,8 @@ fn attach(
     mut engine: VncEngine,
     generation: u64,
 ) {
-    let host = session.host.clone().unwrap_or_default();
+    // The host as `start` dialed it.
+    let host = filled(&session.host).unwrap_or_default().to_string();
     let port = session.port.unwrap_or(DEFAULT_PORT);
     let (scaling, view_only) = effective_options(session);
     let input = engine.input.clone();
@@ -836,6 +837,25 @@ pub(in crate::ui) mod gtk_tests {
 
         retire(&[&background, &current]);
         window.destroy();
+    }
+
+    /// Stray spaces around a saved host are not dialed, so the connected tab's
+    /// status does not carry them either.
+    pub(in crate::ui) fn a_connected_tab_names_the_host_as_dialed() {
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _entered = runtime.enter();
+        let server = runtime.block_on(MockServer::start(MockConfig::default()));
+
+        let notebook = gtk4::Notebook::new();
+        let (page, session) = vnc_page(&notebook, "  127.0.0.1 ", server.port());
+        let engine = connect(&runtime, &server);
+        attach(&notebook, &page, &session, engine, current_gen(&page));
+
+        let status = SessionTab::page_status(&page).expect("a session tab");
+        assert_eq!(status.state, TransportState::Connected);
+        assert_eq!(status.host, "127.0.0.1");
+        retire(&[&page]);
     }
 
     /// The controller of type `T` on `area`.
