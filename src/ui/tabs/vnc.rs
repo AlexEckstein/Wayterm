@@ -141,7 +141,8 @@ pub fn wheel_notches(carry: f64, delta: f64, unit: gdk::ScrollUnit) -> (i32, f64
     };
     let carry = if carry * notches < 0.0 { 0.0 } else { carry };
     let total = carry + notches;
-    let whole = total.trunc();
+    // Rounding must not hold a notch back: ten steps of 0.1 are one.
+    let whole = (total + 1e-9_f64.copysign(total)).trunc();
     (whole as i32, total - whole)
 }
 

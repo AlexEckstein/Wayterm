@@ -98,6 +98,9 @@ fn small_scroll_steps_add_up_to_notches() {
     };
     let (wheel, touchpad) = (ScrollUnit::Wheel, ScrollUnit::Surface);
     assert_eq!(notches(&[0.125; 8], wheel), [0, 0, 0, 0, 0, 0, 0, 1]);
+    // Ten tenths are a notch, though their floating-point sum falls short.
+    assert_eq!(notches(&[0.1; 10], wheel), [0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(notches(&[-0.1; 10], wheel), [0, 0, 0, 0, 0, 0, 0, 0, 0, -1]);
     assert_eq!(notches(&[1.0, -3.0], wheel), [1, -3], "whole notches");
     // A touchpad reports pixels, 50 to the notch.
     assert_eq!(notches(&[12.5; 5], touchpad), [0, 0, 0, 1, 0]);
