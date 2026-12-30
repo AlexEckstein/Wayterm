@@ -875,7 +875,10 @@ power, VTE 0.84.1, two runs agreeing within 10%:
   the first match on each. `features()` reports URL detection, but no
   match is registered with the widget, so links are not lit or opened.
   There are no OSC 133 prompt marks either, so prompt scrolling and
-  Ctrl+Shift+O select nothing (§Prompt marks and command output).
+  Ctrl+Shift+O select nothing (§Prompt marks and command output). A
+  program that tracks the mouse without mode 1006 (SGR) gets no mouse
+  reports, because the widget never hands the old encoding to Wayterm.
+  With only a non-Latin layout configured, Ctrl chords type the letter.
 - **Ghostty:** no SIXEL (`features()` says so); no local use of a right
   click or the
   horizontal wheel, which only reach a program tracking the mouse; a
