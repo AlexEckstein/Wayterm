@@ -524,6 +524,19 @@ fn ssh_config_include_chain() {
     );
 }
 
+/// `~/` is the home directory, also when more slashes follow it.
+#[test]
+fn ssh_config_include_from_the_home_directory() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("one-slash"), "Host one\n").unwrap();
+    fs::write(home.path().join("two-slashes"), "Host two\n").unwrap();
+    let text = "Include ~/one-slash\nInclude ~//two-slashes\n";
+    let (_, sessions, report) =
+        ssh_config::parse_as(text, None, Some(home.path().to_path_buf()), None);
+    let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["one", "two"], "{:?}", report.warnings);
+}
+
 /// As in glob(7), only a pattern that starts with a dot matches a dot file.
 #[test]
 fn ssh_config_include_glob_skips_dot_files() {

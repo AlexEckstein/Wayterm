@@ -253,7 +253,9 @@ impl Scanner {
     fn resolve_include(&mut self, arg: &str) -> Option<PathBuf> {
         if let Some(rest) = arg.strip_prefix("~/") {
             match &self.home {
-                Some(home) => return Some(home.join(rest)),
+                // `~//x` would otherwise leave `/x`, which `join` takes
+                // instead of `home`.
+                Some(home) => return Some(home.join(rest.trim_start_matches('/'))),
                 None => {
                     self.report
                         .warn(format!("Include {arg}: HOME is not set, skipped"));
