@@ -364,6 +364,19 @@ async fn bell_and_server_clipboard_reach_the_ui() {
 }
 
 #[tokio::test]
+async fn an_empty_server_clipboard_is_not_passed_on() {
+    let (server, mut engine) = engine(MockConfig::default(), None).await;
+    // ServerCutText of length 0, then a Bell to show it has been handled.
+    server.send(vec![3, 0, 0, 0, 0, 0, 0, 0, 2]);
+    let event = wait_event(&mut engine.events, |e| {
+        matches!(e, VncUiEvent::Clipboard(_) | VncUiEvent::Bell)
+    })
+    .await;
+    assert_eq!(event, VncUiEvent::Bell);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn the_engine_keeps_asking_for_updates() {
     // Finding: vnc-rs 0.6.0 requests only the first frame; later frames
     // exist only because the engine sends incremental whole-screen

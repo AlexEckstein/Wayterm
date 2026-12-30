@@ -388,7 +388,8 @@ fn apply_event(pixels: &mut VncPixels, event: VncEvent) -> Applied {
             Applied::Dirty
         }
         VncEvent::Bell => Applied::Ui(VncUiEvent::Bell),
-        VncEvent::Text(text) => Applied::Ui(VncUiEvent::Clipboard(text)),
+        // An empty one would only erase the local clipboard.
+        VncEvent::Text(text) if !text.is_empty() => Applied::Ui(VncUiEvent::Clipboard(text)),
         VncEvent::Error(reason) => Applied::Fatal(reason),
         // JpegImage, SetCursor, SetPixelFormat and future variants
         // (`VncEvent` is non_exhaustive): see the module notes.
