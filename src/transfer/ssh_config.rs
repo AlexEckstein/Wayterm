@@ -17,13 +17,52 @@ use crate::store::model::{AuthMethod, SessionConfig, SshOptions, expand_tilde};
 const MAX_INCLUDE_DEPTH: usize = 5;
 
 pub fn parse(text: &str, base_dir: Option<&Path>) -> Parsed {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    parse_as(text, base_dir, home, local_user())
+}
+
+/// [`parse`] with the home directory and the local user name, which `~/`
+/// and a missing `User` stand for.
+pub(super) fn parse_as(
+    text: &str,
+    base_dir: Option<&Path>,
+    home: Option<PathBuf>,
+    local_user: Option<String>,
+) -> Parsed {
     let mut scanner = Scanner {
         base_dir: base_dir.map(Path::to_path_buf),
-        home: std::env::var_os("HOME").map(PathBuf::from),
+        home,
+        local_user,
         ..Scanner::default()
     };
     scanner.scan(text, Context::Global);
     scanner.finish()
+}
+
+/// The user ssh logs in as when the file names none: the password
+/// database's name for this process's uid.
+fn local_user() -> Option<String> {
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut found = std::ptr::null_mut();
+    let mut buffer: Vec<libc::c_char> = vec![0; 16 * 1024];
+    // SAFETY: the pointers are to live locals, and `buffer.len()` is the
+    // size of `buffer`.
+    let status = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if status != 0 || found.is_null() {
+        return None;
+    }
+    // SAFETY: on success `found` is `entry`, filled in, and its `pw_name`
+    // is a NUL-terminated string in `buffer`; both are still alive.
+    let name = unsafe { std::ffi::CStr::from_ptr((*found).pw_name) };
+    name.to_str().ok().map(str::to_string)
 }
 
 /// Which block the lines being read belong to.
@@ -81,6 +120,7 @@ impl Values {
 struct Scanner {
     base_dir: Option<PathBuf>,
     home: Option<PathBuf>,
+    local_user: Option<String>,
     /// Every `Host` line, in the order read.
     blocks: Vec<Block>,
     /// The mapped option lines of the blocks, in the order read.
@@ -338,11 +378,21 @@ impl Scanner {
             }
         }
 
+        // As ssh does, an alias is its own host and logs in as the local
+        // user unless the file says otherwise. A template has no host, its
+        // `HostName` usually holding %h tokens, and only the user it names.
+        let (host, username) = if template {
+            (None, values.user)
+        } else {
+            (
+                Some(values.host_name.unwrap_or_else(|| name.to_string())),
+                values.user.or_else(|| self.local_user.clone()),
+            )
+        };
         let mut session = SessionConfig {
             name: name.to_string(),
-            // A template's HostName usually holds %h tokens: no host.
-            host: values.host_name.filter(|_| !template),
-            username: values.user,
+            host,
+            username,
             port: values.port,
             key_path: values.identity_file,
             auth_method: (values.identities_only == Some(true)).then_some(AuthMethod::Key),

@@ -19,6 +19,11 @@ fn has_warning(report: &ImportReport, needle: &str) -> bool {
     report.warnings.iter().any(|w| w.text.contains(needle))
 }
 
+/// [`ssh`] for the local user `me`, so that a missing `User` is known.
+fn ssh_as_me(text: &str, base: Option<&Path>) -> Parsed {
+    ssh_config::parse_as(text, base, None, Some("me".to_string()))
+}
+
 // ---- ~/.ssh/config scanner ----
 
 #[test]
@@ -60,11 +65,34 @@ Host bare
     }
     let bare = find(&sessions, "bare");
     assert_eq!(bare.username.as_deref(), Some("first"), "first value wins");
-    assert_eq!(bare.host, None, "host stays empty without HostName");
+    assert_eq!(bare.host.as_deref(), Some("bare"), "the alias is the host");
     assert_eq!(report.templates, 0);
     assert_eq!(report.skipped, 0);
     let others: Vec<_> = report.of_kind(WarningKind::Other).collect();
     assert!(others.is_empty(), "{others:?}");
+}
+
+/// Without `HostName` the alias is the host, and without `User` the login is
+/// this process's user, as ssh takes them. A template gets neither.
+#[test]
+fn ssh_config_defaults_to_the_alias_and_the_local_user() {
+    let id = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .unwrap();
+    let me = String::from_utf8(id.stdout).unwrap();
+    let text = "Host example.com\n  Port 2222\nHost *.corp\n  Port 23\n";
+    let (_, sessions, _) = ssh(text, None);
+    let session = find(&sessions, "example.com");
+    assert_eq!(session.username.as_deref(), Some(me.trim()));
+    assert_eq!(session.host.as_deref(), Some("example.com"));
+    let template = find(&sessions, "*.corp");
+    assert_eq!((&template.host, &template.username), (&None, &None));
+
+    let text = "Host named\n  User them\nHost unnamed\n";
+    let (_, sessions, _) = ssh_as_me(text, None);
+    assert_eq!(find(&sessions, "named").username.as_deref(), Some("them"));
+    assert_eq!(find(&sessions, "unnamed").username.as_deref(), Some("me"));
 }
 
 /// `IdentityFile` brings the key method with its path, unless the path
@@ -337,8 +365,8 @@ Host b
 
 #[test]
 fn ssh_config_global_options_are_reported() {
-    let (_, sessions, report) = ssh("User everyone\nHost a\n", None);
-    assert_eq!(find(&sessions, "a").username, None);
+    let (_, sessions, report) = ssh_as_me("User everyone\nHost a\n", None);
+    assert_eq!(find(&sessions, "a").username.as_deref(), Some("me"));
     assert!(has_warning(&report, "outside any Host block"));
 }
 
@@ -387,7 +415,7 @@ fn ssh_config_include_inside_host_applies_to_that_host() {
         "User shared\nHost other\n  User o\n",
     )
     .unwrap();
-    let (_, sessions, _) = ssh("Host a\n  Include common\n  Port 7\n", Some(dir.path()));
+    let (_, sessions, _) = ssh_as_me("Host a\n  Include common\n  Port 7\n", Some(dir.path()));
     let a = find(&sessions, "a");
     assert_eq!(a.username.as_deref(), Some("shared"));
     assert_eq!(
@@ -397,7 +425,7 @@ fn ssh_config_include_inside_host_applies_to_that_host() {
     );
     // The included file's own `Host` line counts only inside `Host a`, so
     // ssh gives `other` nothing from it.
-    assert_eq!(find(&sessions, "other").username, None);
+    assert_eq!(find(&sessions, "other").username.as_deref(), Some("me"));
 }
 
 #[test]

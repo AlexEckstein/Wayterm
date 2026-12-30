@@ -97,6 +97,9 @@ source, though only the JSON reader sets more than a key path:
 - `Match` blocks and options outside any `Host` are skipped and counted
   in the report;
 - like OpenSSH, the first value obtained for an alias wins;
+- without `HostName` an alias is its own host, and without `User` it gets
+  the local user name, both as `ssh` would take them; a template gets
+  neither;
 - `Include` is followed where it appears: relative paths resolve against
   the chosen file's directory (else `~/.ssh`), `~/` is expanded, globs
   match files, at most 5 levels deep and cycle-safe; non-regular files
