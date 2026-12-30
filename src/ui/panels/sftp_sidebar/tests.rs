@@ -5,6 +5,8 @@
 //! command queue and the whole [`SftpView`] state machine. The GTK layer only
 //! renders a view, so none of it needs a display.
 
+use std::path::PathBuf;
+
 use super::*;
 use crate::sftp::{DirEntry, StartDir};
 
@@ -110,6 +112,23 @@ fn stamp(len: u64) -> FileStamp {
         modified: None,
         len,
     }
+}
+
+#[test]
+fn copies_of_opened_files_never_land_under_the_current_directory() {
+    let root = |cache: Option<&str>, home: Option<&str>| {
+        edit_root_from(cache.map(Into::into), home.map(Into::into))
+    };
+    let cached = Some(PathBuf::from("/c/wayterm/sftp-edit"));
+    let at_home = Some(PathBuf::from("/h/.cache/wayterm/sftp-edit"));
+    assert_eq!(root(Some("/c"), Some("/h")), cached);
+    assert_eq!(root(None, Some("/h")), at_home);
+    // An empty or relative value counts as unset.
+    assert_eq!(root(Some(""), Some("/h")), at_home);
+    assert_eq!(root(Some("cache"), Some("/h")), at_home);
+    assert_eq!(root(None, Some("")), None);
+    assert_eq!(root(None, Some("home")), None);
+    assert_eq!(root(Some(""), None), None);
 }
 
 #[test]

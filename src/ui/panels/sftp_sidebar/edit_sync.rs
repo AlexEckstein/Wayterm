@@ -2,6 +2,7 @@
 //! §Opening files): where its local copy lives, and which of its versions
 //! the server has.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -10,9 +11,17 @@ use std::time::SystemTime;
 /// without a cache directory of the user's own: a shared temporary
 /// directory is no place for a remote file's contents.
 pub fn edit_root() -> Option<PathBuf> {
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
+    edit_root_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+}
+
+/// [`edit_root`] from the two variables. An empty or relative value counts
+/// as unset, as the XDG Base Directory Specification says: it would put
+/// the copies under whatever directory Wayterm was started in.
+pub fn edit_root_from(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |value: OsString| Some(PathBuf::from(value)).filter(|dir| dir.is_absolute());
+    let cache = xdg_cache_home
+        .and_then(absolute)
+        .or_else(|| Some(home.and_then(absolute)?.join(".cache")))?;
     Some(cache.join("wayterm").join("sftp-edit"))
 }
 
