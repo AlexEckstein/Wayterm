@@ -476,21 +476,18 @@ const MAPPED_KEYS: [&str; 8] = [
     "proxyjump",
 ];
 
-/// Physical lines with backslash continuations joined.
+/// Physical lines with backslash continuations joined. A backslash at the
+/// end of a comment belongs to the comment and continues nothing.
 fn logical_lines(text: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut pending = String::new();
     for raw in text.lines() {
-        let line = raw.trim_end();
-        match line.strip_suffix('\\') {
-            Some(head) => {
-                pending.push_str(head);
-                pending.push(' ');
-            }
-            None => {
-                pending.push_str(line);
-                lines.push(std::mem::take(&mut pending));
-            }
+        pending.push_str(raw.trim_end());
+        if pending.ends_with('\\') && !split_args(&pending).1 {
+            pending.pop();
+            pending.push(' ');
+        } else {
+            lines.push(std::mem::take(&mut pending));
         }
     }
     if !pending.is_empty() {
@@ -512,15 +509,17 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
     let (key, rest) = line.split_at(key_end);
     let rest = rest.trim_start();
     let rest = rest.strip_prefix('=').unwrap_or(rest);
-    Some((key.to_ascii_lowercase(), split_args(rest)))
+    Some((key.to_ascii_lowercase(), split_args(rest).0))
 }
 
-/// Whitespace-separated arguments; `"…"` or `'…'` quote spaces; a `#`
-/// outside quotes that starts a word starts a comment.
-fn split_args(text: &str) -> Vec<String> {
+/// Whitespace-separated arguments, and whether a comment ends them. `"…"`
+/// or `'…'` quote spaces; a `#` outside quotes that starts a word starts a
+/// comment.
+fn split_args(text: &str) -> (Vec<String>, bool) {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut in_arg = false;
+    let mut comment = false;
     let mut quote: Option<char> = None;
     for c in text.chars() {
         match quote {
@@ -530,7 +529,10 @@ fn split_args(text: &str) -> Vec<String> {
                 quote = Some(c);
                 in_arg = true;
             }
-            None if c == '#' && !in_arg => break,
+            None if c == '#' && !in_arg => {
+                comment = true;
+                break;
+            }
             None if c.is_whitespace() => {
                 if in_arg {
                     args.push(std::mem::take(&mut current));
@@ -546,7 +548,7 @@ fn split_args(text: &str) -> Vec<String> {
     if in_arg {
         args.push(current);
     }
-    args
+    (args, comment)
 }
 
 /// Seconds in an ssh_config(5) time: numbers, each with an optional unit
@@ -689,6 +691,10 @@ mod tests {
         assert_eq!(
             logical_lines("Host a \\\n  b\nUser x\n"),
             vec!["Host a    b".to_string(), "User x".to_string()]
+        );
+        assert_eq!(
+            logical_lines("# a \\\nb\nUser x # c \\\nd\nUser \"#\" \\\ne\n"),
+            ["# a \\", "b", "User x # c \\", "d", "User \"#\"  e"]
         );
     }
 

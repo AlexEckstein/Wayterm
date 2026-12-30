@@ -116,7 +116,9 @@ source, though only the JSON reader sets more than a key path:
   `ProxyJump` (the jump host, resolved to another imported alias). A
   `Port`, `IdentitiesOnly`, `ServerAliveInterval` or `Compression` value
   that cannot be read is a warning. Key files are never read;
-- `#` starts a comment at the start of a word, not inside one.
+- `#` starts a comment at the start of a word, not inside one. A line
+  ending in `\` is joined with the next, which `ssh` itself does not do,
+  unless it ends in a comment.
 
 ### Remmina
 

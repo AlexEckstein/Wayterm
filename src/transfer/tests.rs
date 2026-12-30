@@ -175,6 +175,22 @@ fn ssh_config_continuation_line() {
     assert_eq!(find(&sessions, "two").username.as_deref(), Some("u"));
 }
 
+/// A comment ends with its line, a backslash at its end included.
+#[test]
+fn ssh_config_comment_ending_in_a_backslash_ends_there() {
+    let text = "\
+# keys in C:\\ssh\\
+Host prod
+  HostName p
+  User ops # not C:\\ssh\\
+Host last
+  HostName l
+";
+    let (_, sessions, _) = ssh(text, None);
+    assert_eq!(find(&sessions, "last").host.as_deref(), Some("l"));
+    assert_eq!(find(&sessions, "prod").host.as_deref(), Some("p"));
+}
+
 #[test]
 fn ssh_config_wildcards_become_templates_and_negations_skip() {
     let text = "\
