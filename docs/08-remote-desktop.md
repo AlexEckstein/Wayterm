@@ -284,8 +284,10 @@ re-verify before a version bump):
   reached over a VPN or by a name that only resolves to this machine.
   `vnc_options.quality` and `vnc_color_depth` are stored but not applied
   (the crate has no quality knob; the client always requests BGRA32).
-  Clipboard is receive-only (server → Wayterm). The remote cursor shape is
-  not drawn. Bell only rings GTK's error bell. Non-ASCII passwords do not
+  Clipboard is receive-only (server → Wayterm). Its text is read as UTF-8
+  (by vnc-rs, which keeps no bytes to read again), although RFC 6143 §7.6.4
+  says Latin-1: from a server that follows the protocol, characters outside
+  ASCII arrive as U+FFFD. The remote cursor shape is not drawn. Bell only rings GTK's error bell. Non-ASCII passwords do not
   authenticate (the crate uses the first 8 UTF-8 bytes as the DES key).
   vnc-rs builds in size limits with no setting for them: a desktop over
   8192 pixels a side or 8,294,400 in all (3840×2160) cannot be shown, so

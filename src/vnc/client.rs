@@ -234,7 +234,8 @@ pub enum VncUiEvent {
     /// Desktop dimensions (initial size, or a mid-session resize).
     Resolved(u16, u16),
     Bell,
-    /// Server clipboard text (Latin-1 per RFC 6143 §7.6.4).
+    /// Server clipboard text as the crate decodes it: UTF-8, with U+FFFD for
+    /// what is not, though RFC 6143 §7.6.4 says Latin-1.
     Clipboard(String),
     /// The engine stopped: error text, "server closed" or [`CANCELLED`].
     /// Always the last event.
