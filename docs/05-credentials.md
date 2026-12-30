@@ -42,8 +42,9 @@ that reason). An SSH password, passphrase or typed answer is wiped from
 Wayterm's own memory as soon as it is no longer needed; what libraries keep
 is under §Limitations. A jump host's chain is its own session's. When the
 keyring cannot be reached, the prompt's instructions line reads "Keyring
-unavailable — prompting for credentials.", so a prompt that used to be
-answered silently is explained.
+unavailable — prompting for credentials.", and when it stays locked
+(§Keyring), "Keyring locked — prompting for credentials.", so a prompt that
+used to be answered silently is explained.
 
 Every protocol uses the same chain, with a secret type per need:
 
@@ -86,6 +87,13 @@ secret is saved, follow the same rules; the latter reads attributes only,
 never the secret. Storing replaces the session's entry of that type, also
 one stored before the session was renamed. An unreachable keyring is a
 miss, and the next source answers.
+
+A locked keyring may answer a search with nothing rather than an error, so a
+connect asks whether it is locked before it searches, and if it is, unlocks
+it: the keyring shows its own prompt. A connect asks once, for its jump host
+and itself together. A refused or dismissed unlock is a miss. Of the
+lookups, only a connect's unlock: the session dialog's saved marks and the
+key setup's passphrase lookups do not ask.
 
 ### Bitwarden
 
@@ -219,14 +227,14 @@ A key made by the key setup (doc 04 §Key setup) is encrypted with one of:
   user picks it.
 
 The passphrase is saved before the key file is written, and then looked up
-the way a connect will, the prompt aside. The setup goes on only when that
-finds the same passphrase, or nothing if it was not to be saved: no key
-reaches a server that the session could not unlock, whether for a failed
-save or because another source answers first. When the setup ends before the
-key file is written, the session's own entry is put back as it was
-(`KeyringSource::undo_store`); another tool's item is never touched. If that
-fails and the earlier passphrase is lost, the reason the dialog gives says
-so; when the window was closed meanwhile, only the log does.
+the way a connect will, the prompt and the unlock aside. The setup goes on
+only when that finds the same passphrase, or nothing if it was not to be
+saved: no key reaches a server that the session could not unlock, whether
+for a failed save or because another source answers first. When the setup
+ends before the key file is written, the session's own entry is put back as
+it was (`KeyringSource::undo_store`); another tool's item is never touched.
+If that fails and the earlier passphrase is lost, the reason the dialog
+gives says so; when the window was closed meanwhile, only the log does.
 
 A key that another session already uses comes with a passphrase saved under
 that session's id. The setup copies it to this session's entry without
@@ -263,6 +271,12 @@ one entry. The Bitwarden source keys on the session name instead.
   add one.
 - While the keyring is unlocked, anyone at the desktop can change or forget
   an entry in Settings, though not read it.
+- A locked keyring does not say what it holds, so a connect that needs a
+  secret asks to unlock it even when nothing is stored for the session.
+  Every attempt is a connect of its own and asks again, a reconnect
+  included.
+- Where no unlock is asked for (§Keyring), a keyring that hides its items
+  while locked reads as holding nothing.
 - Bitwarden is read-only and matches one exact item name, so sessions
   that share a name resolve the same item, whatever host each points at.
   Two items with that name are a miss, not a choice.

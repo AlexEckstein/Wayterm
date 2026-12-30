@@ -16,6 +16,7 @@ use super::credentials::credential_manager_with;
 use crate::store::SessionStore;
 use crate::store::model::{HostKeyPolicy, SessionConfig, SessionHostKey};
 use crate::transport::connection::SshConnection;
+use crate::transport::credentials::UnlockOnce;
 use crate::transport::hostkey::{HostKeyVerifier, SessionKeySet};
 use crate::transport::jump;
 use crate::transport::supervisor::{ConnectionSupervisor, HopAuth, Keepalive};
@@ -31,11 +32,14 @@ pub(crate) struct Hop {
     /// joins.
     pub(crate) keys: SessionKeySet,
     credentials: CredentialSettings,
+    /// The dial's one request to unlock the keyring, the same for each hop.
+    unlock: UnlockOnce,
 }
 
 impl Hop {
-    fn new(session: &SessionConfig, store: Option<&SessionStore>) -> Self {
+    fn new(session: &SessionConfig, store: Option<&SessionStore>, unlock: UnlockOnce) -> Self {
         Self {
+            unlock,
             policy: session.host_key_policy.clone().unwrap_or_else(|| {
                 store.map_or(HostKeyPolicy::Strict, SessionStore::host_key_policy)
             }),
@@ -58,7 +62,12 @@ impl Hop {
                 .with_session_keys(self.keys.clone());
         HopAuth {
             method: jump::hop_auth_method(session),
-            creds: credential_manager_with(session.id, &session.name, &self.credentials),
+            creds: credential_manager_with(
+                session.id,
+                &session.name,
+                &self.credentials,
+                &self.unlock,
+            ),
             verifier,
             responder: Some(auth::challenge_responder(
                 session.name.clone(),
@@ -89,15 +98,17 @@ impl Dial {
         session: &SessionConfig,
         store: Option<&SessionStore>,
     ) -> Result<Self, String> {
+        let unlock = UnlockOnce::default();
         let jump = match jump_id(session) {
             None => None,
             Some(id) => {
                 let store = store.ok_or("Jump session lookup unavailable.")?;
-                Some(Hop::new(&resolve_jump_session(store, id)?, Some(store)))
+                let hop = resolve_jump_session(store, id)?;
+                Some(Hop::new(&hop, Some(store), unlock.clone()))
             }
         };
         Ok(Self {
-            target: Hop::new(session, store),
+            target: Hop::new(session, store, unlock),
             jump,
         })
     }

@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::keyring::{
@@ -117,6 +118,10 @@ pub(crate) struct FakeKeyring {
     writes_refused: Mutex<Option<&'static str>>,
     /// Runs once, after the next `find` has its answer.
     after_find: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The collection is locked: a search of it finds nothing.
+    collection_locked: AtomicBool,
+    /// How often the user was asked to unlock.
+    unlock_requests: AtomicUsize,
 }
 
 impl FakeKeyring {
@@ -139,6 +144,27 @@ impl FakeKeyring {
             forgetful: true,
             ..Self::default()
         }
+    }
+
+    /// A locked keyring whose unlock prompt fails with `reason`.
+    pub(crate) fn stays_locked(reason: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            locked: Some(reason),
+            collection_locked: AtomicBool::new(true),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn lock_collection(&self) {
+        self.collection_locked.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn unlock_requests(&self) -> usize {
+        self.unlock_requests.load(Ordering::SeqCst)
+    }
+
+    fn shut(&self) -> bool {
+        self.collection_locked.load(Ordering::SeqCst)
     }
 
     pub(crate) fn after_next_find(&self, run: impl FnOnce() + Send + 'static) {
@@ -195,6 +221,7 @@ impl KeyringBackend for FakeKeyring {
             .lock()
             .unwrap()
             .iter()
+            .filter(|_| !self.shut())
             .find(|(_, item, _)| matches(item, attributes) && serves(item, session_id))
             .map(|(_, _, secret)| Zeroizing::new(secret.clone()));
         let hook = self.after_find.lock().unwrap().take();
@@ -207,9 +234,10 @@ impl KeyringBackend for FakeKeyring {
     fn exists(&self, attributes: &Attributes, session_id: &str) -> Result<bool, String> {
         self.check()?;
         let items = self.items.lock().unwrap();
-        Ok(items
-            .iter()
-            .any(|(_, item, _)| matches(item, attributes) && serves(item, session_id)))
+        Ok(!self.shut()
+            && items
+                .iter()
+                .any(|(_, item, _)| matches(item, attributes) && serves(item, session_id)))
     }
 
     fn list(&self, attributes: &Attributes) -> Result<Vec<Attributes>, String> {
@@ -217,14 +245,24 @@ impl KeyringBackend for FakeKeyring {
         let items = self.items.lock().unwrap();
         Ok(items
             .iter()
-            .filter(|(_, item, _)| matches(item, attributes))
+            .filter(|(_, item, _)| !self.shut() && matches(item, attributes))
             .map(|(_, item, _)| item.clone())
             .collect())
     }
 
+    fn is_locked(&self) -> Result<bool, String> {
+        self.check()?;
+        Ok(self.shut())
+    }
+
     fn unlock(&self) -> Result<(), String> {
         self.check()?;
-        self.locked.map_or(Ok(()), |reason| Err(reason.to_string()))
+        self.unlock_requests.fetch_add(1, Ordering::SeqCst);
+        if let Some(reason) = self.locked {
+            return Err(reason.to_string());
+        }
+        self.collection_locked.store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     fn set_secret(&self, attributes: &Attributes, secret: &[u8]) -> Result<usize, String> {
@@ -901,6 +939,42 @@ fn an_entry_that_is_gone_is_reported_and_not_brought_back() {
     let forgotten = saved(&fake).forget(&entry);
     assert!(matches!(forgotten, Err(CredentialError::Missing)));
     assert_eq!(fake.len(), 0);
+}
+
+/// A search of a locked collection finds nothing and reports nothing.
+#[test]
+fn a_connect_unlocks_a_locked_keyring_before_searching_it() {
+    let fake = Arc::new(FakeKeyring::default());
+    fake.seed(&NAME_ONLY_PASSWORD, b"stored");
+    fake.lock_collection();
+
+    // Only a connect may put a dialog in front of the user.
+    assert!(keyring(&fake).lookup("42", "password").is_none());
+    assert_eq!(fake.unlock_requests(), 0);
+
+    for _ in 0..2 {
+        let source = keyring(&fake).unlocking(UnlockOnce::default());
+        let found = source.lookup("42", "password").expect("unlocked");
+        assert_eq!(&*found, b"stored");
+        assert_eq!(source.trouble(), None);
+        assert_eq!(fake.unlock_requests(), 1);
+    }
+}
+
+#[test]
+fn a_refused_unlock_is_a_miss_and_is_asked_once_per_connect() {
+    let fake = FakeKeyring::stays_locked("prompt dismissed");
+    fake.seed(&NAME_ONLY_PASSWORD, b"stored");
+    let once = UnlockOnce::default();
+    let jump = keyring_for(&fake, "7", "bastion").unlocking(once.clone());
+    let target = keyring(&fake).unlocking(once);
+
+    assert!(jump.lookup("7", "password").is_none());
+    assert!(target.lookup("42", "password").is_none());
+    assert!(target.lookup("42", "key_passphrase").is_none());
+
+    assert_eq!(fake.unlock_requests(), 1);
+    assert_eq!(target.trouble(), Some(KeyringTrouble::Locked));
 }
 
 #[test]
