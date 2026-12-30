@@ -101,6 +101,14 @@ impl Shared {
     fn input(&self, data: Vec<u8>) {
         if !data.is_empty() {
             self.engine.scroll(Scroll::Bottom);
+            self.report(data);
+        }
+    }
+
+    /// Bytes for the remote side that nobody typed, such as mouse and
+    /// focus reports: the viewport stays where it is.
+    fn report(&self, data: Vec<u8>) {
+        if !data.is_empty() {
             for watch in each(&self.watchers.input) {
                 watch(&data);
             }

@@ -359,7 +359,7 @@ impl GhosttyView {
     pub(super) fn focus_changed(&self, gained: bool) {
         self.im_focus(gained);
         if let Some(shared) = self.shared() {
-            shared.input(shared.engine.encode_focus(gained));
+            shared.report(shared.engine.encode_focus(gained));
         }
         self.imp().focused.set(gained);
         self.stop_blink();
@@ -434,7 +434,7 @@ impl GhosttyView {
         // One report per chunk, as VTE sends them: the macro recorder
         // skips reports chunk by chunk (doc 12).
         for _ in 0..count {
-            shared.input(report.clone());
+            shared.report(report.clone());
         }
     }
 
@@ -472,7 +472,7 @@ impl GhosttyView {
     ) {
         self.imp().motion_cell.set(Some(self.cell_at(at.0, at.1)));
         let event = self.mouse_event(action, button, state, at);
-        shared.input(shared.engine.encode_mouse(&event));
+        shared.report(shared.engine.encode_mouse(&event));
         self.queue_draw();
     }
 
@@ -487,7 +487,7 @@ impl GhosttyView {
         let cell = Some(self.cell_at(at.0, at.1));
         if self.imp().motion_cell.replace(cell) != cell {
             let event = self.mouse_event(ffi::MOUSE_MOTION, button, state, at);
-            shared.input(shared.engine.encode_mouse(&event));
+            shared.report(shared.engine.encode_mouse(&event));
         }
     }
 

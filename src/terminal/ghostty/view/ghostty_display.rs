@@ -112,6 +112,7 @@ fn view_draws_sizes_and_types() {
         TerminalEvent::DataOut(b"ls\r".to_vec())
     );
     mouse_routing(&backend, &view, &mut rx);
+    reports_leave_the_viewport(&backend, &view, &mut rx);
     other_buttons(&backend, &view, &mut rx);
     sideways_wheel(&backend, &view, &mut rx);
     glyphs_on_the_grid(&backend, &view);
@@ -238,6 +239,52 @@ fn mouse_routing(
     let reports = chunks();
     assert_eq!(reports.concat(), b"\x1b[O\x1b[I");
     assert!(reports.iter().all(|r| is_pointer_or_focus_report(r)));
+}
+
+/// Mouse and focus reports are not typing: a viewport scrolled back stays
+/// where it is, and the next key brings it to the cursor.
+fn reports_leave_the_viewport(
+    backend: &GhosttyBackend,
+    view: &GhosttyView,
+    rx: &mut mpsc::Receiver<TerminalEvent>,
+) {
+    let mut chunks = || {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|e| matches!(e, TerminalEvent::DataOut(_)))
+            .count()
+    };
+    let none = gdk::ModifierType::empty();
+    let (cell_w, cell_h) = view.cell_size();
+    let at = |col: i32, row: i32| (f64::from(col * cell_w), f64::from(row * cell_h));
+    let top_row = || {
+        let mut frame = Frame::default();
+        assert!(view.shared().unwrap().engine.snapshot(&mut frame));
+        frame.row_text(0).trim_end().to_string()
+    };
+    backend.reset();
+    for line in 0..200 {
+        backend.write(format!("line {line}\r\n").as_bytes());
+    }
+    backend.write(b"\x1b[?1004h\x1b[?1003h\x1b[?1006h");
+    chunks();
+    view.shared().unwrap().engine.scroll(Scroll::Top);
+
+    view.focus_changed(false);
+    view.focus_changed(true);
+    assert_eq!((chunks(), top_row().as_str()), (2, "line 0"), "focus");
+    view.press(none, 5000, at(1, 1));
+    view.drag_to(none, at(3, 1));
+    view.release(none, at(3, 1));
+    assert_eq!((chunks(), top_row().as_str()), (3, "line 0"), "buttons");
+    view.hover(none, at(5, 2));
+    assert_eq!((chunks(), top_row().as_str()), (1, "line 0"), "motion");
+    view.wheel(-1.0, gdk::ScrollUnit::Wheel, none);
+    assert_eq!((chunks(), top_row().as_str()), (3, "line 0"), "wheel");
+
+    assert!(view.key(gdk::Key::a, 0, none));
+    assert_ne!(top_row(), "line 0", "typing returns to the cursor");
+    backend.write(b"\x1b[?1004l\x1b[?1003l\x1b[?1006l");
+    chunks();
 }
 
 /// The middle and right buttons reach a tracking program as the

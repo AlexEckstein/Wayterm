@@ -487,7 +487,9 @@ says so (§Backend selection).
   sends one report or key per row. The horizontal wheel counts columns
   the same way, on its own carry and by cell width, one report per
   column. With mode 1004 set, keyboard focus
-  entering and leaving the widget sends `CSI I` and `CSI O`.
+  entering and leaving the widget sends `CSI I` and `CSI O`. Keys, pastes
+  and composing bring a scrolled-back viewport to the cursor; mouse and
+  focus reports leave it where it is.
 - **Input methods.** IBus, Fcitx, dead keys and Compose reach the view
   through a `GtkIMMulticontext` (`view/im.rs`), which sees every press
   and release after the hotkey engine's capture phase (doc 11) and before
