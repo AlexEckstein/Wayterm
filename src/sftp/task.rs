@@ -8,6 +8,7 @@ use russh_sftp::client::{Config, SftpSession};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendError;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::sftp::commands::{DirEntry, Progress, SftpCommand};
@@ -22,6 +23,8 @@ const REQUEST_TIMEOUT_SECS: u64 = 120;
 /// Reads in flight for one file. At OpenSSH's 255 KiB a read they fill the
 /// SSH channel's window, so more would only wait longer.
 const CONCURRENT_READS: usize = 8;
+/// STATs in flight while a listing's links are followed.
+const LINK_STATS: usize = 32;
 
 /// Handle to one SFTP task; clones share it. When the last clone drops,
 /// or on [`shutdown`](Self::shutdown), the task cancels its transfers and
@@ -252,14 +255,42 @@ async fn dispatch(
     }
 }
 
-/// List `path`: directories first, then case-insensitive by name.
-async fn list_dir(sftp: &SftpSession, path: &str) -> Result<Vec<DirEntry>, String> {
-    let entries = sftp.read_dir(path).await.map_err(text)?;
+/// List `path`: directories first, then case-insensitive by name. A link
+/// shows as what it points to, so a linked directory opens; one that cannot
+/// be followed shows as itself.
+async fn list_dir(sftp: &Arc<SftpSession>, path: &str) -> Result<Vec<DirEntry>, String> {
+    let mut entries = Vec::new();
+    let mut links = Vec::new();
+    for entry in sftp.read_dir(path).await.map_err(text)? {
+        let attrs = entry.metadata();
+        if attrs.is_symlink() {
+            links.push((entries.len(), entry.path()));
+        }
+        entries.push((entry.file_name(), attrs));
+    }
+
+    // A listing reports a link itself. STAT follows it at a round trip
+    // each, so several run at once.
+    let mut links = links.into_iter();
+    let mut stats = JoinSet::new();
+    loop {
+        for (index, link) in links.by_ref().take(LINK_STATS - stats.len()) {
+            let sftp = Arc::clone(sftp);
+            stats.spawn(async move { (index, sftp.metadata(link).await) });
+        }
+        let Some(done) = stats.join_next().await else {
+            break;
+        };
+        if let Ok((index, Ok(target))) = done {
+            entries[index].1 = target;
+        }
+    }
+
     let mut result: Vec<DirEntry> = entries
-        .map(|entry| {
-            let attrs = entry.metadata();
+        .into_iter()
+        .map(|(name, attrs)| {
             DirEntry::new(
-                entry.file_name(),
+                name,
                 attrs.size.unwrap_or(0),
                 attrs.mtime,
                 attrs.permissions,

@@ -62,7 +62,10 @@ asks for confirmation.
 ## Listing
 
 Directories first, then files, case-insensitive; a `..` row except at `/`.
-Four columns:
+A symbolic link shows as what it points to, so a linked directory opens,
+and one that cannot be followed shows as itself; Delete removes the link,
+never what it points to. An SFTP server lists the link itself, so each
+one costs a `STAT`, 32 at a time. Four columns:
 
 | Column | Shows |
 |---|---|

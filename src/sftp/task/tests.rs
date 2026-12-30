@@ -4,10 +4,12 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use russh_sftp::protocol::{
-    Attrs, Data, FileAttributes, Handle, OpenFlags, SftpHandle, SftpString, Status, StatusCode,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString, Status,
+    StatusCode,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use super::*;
 
@@ -435,4 +437,171 @@ async fn a_slow_transfer_that_keeps_moving_completes() {
     std::fs::write(&source, vec![7; 1 << 20]).unwrap();
     let done = upload_file(&sftp, &source.to_string_lossy(), "/remote", &progress).await;
     assert_eq!(done, Ok(1 << 20), "upload");
+}
+
+/// A server with two directories. `/dir` holds a file, a directory, a link
+/// to each and a link to nothing; `/many` holds `MANY` links to a
+/// directory. A listing reports a link as a link, as OpenSSH's does.
+#[derive(Default)]
+struct LinkServer {
+    path: String,
+    listed: bool,
+}
+
+const MANY: usize = 100;
+
+/// A day after the epoch for what links point to; the epoch for the rest.
+fn attrs(mode: u32, size: u64, mtime: u32) -> FileAttributes {
+    FileAttributes {
+        size: Some(size),
+        permissions: Some(mode),
+        mtime: Some(mtime),
+        ..FileAttributes::default()
+    }
+}
+
+impl russh_sftp::server::Handler for LinkServer {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+
+    async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, StatusCode> {
+        (self.path, self.listed) = (path, false);
+        Ok(Handle {
+            id,
+            handle: "dir".into(),
+        })
+    }
+
+    async fn readdir(&mut self, id: u32, _: SftpHandle) -> Result<Name, StatusCode> {
+        if std::mem::replace(&mut self.listed, true) {
+            return Err(StatusCode::Eof);
+        }
+        let link = |name: String| File::new(name, attrs(0o120_777, 3, 0));
+        let files = if self.path == "/many" {
+            (0..MANY).map(|n| link(format!("{n}"))).collect()
+        } else {
+            vec![
+                File::new("plain", attrs(0o100_640, 5, 0)),
+                File::new("real", attrs(0o040_755, 4096, 0)),
+                link("to-dir".into()),
+                link("to-file".into()),
+                link("dangling".into()),
+            ]
+        };
+        Ok(Name { id, files })
+    }
+
+    async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+        Ok(ok_status(id))
+    }
+
+    async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
+        let attrs = match path.as_str() {
+            "/dir/to-dir" => attrs(0o040_700, 4096, 86_400),
+            "/dir/to-file" => attrs(0o100_600, 9, 86_400),
+            _ if path.starts_with("/many/") => attrs(0o040_700, 4096, 86_400),
+            _ => return Err(StatusCode::NoSuchFile),
+        };
+        Ok(Attrs { id, attrs })
+    }
+}
+
+#[tokio::test]
+async fn a_link_is_listed_as_what_it_points_to() {
+    let sftp = Arc::new(serve(LinkServer::default()).await);
+    let entries = list_dir(&sftp, "/dir").await.expect("a listing");
+    let shown: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            let day = &entry.modified[..10];
+            let permissions = entry.permissions.as_str();
+            (
+                entry.name.as_str(),
+                entry.is_dir,
+                entry.size,
+                permissions,
+                day,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("real", true, 4096, "rwxr-xr-x", "1970-01-01"),
+            ("to-dir", true, 4096, "rwx------", "1970-01-02"),
+            ("dangling", false, 3, "rwxrwxrwx", "1970-01-01"),
+            ("plain", false, 5, "rw-r-----", "1970-01-01"),
+            ("to-file", false, 9, "rw-------", "1970-01-02"),
+        ]
+    );
+}
+
+/// Passes SFTP packets on in their order, each `late` after it came, and
+/// tells `seen` the type of each.
+async fn relay(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin + Send + 'static,
+    late: Duration,
+    seen: impl Fn(u8),
+) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    tokio::spawn(async move {
+        while let Some((due, packet)) = rx.recv().await {
+            tokio::time::sleep_until(due).await;
+            if to.write_all(&packet).await.is_err() {
+                break;
+            }
+        }
+    });
+    while let Ok(length) = from.read_u32().await {
+        let mut packet = length.to_be_bytes().to_vec();
+        packet.resize(4 + length as usize, 0);
+        if from.read_exact(&mut packet[4..]).await.is_err() {
+            break;
+        }
+        seen(packet[4]);
+        let _ = tx.send((Instant::now() + late, packet));
+    }
+}
+
+/// One at a time would take a round trip for each link, and all at once
+/// puts no limit on what one listing asks of the server.
+#[tokio::test(start_paused = true)]
+async fn links_are_followed_a_bounded_number_at_a_time() {
+    const STAT: u8 = 17;
+    const ATTRS: u8 = 105;
+    let (ours, near) = tokio::io::duplex(64 * 1024);
+    let (far, theirs) = tokio::io::duplex(64 * 1024);
+    russh_sftp::server::run(theirs, LinkServer::default()).await;
+
+    let unanswered = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let (near_read, near_write) = tokio::io::split(near);
+    let (far_read, far_write) = tokio::io::split(far);
+    let (sent, answered) = (Arc::clone(&unanswered), Arc::clone(&unanswered));
+    let peak = Arc::clone(&most);
+    tokio::spawn(relay(
+        near_read,
+        far_write,
+        Duration::from_secs(1),
+        move |kind| {
+            if kind == STAT {
+                peak.fetch_max(sent.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            }
+        },
+    ));
+    tokio::spawn(relay(far_read, near_write, Duration::ZERO, move |kind| {
+        if kind == ATTRS {
+            answered.fetch_sub(1, Ordering::SeqCst);
+        }
+    }));
+
+    let sftp = Arc::new(new_session(ours).await.expect("a session"));
+    let entries = list_dir(&sftp, "/many").await.expect("a listing");
+    assert_eq!(entries.len(), MANY);
+    assert!(entries.iter().all(|entry| entry.is_dir));
+    assert_eq!(most.load(Ordering::SeqCst), LINK_STATS);
 }
