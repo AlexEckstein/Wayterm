@@ -122,6 +122,8 @@ pub(crate) struct FakeKeyring {
     collection_locked: AtomicBool,
     /// How often the user was asked to unlock.
     unlock_requests: AtomicUsize,
+    /// How many calls reached the keyring.
+    calls: AtomicUsize,
 }
 
 impl FakeKeyring {
@@ -163,6 +165,10 @@ impl FakeKeyring {
         self.unlock_requests.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
     fn shut(&self) -> bool {
         self.collection_locked.load(Ordering::SeqCst)
     }
@@ -190,6 +196,7 @@ impl FakeKeyring {
     }
 
     fn check(&self) -> Result<(), String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.broken.map_or(Ok(()), |reason| Err(reason.to_string()))
     }
 

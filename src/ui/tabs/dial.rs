@@ -53,8 +53,7 @@ impl Hop {
     /// credential chain, a prompt-backed host-key check under its own
     /// policy — else the global one, or strict when there is no store to
     /// read that from — trusting its own host keys, the challenge dialog,
-    /// and its stored keepalives and compression choice. Asks the keyring
-    /// whether it is there.
+    /// and its stored keepalives and compression choice.
     pub(crate) fn auth(&self) -> HopAuth {
         let session = &self.session;
         let verifier =

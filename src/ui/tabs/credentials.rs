@@ -7,8 +7,8 @@ use zeroize::Zeroizing;
 use crate::store::SessionStore;
 use crate::transport::auth::Identities;
 use crate::transport::credentials::{
-    CredentialManager, KeyringSource, KeyringTrouble, UnlockOnce, credential_sources,
-    prompt_instructions, prompt_source,
+    CredentialManager, KeyringSource, UnlockOnce, credential_sources, prompt_instructions,
+    prompt_source,
 };
 use crate::ui::dialogs::auth::{self, Challenge};
 use crate::ui::settings::credentials::CredentialSettings;
@@ -59,16 +59,11 @@ fn manager(
     + Sync
     + 'static,
 ) -> CredentialManager {
-    let unreachable = !keyring.available();
     let watched = keyring.clone();
     let prompt = prompt_source(move |label| {
-        // Asked now, after the lookups: they may have unlocked it.
-        let trouble = if unreachable {
-            Some(KeyringTrouble::Unreachable)
-        } else {
-            watched.trouble()
-        };
-        ask(label, prompt_instructions(trouble))
+        // Asked here and not above: the prompt is off the GTK thread, and by
+        // now the lookups may have unlocked the keyring.
+        ask(label, prompt_instructions(watched.trouble()))
     });
     let bitwarden_bin = settings
         .bitwarden_enabled
@@ -107,8 +102,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::transport::credentials::KEYRING_LOCKED_HINT;
     use crate::transport::credentials::tests::{FakeKeyring, keyring_for};
+    use crate::transport::credentials::{KEYRING_LOCKED_HINT, KEYRING_UNAVAILABLE_HINT};
 
     #[test]
     fn the_prompt_says_that_the_keyring_is_locked() {
@@ -127,6 +122,26 @@ mod tests {
 
         assert_eq!(*told.lock().unwrap(), [Some(KEYRING_LOCKED_HINT)]);
         assert_eq!(fake.unlock_requests(), 1);
+    }
+
+    /// The GTK thread builds the chain, so building it must not wait for the
+    /// keyring; the prompt runs off that thread.
+    #[test]
+    fn only_the_prompt_waits_for_the_keyring() {
+        let fake = FakeKeyring::broken("no Secret Service on the bus");
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&told);
+        let keyring = keyring_for(&fake, "42", "prod");
+        let settings = CredentialSettings::default();
+
+        let mgr = manager("42", "prod", &settings, keyring, move |_, instructions| {
+            log.lock().unwrap().push(instructions);
+            None
+        });
+        assert_eq!(fake.calls(), 0, "asked while the chain was built");
+
+        assert!(mgr.ask("password").is_none());
+        assert_eq!(*told.lock().unwrap(), [Some(KEYRING_UNAVAILABLE_HINT)]);
     }
 
     #[test]
