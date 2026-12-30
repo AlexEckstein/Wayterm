@@ -392,6 +392,34 @@ pub(in crate::ui) mod gtk_tests {
         dialog.modal.window.close();
     }
 
+    /// A toggle applies at once and Cancel does not take it back, so a row's
+    /// box shows what its running forward does, not the stored flag.
+    pub(in crate::ui) fn the_box_shows_the_running_forward() {
+        let session = session_with_rules();
+        let parent = gtk4::Window::new();
+        let source = Arc::new(
+            FakeStatusSource::new(vec![ForwardState::Listening, ForwardState::Stopped])
+                .running(session.forward_rules.clone().unwrap()),
+        );
+        let build = || TunnelsDialog::new(&parent, &session, Some(source.clone()));
+
+        // Switched off, then left without saving: the forward stays off.
+        let dialog = build();
+        dialog.rules.rows()[0].enabled.set_active(false);
+        drop(dialog);
+
+        let dialog = build();
+        let shown = || dialog.rules.rows()[0].enabled.is_active();
+        let saved = || dialog.rules.drafts()[0].enabled;
+        assert_eq!((shown(), saved()), (false, true), "(box, what OK saves)");
+        // One click starts it again, and the two agree.
+        dialog.rules.rows()[0].enabled.set_active(true);
+        while glib::MainContext::default().iteration(false) {}
+        assert_eq!((shown(), saved()), (true, true));
+        assert_eq!(source.toggles(), vec![(0, false), (0, true)]);
+        dialog.modal.window.close();
+    }
+
     pub(in crate::ui) fn rows_status_and_toggle() {
         let parent = gtk4::Window::new();
         let session = session_with_rules();

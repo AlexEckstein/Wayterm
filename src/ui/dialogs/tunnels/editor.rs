@@ -8,11 +8,12 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gtk4::glib;
 use gtk4::prelude::*;
 
 use super::model::{
     FORWARD_KIND_LABELS, ForwardRuleDraft, KIND_INDEX_LOCAL, NEXT_CONNECT_NOTE, NOT_RUNNING_STATUS,
-    V2_NOTE, bind_rows, lookup_status, rules_from_drafts, status_text,
+    SAVED_OTHERWISE_NOTE, V2_NOTE, bind_rows, lookup_status, rules_from_drafts, status_text,
 };
 use super::status_source::{ForwardEvent, ForwardState, ForwardStatusSource, RuleId};
 use crate::store::model::ForwardRule;
@@ -40,6 +41,11 @@ pub(crate) struct RuleRow {
     removed: Rc<Cell<bool>>,
     /// The running forward the row stands for, which its toggle drives.
     bound: Rc<Cell<Option<RuleId>>>,
+    /// Whether the rule is to be saved enabled: as loaded, or as last
+    /// clicked. The box of a connected row may show otherwise.
+    wanted: Rc<Cell<bool>>,
+    /// The box's click handler, blocked while a repaint moves the box.
+    toggled: glib::SignalHandlerId,
 }
 
 impl RuleRow {
@@ -54,14 +60,21 @@ impl RuleRow {
             bind_port: self.bind_port.text().into(),
             remote_host: self.remote.text().into(),
             remote_port: self.remote_port.text().into(),
-            enabled: self.enabled.is_active(),
+            enabled: self.wanted.get(),
         })
     }
 
-    /// Stand for the running forward `bound` and show its state, or say
-    /// that there is none.
-    fn show_rule(&self, bound: Option<RuleId>, states: &[ForwardEvent]) {
+    /// Stand for the running forward `bound`, `running` or switched off,
+    /// and show its state; or say that there is none.
+    fn show_rule(&self, bound: Option<RuleId>, running: Option<bool>, states: &[ForwardEvent]) {
         self.bound.set(bound);
+        let shown = running.unwrap_or(self.wanted.get());
+        self.enabled.block_signal(&self.toggled);
+        self.enabled.set_active(shown);
+        self.enabled.unblock_signal(&self.toggled);
+        let differs = shown != self.wanted.get();
+        self.enabled
+            .set_tooltip_text(differs.then_some(SAVED_OTHERWISE_NOTE));
         if let Some(status) = &self.status {
             let (text, note) = match bound {
                 Some(id) => (status_text(lookup_status(states, id), true), None),
@@ -82,8 +95,9 @@ fn refresh(rows: &[RuleRow], live: &Live) {
     let drafts: Vec<_> = rows.iter().map(RuleRow::draft).collect();
     let held: Vec<_> = rows.iter().map(|row| row.bound.get()).collect();
     let states = source.snapshot();
-    for (row, bound) in rows.iter().zip(bind_rows(&drafts, &held, &source.rules())) {
-        row.show_rule(bound, &states);
+    let running = source.rules();
+    for (row, bound) in rows.iter().zip(bind_rows(&drafts, &held, &running)) {
+        row.show_rule(bound, bound.map(|id| running[id].enabled), &states);
     }
 }
 
@@ -187,13 +201,27 @@ impl RuleEditor {
         hbox.append(&remote);
         hbox.append(&remote_port);
         hbox.append(&enabled);
-        let bound = Rc::new(Cell::new(None));
         let status = match &self.live {
-            Some(live) => Some(live_cells(&hbox, live, &kind, &enabled, &bound, state)),
+            Some(live) => Some(live_cells(&hbox, live, &kind, &enabled, state)),
             None => {
                 enabled.set_tooltip_text(Some("Enabled rules start at connect (Local only)"));
                 None
             }
+        };
+        let bound = Rc::new(Cell::new(None));
+        let wanted = Rc::new(Cell::new(draft.enabled));
+        let toggled = {
+            let source = self.live.as_ref().and_then(|live| live.source.clone());
+            let (bound, wanted) = (bound.clone(), wanted.clone());
+            enabled.connect_toggled(move |button| {
+                wanted.set(button.is_active());
+                // Live application: flipping Enabled starts/stops the bound
+                // forward's listener; the resulting state paints through the
+                // dialog's subscription.
+                if let (Some(source), Some(rule_id)) = (&source, bound.get()) {
+                    source.set_rule_enabled(rule_id, button.is_active());
+                }
+            })
         };
         let remove = gtk4::Button::with_label("Remove");
         hbox.append(&remove);
@@ -230,21 +258,22 @@ impl RuleEditor {
             status,
             removed,
             bound,
+            wanted,
+            toggled,
         });
         self.refresh();
     }
 }
 
 /// Append the Tunnels dialog's cells to `hbox` and wire them: the status
-/// cell, the unsupported-kind note, and the engine toggle, sensitive only for
-/// a Local rule while online — re-armed whenever the kind changes (doc 04).
-/// It drives the forward `bound` to the row, if there is one.
+/// cell, the unsupported-kind note, and the engine toggle's sensitivity, on
+/// only for a Local rule while online — re-armed whenever the kind changes
+/// (doc 04).
 fn live_cells(
     hbox: &gtk4::Box,
     live: &Live,
     kind: &gtk4::DropDown,
     enabled: &gtk4::CheckButton,
-    bound: &Rc<Cell<Option<RuleId>>>,
     state: Option<&ForwardState>,
 ) -> gtk4::Label {
     let online = live.source.is_some();
@@ -267,16 +296,6 @@ fn live_cells(
     arm(kind);
     kind.set_sensitive(online);
     kind.connect_notify_local(Some("selected"), move |kind, _| arm(kind));
-    // Live application: flipping Enabled starts/stops the bound forward's
-    // listener; the resulting state paints through the dialog's subscription.
-    if let Some(source) = live.source.clone() {
-        let bound = bound.clone();
-        enabled.connect_toggled(move |button| {
-            if let Some(rule_id) = bound.get() {
-                source.set_rule_enabled(rule_id, button.is_active());
-            }
-        });
-    }
     status
 }
 

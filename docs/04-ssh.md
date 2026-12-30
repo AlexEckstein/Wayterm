@@ -821,17 +821,19 @@ The header bar's **Tunnels…** button opens the current session tab's
 Tunnels dialog (`src/ui/dialogs/tunnels.rs`): one row per rule with its
 kind, bind, remote, Enabled toggle and live status. While the tab is
 connected, a row stands for the running forward with its kind, bind and
-remote, one row to a forward: the status is that forward's, and toggling
-Enabled applies to it at once. A row that describes none, because it was
-added or changed since the connect, reads "Not running" and its Enabled box
-reaches no forward: new or changed rules take effect at the tab's next
-connect, a reconnect included. Offline, the dialog still opens for editing
-and every status reads "no active connection". Add rule and Remove edit the
-list; OK validates (ports 1–65535, required fields) and saves the rules to
-the session row; a help popover explains each control. The session dialog's
-SSH group embeds the same rule editor, so both accept exactly the same
-input. The dialog holds the tab's engine, and so its connection, only while
-it is open.
+remote, one row to a forward: the status and the Enabled box show that
+forward's, and toggling Enabled applies to it at once. A row that describes
+none, because it was added or changed since the connect, reads "Not running"
+and its Enabled box reaches no forward: new or changed rules take effect at
+the tab's next connect, a reconnect included. OK saves a box's setting only
+where it was clicked; otherwise the rule keeps the one it had, which a
+tooltip points out where the two differ. Offline, the dialog still opens for
+editing and every status reads "no active connection". Add rule and Remove
+edit the list; OK validates (ports 1–65535, required fields) and saves the
+rules to the session row; a help popover explains each control. The session
+dialog's SSH group embeds the same rule editor, so both accept exactly the
+same input. The dialog holds the tab's engine, and so its connection, only
+while it is open.
 
 ## Version anchors
 

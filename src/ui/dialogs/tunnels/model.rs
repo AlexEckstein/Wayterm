@@ -57,8 +57,9 @@ pub const HELP_ENTRIES: [(&str, &str); 9] = [
     ),
     (
         "Enabled",
-        "Whether the rule runs with the connection. While connected, toggling \
-         it starts or stops the listener immediately.",
+        "Whether the rule runs with the connection. While connected, the box \
+         shows the running forward, and clicking it starts or stops that at \
+         once. OK keeps the saved setting of a box you did not click.",
     ),
     (
         "Status",
@@ -86,6 +87,11 @@ pub const NOT_RUNNING_STATUS: &str = "Not running";
 /// The tooltip beside [`NOT_RUNNING_STATUS`].
 pub const NEXT_CONNECT_NOTE: &str =
     "New or changed rules take effect at the tab's next connect, a reconnect included.";
+
+/// The tooltip of an Enabled box that shows its running forward, where the
+/// saved rule says the opposite.
+pub const SAVED_OTHERWISE_NOTE: &str =
+    "Shows the running forward. OK keeps the saved setting unless you click here.";
 
 /// One editable forward-rule row. Ports are text: [`validate_draft`]
 /// reports non-numeric input as an inline error.
