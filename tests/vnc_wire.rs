@@ -483,6 +483,29 @@ async fn pointer_and_key_events_reach_the_server_bit_for_bit() {
     engine.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_burst_larger_than_the_queue_loses_no_key_event() {
+    let (server, engine) = engine(MockConfig::default(), None).await;
+    // Sent without yielding, so the engine takes none of them meanwhile.
+    for keycode in 0..600 {
+        for down in [true, false] {
+            engine
+                .input
+                .send(X11Event::KeyEvent(ClientKeyEvent { keycode, down }));
+        }
+    }
+    let expected: Vec<_> = (0..600)
+        .flat_map(|key| [true, false].map(|down| ClientMsg::Key { down, key }))
+        .collect();
+    wait_until("every key event", || {
+        input_msgs(&server).len() == expected.len()
+    })
+    .await;
+    assert_eq!(input_msgs(&server), expected);
+    assert_eq!(engine.input.dropped(), 0);
+    engine.shutdown().await;
+}
+
 // ---- failure after the handshake -------------------------------------------
 
 #[tokio::test]

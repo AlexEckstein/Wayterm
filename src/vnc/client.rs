@@ -47,6 +47,7 @@
 //! - There is no quality/compression knob in 0.6.0, so `vnc_options.quality`
 //!   cannot be applied.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -56,7 +57,7 @@ use std::time::Duration;
 use ::vnc::{PixelFormat, VncClient, VncConnector, VncEncoding, VncEvent, X11Event};
 use thiserror::Error;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -83,7 +84,8 @@ const MAX_DRAIN: usize = 256;
 /// How long a failed write waits for the event channel to say why the
 /// session ended.
 const REASON_WAIT: Duration = Duration::from_secs(1);
-/// Pending input events; a full channel drops the newest (see [`VncInput`]).
+/// The input channel's size; what does not fit waits behind it or is
+/// dropped (see [`VncInput`]).
 const INPUT_CAPACITY: usize = 256;
 const UI_CAPACITY: usize = 256;
 
@@ -183,12 +185,12 @@ impl VncSession {
     pub fn spawn(self) -> VncEngine {
         let pixels = Arc::new(Mutex::new(VncPixels::new(0, 0)));
         let (ui_tx, events) = mpsc::channel(UI_CAPACITY);
-        let (input, input_rx) = VncInput::new(INPUT_CAPACITY);
+        let (input, queue) = VncInput::new(INPUT_CAPACITY);
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run(
             self.client,
             Arc::clone(&pixels),
-            input_rx,
+            queue,
             ui_tx,
             cancel.clone(),
         ));
@@ -230,36 +232,103 @@ pub enum VncUiEvent {
     Ended(String),
 }
 
-/// Cloneable, non-blocking sender for client input. A full channel drops the
-/// event and counts it, so the GTK main thread never waits on the engine.
+/// Cloneable, non-blocking sender for client input, so the GTK main thread
+/// never waits on the engine. What a full channel refuses is parked behind it
+/// (doc 02 §Backpressure), so a key or button change is never lost while the
+/// engine runs; pointer motion and refresh requests are dropped instead, and
+/// counted.
 #[derive(Clone)]
 pub struct VncInput {
     tx: mpsc::Sender<X11Event>,
+    overflow: Arc<Mutex<Overflow>>,
     dropped: Arc<AtomicU64>,
 }
 
+/// What a full input channel refused.
+#[derive(Default)]
+struct Overflow {
+    parked: VecDeque<X11Event>,
+    /// The buttons of the last pointer event sent: one with the same buttons
+    /// is only motion.
+    buttons: u8,
+}
+
 impl VncInput {
-    fn new(capacity: usize) -> (Self, mpsc::Receiver<X11Event>) {
+    fn new(capacity: usize) -> (Self, InputQueue) {
         let (tx, rx) = mpsc::channel(capacity);
+        let overflow = Arc::<Mutex<Overflow>>::default();
         let input = Self {
             tx,
+            overflow: Arc::clone(&overflow),
             dropped: Arc::new(AtomicU64::new(0)),
         };
-        (input, rx)
+        (input, InputQueue { rx, overflow })
     }
 
     /// Queue `event`; returns false (and counts a drop) if it was not queued.
     pub fn send(&self, event: X11Event) -> bool {
-        let queued = self.tx.try_send(event).is_ok();
+        let queued = self.queue(event);
         if !queued {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         queued
     }
 
-    /// Events dropped so far because the channel was full or closed.
+    fn queue(&self, event: X11Event) -> bool {
+        let mut overflow = self.overflow.lock().unwrap_or_else(|p| p.into_inner());
+        let expendable = match &event {
+            X11Event::PointerEvent(pointer) => {
+                let motion = pointer.bottons == overflow.buttons;
+                overflow.buttons = pointer.bottons;
+                motion
+            }
+            X11Event::Refresh | X11Event::FullRefresh => true,
+            _ => false,
+        };
+        // Behind whatever is parked already, to keep the order.
+        let event = if overflow.parked.is_empty() {
+            match self.tx.try_send(event) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(event)) => event,
+                Err(TrySendError::Closed(_)) => return false,
+            }
+        } else {
+            event
+        };
+        if expendable || self.tx.is_closed() {
+            return false;
+        }
+        overflow.parked.push_back(event);
+        true
+    }
+
+    /// Events dropped so far: motion while the channel was full, and anything
+    /// once the engine was gone.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// The engine's end of [`VncInput`].
+struct InputQueue {
+    rx: mpsc::Receiver<X11Event>,
+    overflow: Arc<Mutex<Overflow>>,
+}
+
+impl InputQueue {
+    /// The oldest event waiting: from the channel, then from what was parked
+    /// behind it. `None` once every sender is gone. Cancel-safe.
+    async fn recv(&mut self) -> Option<X11Event> {
+        {
+            // Under the lock, so nothing can join the channel in between.
+            let mut overflow = self.overflow.lock().unwrap_or_else(|p| p.into_inner());
+            if self.rx.is_empty()
+                && let Some(event) = overflow.parked.pop_front()
+            {
+                return Some(event);
+            }
+        }
+        self.rx.recv().await
     }
 }
 
@@ -343,11 +412,11 @@ fn resolve(pixels: &mut VncPixels, width: u16, height: u16) -> Applied {
 async fn run(
     client: VncClient,
     pixels: Arc<Mutex<VncPixels>>,
-    mut input_rx: mpsc::Receiver<X11Event>,
+    mut input: InputQueue,
     ui_tx: mpsc::Sender<VncUiEvent>,
     cancel: CancellationToken,
 ) {
-    let reason = drive(&client, &pixels, &mut input_rx, &ui_tx, &cancel).await;
+    let reason = drive(&client, &pixels, &mut input, &ui_tx, &cancel).await;
     let _ = client.close().await;
     let _ = ui_tx.send(VncUiEvent::Ended(reason)).await;
 }
@@ -356,7 +425,7 @@ async fn run(
 async fn drive(
     client: &VncClient,
     pixels: &Mutex<VncPixels>,
-    input_rx: &mut mpsc::Receiver<X11Event>,
+    input: &mut InputQueue,
     ui_tx: &mpsc::Sender<VncUiEvent>,
     cancel: &CancellationToken,
 ) -> String {
@@ -367,7 +436,7 @@ async fn drive(
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return CANCELLED.into(),
-            event = input_rx.recv() => {
+            event = input.recv() => {
                 let Some(event) = event else { return "input closed".into() };
                 if let Err(e) = client.input(event).await {
                     return end_reason(client, pixels, ui_tx, cancel, e).await;

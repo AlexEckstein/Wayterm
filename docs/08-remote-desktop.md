@@ -198,6 +198,10 @@ MIT/Apache-2.0), so no FFI.
   opaque. It drains the input channel, maps the client's events into
   framebuffer writes and UI events (`Dirtied`, `Resolved`, `Bell`,
   `Clipboard`, `Ended`), and closes the client on cancel or error.
+- The GTK thread never waits to send input. The input channel holds 256
+  events; while writes to the server stall and it is full, key and button
+  changes are parked behind it and sent in order, so none is lost, and
+  pointer motion is dropped.
 - The default port is 5900.
 
 ### Drawing and input
