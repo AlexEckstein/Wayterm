@@ -67,6 +67,15 @@ pub(super) fn open_container(
     Ok((conn, container))
 }
 
+/// Whether `window` is mapped, viewable or not.
+pub(super) fn window_mapped(conn: &RustConnection, window: u32) -> bool {
+    use x11rb::protocol::xproto::{ConnectionExt, MapState};
+    conn.get_window_attributes(window)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .is_some_and(|attributes| attributes.map_state != MapState::UNMAPPED)
+}
+
 /// All current children of `window`; empty when the query fails.
 pub(super) fn child_windows(conn: &RustConnection, window: u32) -> Vec<u32> {
     use x11rb::protocol::xproto::ConnectionExt;

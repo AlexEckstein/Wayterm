@@ -7,8 +7,8 @@
 //!   in `dial`; the GTK thread builds widgets and pumps the runner's events.
 //! - **Embedding:** poll for the area's XID, make a window of the attempt's
 //!   own in the toplevel ([`open_container`]) and spawn with it as
-//!   `/parent-window:`, then track the window xfreerdp opens in it and keep
-//!   both on the area.
+//!   `/parent-window:`, then track the window xfreerdp opens in it, whenever
+//!   that is, and keep both on the area.
 //! - **Keyboard:** X input focus follows GTK's focus widget both ways
 //!   ([`Maintainer::sync_focus`]); GTK itself knows nothing of the child.
 //! - **Teardown:** `EngineSlot` owns the process and its runner; close,
@@ -75,10 +75,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const XID_POLL: Duration = Duration::from_millis(50);
 /// Give up waiting for a map after ~10 s.
 const XID_POLLS_MAX: u32 = 200;
-/// Child discovery: first query ~1 s after spawn, second ~3 s.
-const DISCOVER_FIRST: Duration = Duration::from_secs(1);
-const DISCOVER_SECOND: Duration = Duration::from_secs(3);
-/// `ConfigureWindow` fallback poll.
+/// Child discovery, and the `ConfigureWindow` fallback.
 const CONFIGURE_POLL: Duration = Duration::from_millis(250);
 /// X input-focus poll.
 const FOCUS_POLL: Duration = Duration::from_millis(150);
@@ -669,29 +666,9 @@ fn start_maintenance(
         pointer_inside: Cell::new(false),
     });
 
-    // Discovery: once ~1 s after spawn, once more ~3 s (a late mapper or a
-    // retry's second child). Whatever is in the container is ours; the
-    // second pass replaces the tracked window when it died.
-    for delay in [DISCOVER_FIRST, DISCOVER_SECOND] {
-        let (attempt, maintainer, weak_area) =
-            (attempt.clone(), maintainer.clone(), area.downgrade());
-        glib::timeout_add_local_once(delay, move || {
-            let (true, Some(area)) = (attempt.live(), weak_area.upgrade()) else {
-                return;
-            };
-            let children = child_windows(&maintainer.conn, maintainer.container);
-            let Some(&newest) = children.last() else {
-                return;
-            };
-            if !children.contains(&maintainer.child.get()) {
-                maintainer.track(newest);
-                maintainer.sync(&area, area.is_mapped());
-            }
-        });
-    }
-
-    // Follow the area: hide with it, show with it, fit it on resize, plus a
-    // 250 ms poll fallback.
+    // Follow the area: hide with it, show with it, fit it on resize. A 250 ms
+    // poll looks for xfreerdp's window, however late it opens, and catches
+    // what the signals miss.
     {
         let maintainer = maintainer.clone();
         area.connect_map(move |area| maintainer.sync(area, true));
@@ -711,6 +688,7 @@ fn start_maintenance(
             let (true, Some(area)) = (attempt.live(), weak_area.upgrade()) else {
                 return glib::ControlFlow::Break;
             };
+            maintainer.discover();
             maintainer.sync(&area, area.is_mapped());
             glib::ControlFlow::Continue
         });
@@ -777,7 +755,37 @@ struct Maintainer {
 }
 
 impl Maintainer {
-    /// Track `child`; xfreerdp maps its own window when it creates it.
+    /// Track the window xfreerdp has mapped in the container, when it opens
+    /// one and when it replaces it. One not mapped yet is left alone: hiding
+    /// the container first, for a hidden tab, would keep xfreerdp from seeing
+    /// its window become viewable, which it waits for.
+    fn discover(&self) {
+        let windows = child_windows(&self.conn, self.container);
+        let child = self.child.get();
+        if windows.contains(&child) {
+            return;
+        }
+        if child != 0 {
+            self.forget();
+        }
+        let newest = windows.iter().rfind(|&&w| window_mapped(&self.conn, w));
+        if let Some(&window) = newest {
+            self.track(window);
+        }
+    }
+
+    /// Let go of a window that is gone: take the keyboard back from around it
+    /// and put the container out of the way again, mapped for the next one.
+    fn forget(&self) {
+        self.settle_focus(false);
+        configure_child(&self.conn, self.container, -1, -1, 1, 1);
+        set_child_mapped(&self.conn, self.container, true);
+        self.child.set(0);
+        self.shown.set(true);
+        self.pointer_inside.set(false);
+    }
+
+    /// Track `child`, a window xfreerdp has mapped.
     fn track(&self, child: u32) {
         self.child.set(child);
         let inside = watch_pointer(&self.conn, self.container, child);
@@ -1008,6 +1016,14 @@ pub(in crate::ui) mod gtk_tests {
     /// A stand-in for the window an xfreerdp opens in its `/parent-window:`:
     /// made and mapped by an X client that is not Wayterm's.
     fn xfreerdp_window(conn: &RustConnection, parent: u32) -> u32 {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let window = unmapped_window(conn, parent);
+        conn.map_window(window).unwrap().check().unwrap();
+        window
+    }
+
+    /// [`xfreerdp_window`] before xfreerdp has mapped it.
+    fn unmapped_window(conn: &RustConnection, parent: u32) -> u32 {
         use x11rb::connection::Connection;
         use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};
         let window = conn.generate_id().unwrap();
@@ -1027,7 +1043,6 @@ pub(in crate::ui) mod gtk_tests {
         .unwrap()
         .check()
         .unwrap();
-        conn.map_window(window).unwrap().check().unwrap();
         window
     }
 
@@ -1099,6 +1114,54 @@ pub(in crate::ui) mod gtk_tests {
                 viewable(&conn, desktops[hidden]),
             );
         }
+        window.close();
+    }
+
+    pub(in crate::ui) fn rdp_finds_the_desktop_whenever_it_opens() {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        // Following clicks waits on the X socket, on the app's runtime.
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _runtime = runtime.enter();
+        let notebook = gtk4::Notebook::new();
+        let (area, attempt) = open_tab(&notebook);
+        let (window, host) = present(&notebook, &area);
+        let (conn, _) = x11rb::connect(None).expect("x11rb connect under xvfb");
+        let status = gtk4::Label::new(None).upcast();
+        let embed = Embed::new(area.clone(), gtk4::Overlay::new(), status, host);
+        let parent = embed.parent_xid();
+        embed.maintain(&attempt);
+        let fitted = |desktop| {
+            run_until(Duration::from_secs(1), || {
+                sized(&conn, desktop, area.width(), area.height()) && viewable(&conn, desktop)
+            })
+        };
+
+        // A slow login: the window comes long after the spawn.
+        run_until(Duration::from_millis(3500), || false);
+        let desktop = xfreerdp_window(&conn, parent);
+        assert!(fitted(desktop), "a window opened late is left as it was");
+
+        // Another takes its place.
+        conn.destroy_window(desktop).unwrap().check().unwrap();
+        let next = xfreerdp_window(&conn, parent);
+        assert!(fitted(next), "the window replacing it is left as it was");
+
+        // In a hidden tab it is left to map itself before it is hidden.
+        notebook.append_page(&gtk4::Label::new(None), None::<&gtk4::Widget>);
+        notebook.set_current_page(Some(1));
+        conn.destroy_window(next).unwrap().check().unwrap();
+        run_until(Duration::from_millis(600), || false);
+        let last = unmapped_window(&conn, parent);
+        run_until(Duration::from_millis(600), || false);
+        conn.map_window(last).unwrap().check().unwrap();
+        assert!(viewable(&conn, last), "hidden before it was mapped");
+        assert!(
+            run_until(Duration::from_secs(1), || !viewable(&conn, last)),
+            "left showing over another tab"
+        );
+        notebook.set_current_page(Some(0));
+        assert!(fitted(last), "not there when its tab is shown again");
         window.close();
     }
 

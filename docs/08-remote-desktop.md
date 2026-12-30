@@ -38,11 +38,12 @@ subprocess and reparents its window into the tab (X11 or XWayland only):
 3. xfreerdp is spawned with `/parent-window:<container>` (the flag is
    `/parent-window:`, not `/parent-window-id:`), so only this attempt's
    xfreerdp can open a window there, however many tabs are connecting.
-4. Discovery (after about 1 s, again at about 3 s) tracks the window in the
-   container.
+4. A 250 ms poll tracks the window xfreerdp has mapped in the container,
+   however long the login takes. Should that window go, the container goes
+   back outside the toplevel until xfreerdp maps another.
 5. `ConfigureWindow` keeps the container at the area's origin and size with
-   the child filling it, on every resize plus a 250 ms poll fallback; both
-   are unmapped while the tab is hidden.
+   the child filling it, on every resize plus that poll; both are unmapped
+   while the tab is hidden.
 6. X input focus moves between the child and GTK (§Keyboard focus).
 
 Only those two windows are configured, and focus moves only between the
@@ -66,7 +67,7 @@ input focus, which Wayterm moves to match GTK's own focus widget:
   is never touched, nor is anything done while the tab is hidden. X leaves
   focus on the container when xfreerdp's window goes away, so it counts as
   the desktop's and GTK's alike, and is handed back to GTK before the
-  container is hidden.
+  container is hidden or put aside.
 - **Clicks on the desktop** go to xfreerdp alone, and X lets one client
   select a window's button presses. Wayterm watches XInput 2 raw presses
   instead and focuses the area when one lands on the child; the wheel does
