@@ -182,9 +182,11 @@ pub fn page(store: Rc<SessionStore>) -> gtk4::Widget {
         });
     }
     {
-        let (switch, label) = (switch.clone(), bitwarden_status.clone());
+        // Weak: the switch's handler holds this entry, and the two would
+        // keep each other, and the store, past the window.
+        let (switch, label) = (switch.downgrade(), bitwarden_status.clone());
         bin.connect_activate(move |entry| {
-            if switch.is_active() {
+            if switch.upgrade().is_some_and(|switch| switch.is_active()) {
                 probe_bitwarden_into(&label, &probe, bitwarden_bin(Some(&entry.text())));
             }
         });
@@ -257,7 +259,15 @@ pub(in crate::ui) mod gtk_tests {
 
     use super::*;
     use crate::ui::gtk_tests::FatalWarnings;
-    use crate::ui::settings::gtk_tests::{descendants, wait_for};
+    use crate::ui::settings::gtk_tests::{descendants, freed_with_its_window, wait_for};
+
+    /// No runtime is entered, so the page reaches no keyring.
+    pub(in crate::ui) fn closing_the_window_frees_the_page() {
+        let _fatal = FatalWarnings::new();
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        freed_with_its_window(page(Rc::clone(&store)));
+        assert_eq!(Rc::strong_count(&store), 1, "the store is still held");
+    }
 
     /// An executable shell script standing in for `bw`.
     fn fake_bw(dir: &Path, name: &str, script: &str) -> String {

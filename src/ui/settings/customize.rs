@@ -234,6 +234,21 @@ fn scrollback_row(store: &Rc<SessionStore>) -> gtk4::ListBoxRow {
     )
 }
 
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(in crate::ui) mod gtk_tests {
+    use super::*;
+    use crate::ui::gtk_tests::FatalWarnings;
+    use crate::ui::settings::gtk_tests::freed_with_its_window;
+
+    pub(in crate::ui) fn closing_the_window_frees_the_page() {
+        let _fatal = FatalWarnings::new();
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        freed_with_its_window(page(Rc::clone(&store)));
+        assert_eq!(Rc::strong_count(&store), 1, "the store is still held");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

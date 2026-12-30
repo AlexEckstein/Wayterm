@@ -404,6 +404,30 @@ pub(super) mod gtk_tests {
         window.destroy();
     }
 
+    /// Show `page` in a window, close that, and check that every widget of
+    /// the page went with it.
+    pub(super) fn freed_with_its_window(page: gtk4::Widget) {
+        // Weak handles only: a strong one here would keep its widget.
+        let widgets: Vec<_> = {
+            let mut widgets: Vec<gtk4::Widget> = Vec::new();
+            descendants(&page, &mut widgets);
+            widgets.iter().map(|widget| widget.downgrade()).collect()
+        };
+        let window = gtk4::Window::builder().child(&page).build();
+        window.present();
+        let context = gtk4::glib::MainContext::default();
+        while context.iteration(false) {}
+        window.close();
+        drop((page, window));
+        while context.iteration(false) {}
+        let left: Vec<_> = widgets
+            .iter()
+            .filter_map(|widget| widget.upgrade())
+            .map(|widget| widget.type_().name())
+            .collect();
+        assert!(left.is_empty(), "outlives its window: {left:?}");
+    }
+
     /// Spin the main loop until `done`; numeric controls save on a timer.
     pub(super) fn wait_for(done: impl Fn() -> bool) {
         let context = gtk4::glib::MainContext::default();

@@ -95,6 +95,19 @@ fn value_row(title: &str, value: &str) -> gtk4::ListBoxRow {
     super::row(&[text.upcast_ref(), value.upcast_ref()])
 }
 
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(in crate::ui) mod gtk_tests {
+    use super::*;
+    use crate::ui::gtk_tests::FatalWarnings;
+    use crate::ui::settings::gtk_tests::freed_with_its_window;
+
+    pub(in crate::ui) fn closing_the_window_frees_the_page() {
+        let _fatal = FatalWarnings::new();
+        freed_with_its_window(page());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

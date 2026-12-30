@@ -273,7 +273,14 @@ fn backend_row(store: &Rc<SessionStore>) -> gtk4::ListBoxRow {
 pub(in crate::ui) mod gtk_tests {
     use super::*;
     use crate::ui::gtk_tests::FatalWarnings;
-    use crate::ui::settings::gtk_tests::{descendants, wait_for};
+    use crate::ui::settings::gtk_tests::{descendants, freed_with_its_window, wait_for};
+
+    pub(in crate::ui) fn closing_the_window_frees_the_page() {
+        let _fatal = FatalWarnings::new();
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        freed_with_its_window(page(Rc::clone(&store)));
+        assert_eq!(Rc::strong_count(&store), 1, "the store is still held");
+    }
 
     /// Put the X focus on `window`, as a window manager does when it is
     /// picked; the display these tests run on has none.

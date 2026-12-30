@@ -318,15 +318,19 @@ impl Table {
             if let Some(viewport) = viewport.and_downcast::<gtk4::Viewport>()
                 && !text.is_empty()
             {
-                let label = label.clone();
                 // It gets its place in the page in the layout after the
                 // first tick.
                 let placed = std::cell::Cell::new(false);
-                label.clone().add_tick_callback(move |_, _| {
+                // Weak: closing the window stops the ticks, and a callback
+                // still waiting must not keep the page.
+                let viewport = viewport.downgrade();
+                label.add_tick_callback(move |label, _| {
                     if !placed.replace(true) {
                         return glib::ControlFlow::Continue;
                     }
-                    viewport.scroll_to(&label, None);
+                    if let Some(viewport) = viewport.upgrade() {
+                        viewport.scroll_to(label, None);
+                    }
                     glib::ControlFlow::Break
                 });
             }

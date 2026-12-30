@@ -116,6 +116,31 @@ pub(in crate::ui) fn the_table_changes_and_forgets() {
     assert!(weak.upgrade().is_none(), "the section outlives its window");
 }
 
+/// A window closed before an outcome has been scrolled to takes the table's
+/// widgets with it.
+pub(in crate::ui) fn a_pending_scroll_goes_with_the_window() {
+    let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+    let (store, _) = store_with_session();
+    let table = Table {
+        store: Rc::new(store),
+        keyring: saved(&Arc::new(FakeKeyring::default())),
+        list: boxed_list(),
+        status: dim_label(""),
+        error: error_label(),
+    };
+    let scrolled = gtk4::ScrolledWindow::builder().child(&table.status).build();
+    let viewport = scrolled.child().unwrap().downgrade();
+    let window = gtk4::Window::builder().child(&scrolled).build();
+    window.present();
+    while glib::MainContext::default().iteration(false) {}
+    // Closed with no frame in between.
+    table.report(Ok("Forgot it."));
+    window.destroy();
+    drop((table, scrolled, window));
+    while glib::MainContext::default().iteration(false) {}
+    assert!(viewport.upgrade().is_none(), "the report keeps the page");
+}
+
 pub(in crate::ui) fn a_change_needs_the_secret_typed_twice() {
     let (store, id) = store_with_session();
     let fake = Arc::new(FakeKeyring::default());
