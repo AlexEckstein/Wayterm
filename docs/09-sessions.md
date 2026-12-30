@@ -194,7 +194,8 @@ sessions — each with its icon.
   without the id or connection history; keyring secrets stay with the
   original, and the copy trusts the original's host keys.
 - **Delete** also removes the session's keyring entries (doc 05 §Saving
-  and deleting).
+  and deleting), off the UI thread: the window does not wait for a keyring
+  that waits to be unlocked.
 - **Failures:** a folder change, a move, a clone or a delete that the store
   refuses shows an alert; the session dialog shows its own (below). A level
   whose sessions cannot be read is listed without them, folders and the

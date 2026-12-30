@@ -618,10 +618,7 @@ impl SessionTree {
             "This cannot be undone.",
             "Delete",
             move || {
-                let deleted = tree.store.delete_session(id);
-                if deleted.is_ok() {
-                    forget_secrets(id);
-                }
+                let deleted = delete_with_secrets(&tree.store, id, forget_secrets);
                 tree.finish("delete the session", deleted);
             },
         );
@@ -748,6 +745,19 @@ fn keep_jump_host(
     {
         peers.extend(store.get_session(jump).optional()?);
     }
+    Ok(())
+}
+
+/// Delete session `id`, then have `forget` remove its keyring secrets on
+/// tokio's blocking pool: the keyring may wait for the user to unlock it.
+fn delete_with_secrets(
+    store: &SessionStore,
+    id: i64,
+    forget: impl FnOnce(i64) -> usize + Send + 'static,
+) -> rusqlite::Result<()> {
+    store.delete_session(id)?;
+    // `forget` logs what fails, and nothing waits for it.
+    tokio::task::spawn_blocking(move || forget(id));
     Ok(())
 }
 
@@ -992,6 +1002,34 @@ mod keyring_cleanup_tests {
     #[test]
     fn the_main_fallback_deleter_never_fails() {
         assert_eq!(forget_secrets(1), 0);
+    }
+
+    #[test]
+    fn a_slow_keyring_does_not_hold_up_a_delete() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let store = SessionStore::in_memory().unwrap();
+        let id = store.insert_session(&SessionConfig::default()).unwrap();
+        let (unlock, locked) = mpsc::channel::<()>();
+        let (answer, answered) = mpsc::channel();
+        delete_with_secrets(&store, id, move |id| {
+            // A keyring that waits to be unlocked, which the test only gets
+            // to do once the delete has returned.
+            let unlocked = locked.recv_timeout(Duration::from_secs(5)).is_ok();
+            answer.send((id, unlocked)).unwrap();
+            0
+        })
+        .unwrap();
+        assert!(store.get_session(id).is_err());
+        // Nobody is left to receive this if the keyring already gave up.
+        let _ = unlock.send(());
+        assert_eq!(
+            answered.recv_timeout(Duration::from_secs(10)),
+            Ok((id, true))
+        );
     }
 }
 
