@@ -46,6 +46,8 @@ pub(crate) struct RuleRow {
     wanted: Rc<Cell<bool>>,
     /// The box's click handler, blocked while a repaint moves the box.
     toggled: glib::SignalHandlerId,
+    /// The rule the row was loaded from, if it was.
+    stored: Option<ForwardRule>,
 }
 
 impl RuleRow {
@@ -61,6 +63,7 @@ impl RuleRow {
             remote_host: self.remote.text().into(),
             remote_port: self.remote_port.text().into(),
             enabled: self.wanted.get(),
+            stored: self.stored.clone(),
         })
     }
 
@@ -260,6 +263,7 @@ impl RuleEditor {
             bound,
             wanted,
             toggled,
+            stored: draft.stored.clone(),
         });
         self.refresh();
     }

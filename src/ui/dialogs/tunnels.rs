@@ -420,6 +420,23 @@ pub(in crate::ui) mod gtk_tests {
         dialog.modal.window.close();
     }
 
+    /// Stored rules the dialogs would not let anyone type — a kind that never
+    /// starts, an empty bind address — do not keep their session from being
+    /// saved. Both dialogs read their rows back through this editor.
+    pub(in crate::ui) fn untouched_rules_are_saved_as_they_were() {
+        let mut rules = session_with_rules().forward_rules.unwrap();
+        rules[0].bind_addr = String::new();
+        let editor = RuleEditor::new(None);
+        for draft in drafts_from_rules(Some(&rules)) {
+            editor.add(&draft, None);
+        }
+        assert_eq!(editor.rules(), Ok(rules.clone()));
+        // Switching a rule on or off leaves the rest of it as stored.
+        editor.rows()[1].enabled.set_active(true);
+        rules[1].enabled = true;
+        assert_eq!(editor.rules(), Ok(rules));
+    }
+
     pub(in crate::ui) fn rows_status_and_toggle() {
         let parent = gtk4::Window::new();
         let session = session_with_rules();

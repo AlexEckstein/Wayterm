@@ -830,10 +830,12 @@ where it was clicked; otherwise the rule keeps the one it had, which a
 tooltip points out where the two differ. Offline, the dialog still opens for
 editing and every status reads "no active connection". Add rule and Remove
 edit the list; OK validates (ports 1–65535, required fields) and saves the
-rules to the session row; a help popover explains each control. The session
-dialog's SSH group embeds the same rule editor, so both accept exactly the
-same input. The dialog holds the tab's engine, and so its connection, only
-while it is open.
+rules to the session row. A rule whose fields were left as loaded is saved
+as it was, so a stored Remote or Dynamic rule, or an empty bind address,
+does not hold up a save; newly choosing Remote or Dynamic is refused. A help
+popover explains each control. The session dialog's SSH group embeds the
+same rule editor, so both accept exactly the same input. The dialog holds
+the tab's engine, and so its connection, only while it is open.
 
 ## Version anchors
 

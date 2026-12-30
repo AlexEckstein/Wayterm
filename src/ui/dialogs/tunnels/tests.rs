@@ -33,6 +33,7 @@ fn sample_draft() -> ForwardRuleDraft {
         remote_host: "web1.lan".to_string(),
         remote_port: "80".to_string(),
         enabled: true,
+        stored: None,
     }
 }
 
@@ -93,19 +94,61 @@ fn non_numeric_ports_are_errors() {
 }
 
 #[test]
-fn empty_bind_and_remote_are_errors() {
-    let mut draft = sample_draft();
-    draft.bind_addr = "   ".to_string();
-    assert!(
-        validate_draft(&draft).is_err(),
-        "empty bind must not convert"
-    );
+fn an_empty_remote_host_is_an_error() {
     let mut draft = sample_draft();
     draft.remote_host = String::new();
     assert!(
         validate_draft(&draft).is_err(),
         "empty remote must not convert"
     );
+}
+
+#[test]
+fn an_empty_bind_address_is_accepted_and_stays_empty() {
+    let mut draft = sample_draft();
+    draft.bind_addr = "   ".to_string();
+    let bind = validate_draft(&draft).map(|rule| rule.bind_addr);
+    assert_eq!(bind, Ok(String::new()), "it means loopback");
+}
+
+#[test]
+fn a_loaded_rule_left_alone_is_saved_as_it_was() {
+    let rules = vec![
+        ForwardRule {
+            bind_addr: String::new(),
+            ..sample_rule()
+        },
+        remote_rule(),
+        ForwardRule {
+            kind: ForwardKind::Dynamic,
+            remote_host: String::new(),
+            remote_port: 0,
+            ..sample_rule()
+        },
+    ];
+    let drafts = drafts_from_rules(Some(&rules));
+    assert_eq!(rules_from_drafts(&drafts), Ok(rules));
+}
+
+#[test]
+fn only_a_newly_chosen_kind_is_refused() {
+    // Switched to a kind that never starts.
+    let mut draft = draft_from_rule(&sample_rule());
+    draft.kind_index = KIND_INDEX_REMOTE;
+    assert_eq!(validate_draft(&draft), Err(V2_NOTE.to_string()));
+    let mut draft = draft_from_rule(&remote_rule());
+    draft.kind_index = KIND_INDEX_DYNAMIC;
+    assert_eq!(validate_draft(&draft), Err(V2_NOTE.to_string()));
+    // Edited, a stored one is checked like any other rule.
+    let mut draft = draft_from_rule(&remote_rule());
+    draft.bind_port = "10000".to_string();
+    let edited = ForwardRule {
+        bind_port: 10000,
+        ..remote_rule()
+    };
+    assert_eq!(validate_draft(&draft), Ok(edited));
+    draft.bind_port = "many".to_string();
+    assert!(validate_draft(&draft).is_err());
 }
 
 #[test]
