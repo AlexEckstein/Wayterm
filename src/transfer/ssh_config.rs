@@ -277,8 +277,9 @@ impl Scanner {
     }
 
     /// The files `path` names: itself, or — when its file name holds `*`
-    /// or `?` — the matching entries of its directory, sorted. A matchless
-    /// glob names nothing, as in OpenSSH.
+    /// or `?` — the matching entries of its directory, sorted. As in
+    /// OpenSSH, a matchless glob names nothing and a dot file only matches
+    /// a pattern that starts with a dot.
     fn expand_glob(&mut self, path: &Path) -> Vec<PathBuf> {
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if !file_name.contains(['*', '?']) {
@@ -298,9 +299,10 @@ impl Scanner {
         let mut matches: Vec<PathBuf> = entries
             .filter_map(Result::ok)
             .filter(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| wildcard_match(file_name, n))
+                e.file_name().to_str().is_some_and(|n| {
+                    let dot_matches = !n.starts_with('.') || file_name.starts_with('.');
+                    dot_matches && wildcard_match(file_name, n)
+                })
             })
             .map(|e| e.path())
             .collect();

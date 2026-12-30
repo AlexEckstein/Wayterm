@@ -524,6 +524,27 @@ fn ssh_config_include_chain() {
     );
 }
 
+/// As in glob(7), only a pattern that starts with a dot matches a dot file.
+#[test]
+fn ssh_config_include_glob_skips_dot_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    fs::create_dir(base.join("config.d")).unwrap();
+    fs::write(base.join("config.d/work"), "Host web\n  HostName visible\n").unwrap();
+    let hidden = "Host web\n  HostName hidden\nHost old\n";
+    fs::write(base.join("config.d/.work"), hidden).unwrap();
+
+    let (_, sessions, _) = ssh("Include config.d/*\n", Some(base));
+    assert_eq!(find(&sessions, "web").host.as_deref(), Some("visible"));
+    assert_eq!(sessions.len(), 1);
+    let (_, sessions, _) = ssh("Include config.d/?work\n", Some(base));
+    assert!(sessions.is_empty(), "`?` does not match a leading dot");
+    for pattern in ["config.d/.w*", "config.d/.work"] {
+        let (_, sessions, _) = ssh(&format!("Include {pattern}\n"), Some(base));
+        assert_eq!(find(&sessions, "web").host.as_deref(), Some("hidden"));
+    }
+}
+
 #[test]
 fn ssh_config_include_inside_host_applies_to_that_host() {
     let dir = tempfile::tempdir().unwrap();

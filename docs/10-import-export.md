@@ -102,10 +102,11 @@ source, though only the JSON reader sets more than a key path:
   neither;
 - `Include` is followed where it appears: relative paths resolve against
   the chosen file's directory (else `~/.ssh`), `~/` is expanded, globs
-  match files, at most 5 levels deep and cycle-safe; non-regular files
-  are skipped with a warning; an included file's `Host` lines count only
-  where the block holding the `Include` applies, and an alias `ssh` would
-  never apply its own block to is a warning;
+  match files (a dot file only if the pattern starts with a dot), at most
+  5 levels deep and cycle-safe; non-regular files are skipped with a
+  warning; an included file's `Host` lines count only where the block
+  holding the `Include` applies, and an alias `ssh` would never apply its
+  own block to is a warning;
 - mapped: `HostName` (`%h` and `%%` expanded; a value with any other
   token is a warning and kept as written), `Port`, `User`, `IdentityFile`
   (the key path, and with it the key method unless the path holds a `%`
