@@ -213,8 +213,10 @@ impl TerminalBackend for GhosttyBackend {
         self.engine().selection_text()
     }
 
+    /// Blank cells are no text: the clipboard keeps what it holds, as
+    /// PRIMARY does.
     fn copy_selection(&self) {
-        if let Some(text) = self.selected_text() {
+        if let Some(text) = self.selected_text().filter(|text| !text.is_empty()) {
             self.view.clipboard().set_text(&text);
         }
     }

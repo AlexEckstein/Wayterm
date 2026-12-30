@@ -977,6 +977,16 @@ fn primary_selection(
     backend.write(b"\x1b[?1000l");
     while rx.try_recv().is_ok() {}
     settings.set_gtk_enable_primary_paste(primary_paste);
+
+    // Blank cells hold no text to copy: the clipboard keeps what it has.
+    view.clipboard().set_text("kept");
+    view.press(none, 40_000, at(0, 3));
+    view.drag_to(none, at(6, 3));
+    view.release(none, at(6, 3));
+    assert_eq!(backend.selected_text().as_deref(), Some(""));
+    backend.copy_selection();
+    let copied = context.block_on(view.clipboard().read_text_future());
+    assert_eq!(copied.unwrap().as_deref(), Some("kept"));
 }
 
 /// Hovering a link underlines it and sets the cursor, Ctrl+click opens

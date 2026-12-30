@@ -479,7 +479,9 @@ says so (§Backend selection).
   indentation included, each then dragging by word or line. A selection
   reaches PRIMARY when
   the button is released, and Select All at once; a click that selects
-  nothing leaves PRIMARY alone. A middle click pastes like the Paste
+  nothing leaves PRIMARY alone. A selection of blank cells holds no text,
+  so neither it nor Copy replaces what PRIMARY or the clipboard holds. A
+  middle click pastes like the Paste
   action, bracketed when the program enabled mode 2004, unless the
   desktop turned middle-click paste off (`gtk-enable-primary-paste`).
 
