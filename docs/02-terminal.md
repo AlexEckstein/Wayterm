@@ -123,15 +123,18 @@ flow control (doc 01 §Threading model).
 
 `src/terminal/vte.rs`, the GTK4 VTE widget (`vte4`):
 
-- **Size.** `resize-window` only reports child-initiated resizes. Pane and
-  window resizes surface as new row and column counts on
-  `contents-changed`, which also fires on every byte of output, so only a
-  changed grid is sent as `SizeChange`. Counts are clamped to at least 1.
+- **Size.** Pane and window resizes surface as new row and column counts
+  on `contents-changed`, which also fires on every byte of output, so only
+  a changed grid is sent as `SizeChange`. Counts are clamped to at least 1.
+  A program's request for another size (`resize-window`) is ignored: the
+  widget does not resize for it, so the PTY keeps the grid's size.
 - **Input.** `commit` sends `DataOut`. `send_input` calls `feed_child`,
   which emits `commit`, so injected input reaches every `commit` listener
   like a keystroke. The vte4 `commit` binding reads its text as a
   NUL-terminated UTF-8 string, so bytes it cannot carry (invalid UTF-8,
-  NUL) are queued as `DataOut` directly instead, still in order.
+  NUL) are queued as `DataOut` directly instead, still in order. A key
+  that types a NUL (Ctrl+Space, Ctrl+@) has only `commit`, so the handler
+  restores it from the byte count the signal carries.
 - **Search** sets a PCRE2 regex (case-sensitive) with wrap-around. The
   current match is the selection, and a lone match stays selected when
   stepped; an empty or invalid query clears it.
@@ -143,8 +146,9 @@ flow control (doc 01 §Threading model).
   its colors. An unknown name changes nothing.
 - **Clear and reset** both call `reset(true, true)`: screen and
   scrollback.
-- **SIXEL** is reported from the runtime VTE version (≥ 0.62), never
-  hardcoded. VTE has no Kitty graphics.
+- **SIXEL** is turned on in the widget, and `features()` reports what the
+  widget then says, so a VTE library built without SIXEL reports none.
+  VTE has no Kitty graphics.
 - **Opacity** is the default background's alpha
   (`set_color_background`), kept across scheme changes (§Opacity).
   VTE's own stylesheet paints the widget's CSS background under the
@@ -432,19 +436,30 @@ says so (§Backend selection).
   focus starts the blink over with the cursor on.
 - **Input.** Keys go to the input method first (§Input methods), then
   through libghostty-vt's key encoder, so cursor-key
-  and Kitty keyboard modes apply. Shift+PageUp/PageDown scroll a page and
+  and Kitty keyboard modes apply. The encoder is told which key it was by
+  what the key types, so Latin layouts keep their own letters; a key that
+  types another script (Cyrillic, Greek, Hebrew, …: anything past the
+  Latin blocks) is told by its position, as a US keyboard labels it, so
+  Ctrl chords work there too. Shift that only chose the text is spent on
+  it, so under the Kitty protocol a typed capital or symbol stays text;
+  where a key is reported as a code, it is what the key types unshifted,
+  from the keymap. With Num Lock off the keypad's navigation keys send
+  what the main ones do (the Kitty protocol names them as keypad keys).
+  Shift+PageUp/PageDown scroll a page and
   Shift+Home/End jump to the top and bottom, as in VTE, instead of
   reaching the remote side. Ctrl+Shift+Up/Down jump between shell prompts
   and Ctrl+Shift+O selects a command's output (§Prompt marks and command
   output). Each mouse event goes one of three ways
   (`route` in `view/input.rs`, read from the terminal's modes per event):
   - **Reported** while the program tracks the mouse (mode 9, 1000, 1002
-    or 1003): presses, drags and releases of the primary, middle and
+    or 1003; the one set last counts, and resetting any of them ends
+    tracking, as in xterm): presses, drags and releases of the primary, middle and
     right buttons, motion, and the wheel (vertical as buttons 4 and 5,
     horizontal as 6 and 7) go through libghostty-vt's mouse encoder,
     which the terminal's modes also give its format — X10 bytes unless
     the program picked SGR (1006), UTF-8, urxvt or SGR-pixels — and which
-    drops what the tracking mode does not report. A reported press
+    drops what the tracking mode does not report. Motion is reported once
+    per cell entered, and every move under SGR-pixels. A reported press
     selects nothing and ends any click sequence. A press decides for its
     whole drag, so a reported press always gets its release and a local
     one never does. Each report is a `DataOut` chunk of its own, so macro
@@ -465,8 +480,11 @@ says so (§Backend selection).
   indentation included, each then dragging by word or line. A selection
   reaches PRIMARY when
   the button is released, and Select All at once; a click that selects
-  nothing leaves PRIMARY alone. A middle click pastes like the Paste
-  action, bracketed when the program enabled mode 2004.
+  nothing leaves PRIMARY alone. A selection of blank cells holds no text,
+  so neither it nor Copy replaces what PRIMARY or the clipboard holds. A
+  middle click pastes like the Paste
+  action, bracketed when the program enabled mode 2004, unless the
+  desktop turned middle-click paste off (`gtk-enable-primary-paste`).
 
   Holding Shift keeps a press, its drag, a middle click and the wheel
   local even while the program tracks the mouse. The wheel counts three rows per notch by default,
@@ -475,7 +493,9 @@ says so (§Backend selection).
   sends one report or key per row. The horizontal wheel counts columns
   the same way, on its own carry and by cell width, one report per
   column. With mode 1004 set, keyboard focus
-  entering and leaving the widget sends `CSI I` and `CSI O`.
+  entering and leaving the widget sends `CSI I` and `CSI O`. Keys, pastes
+  and composing bring a scrolled-back viewport to the cursor; mouse and
+  focus reports leave it where it is.
 - **Input methods.** IBus, Fcitx, dead keys and Compose reach the view
   through a `GtkIMMulticontext` (`view/im.rs`), which sees every press
   and release after the hotkey engine's capture phase (doc 11) and before
@@ -825,7 +845,8 @@ power, VTE 0.84.1, two runs agreeing within 10%:
 - **The kept directory has no consumer** (§Reported directory), and only
   OSC 7 fills it: a shell that reports nothing, as many do over SSH (doc
   07 §Following the shell), leaves it empty, and probes do not update it.
-- **VTE:** no Kitty graphics. Search steps between rows, reaching only
+- **VTE:** no Kitty graphics, and SIXEL only where the distribution built
+  VTE with it. Search steps between rows, reaching only
   the first match on each. `features()` reports URL detection, but no
   match is registered with the widget, so links are not lit or opened.
   There are no OSC 133 prompt marks either, so prompt scrolling and

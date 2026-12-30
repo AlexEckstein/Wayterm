@@ -415,9 +415,17 @@ impl Engine {
 
     /// One key press, encoded for the terminal's current modes; empty when
     /// the key produces nothing.
-    pub fn encode_key(&self, keysym: u32, unshifted: u32, mods: u32, text: &str) -> Vec<u8> {
+    pub fn encode_key(
+        &self,
+        keysym: u32,
+        keycode: u32,
+        unshifted: u32,
+        mods: u32,
+        text: &str,
+    ) -> Vec<u8> {
         let key = ffi::WtKey {
             keysym,
+            keycode,
             unshifted,
             mods,
             utf8: text.as_ptr().cast(),
@@ -434,20 +442,63 @@ impl Engine {
         unsafe { ffi::wt_ghostty_dec_mode(self.ptr(), value) }
     }
 
-    /// The program's mouse modes; with several tracking modes set, the
-    /// one reporting the most wins.
+    /// What the mouse encoder will report, found by asking it. The mode
+    /// bits can disagree: resetting any tracking mode ends tracking, as in
+    /// xterm, while the others' bits stay set.
+    fn tracking(&self) -> Option<Tracking> {
+        let reports = |action, button| {
+            let event = MouseEvent {
+                action,
+                button,
+                mods: 0,
+                x: 0.0,
+                y: 0.0,
+                width: 1,
+                height: 1,
+                cell_w: 1,
+                cell_h: 1,
+                any_pressed: u32::from(button != ffi::BUTTON_NONE),
+            };
+            !self.encode_mouse(&event).is_empty()
+        };
+        if !reports(ffi::MOUSE_PRESS, ffi::BUTTON_LEFT) {
+            None
+        } else if reports(ffi::MOUSE_MOTION, ffi::BUTTON_NONE) {
+            Some(Tracking::Any)
+        } else if reports(ffi::MOUSE_MOTION, ffi::BUTTON_LEFT) {
+            Some(Tracking::Button)
+        } else if reports(ffi::MOUSE_RELEASE, ffi::BUTTON_LEFT) {
+            Some(Tracking::Normal)
+        } else {
+            Some(Tracking::X10)
+        }
+    }
+
+    /// Whether reports give the position in pixels (SGR-Pixels), so that
+    /// motion within a cell is news: two pixels of one cell then encode
+    /// differently. Meaningful while the mouse is tracked.
+    pub fn reports_pixels(&self) -> bool {
+        let press = |x| {
+            self.encode_mouse(&MouseEvent {
+                action: ffi::MOUSE_PRESS,
+                button: ffi::BUTTON_LEFT,
+                mods: 0,
+                x,
+                y: 0.0,
+                width: 2,
+                height: 1,
+                cell_w: 2,
+                cell_h: 1,
+                any_pressed: 1,
+            })
+        };
+        press(0.0) != press(1.0)
+    }
+
+    /// The program's mouse modes.
     pub fn mouse_modes(&self) -> MouseModes {
-        let tracking = [
-            (1003, Tracking::Any),
-            (1002, Tracking::Button),
-            (1000, Tracking::Normal),
-            (9, Tracking::X10),
-        ]
-        .into_iter()
-        .find(|&(mode, _)| self.dec_mode(mode))
-        .map(|(_, tracking)| tracking);
         MouseModes {
-            tracking,
+            tracking: self.tracking(),
             alt_scroll: self.dec_mode(1007),
             alt_screen: self.dec_mode(1047) || self.dec_mode(1049),
         }

@@ -51,19 +51,18 @@ impl VteBackend {
 
         let input = sender.clone();
         let commit = sender.clone();
-        terminal.connect_commit(move |_, data, _| {
-            commit.send(TerminalEvent::DataOut(data.as_bytes().to_vec()));
-        });
-
-        // `resize-window` reports child-initiated resizes as (cols, rows).
-        let resize = sender.clone();
-        terminal.connect_resize_window(move |_, cols, rows| {
-            resize.send(TerminalEvent::SizeChange { rows, cols });
+        terminal.connect_commit(move |_, data, size| {
+            // The binding reads the text as a C string, which stops at the
+            // NUL a key such as Ctrl+Space types. `size` counts it.
+            let mut bytes = data.as_bytes().to_vec();
+            bytes.resize(size as usize, 0);
+            commit.send(TerminalEvent::DataOut(bytes));
         });
 
         // Widget allocation changes (pane drags, window resizes) only show up
         // as new row/column counts on `contents-changed`, which also fires on
-        // every byte of output — so only a changed grid is sent.
+        // every byte of output — so only a changed grid is sent. A program's
+        // `resize-window` request is not connected: nothing resizes for it.
         let last = Cell::new(grid_from_counts(
             terminal.row_count(),
             terminal.column_count(),
@@ -78,6 +77,8 @@ impl VteBackend {
             }
         });
 
+        // Off by default. A library built without SIXEL stays off.
+        terminal.set_enable_sixel(true);
         clear_css_background_when_translucent();
         options::follow_options(&terminal);
         Self {
@@ -155,6 +156,7 @@ impl TerminalBackend for VteBackend {
     /// `commit` listeners included. The `commit` binding reads its text
     /// as a NUL-terminated UTF-8 string, so anything else (`<0xFF>`,
     /// `<Ctrl-@>`) joins the same queue directly instead — still in order.
+    /// A typed NUL has only that signal, whose byte count restores it.
     fn send_input(&self, data: &[u8]) {
         if std::str::from_utf8(data).is_ok() && !data.contains(&0) {
             self.terminal.feed_child(data);
@@ -168,20 +170,13 @@ impl TerminalBackend for VteBackend {
     }
 
     fn features(&self) -> TerminalFeatures {
-        // SAFETY: plain getters for the loaded library's version.
-        let (major, minor) = unsafe {
-            (
-                vte4::ffi::vte_get_major_version(),
-                vte4::ffi::vte_get_minor_version(),
-            )
-        };
         TerminalFeatures {
             search: true,
             color_schemes: true,
             scrollback_search: true,
             url_detection: true,
-            // SIXEL landed in VTE 0.62 — a runtime check, never a hardcode.
-            sixel_graphics: (major, minor) >= (0, 62),
+            // What the widget says: only the library knows its build.
+            sixel_graphics: self.terminal.enables_sixel(),
             kitty_graphics: false,
             custom_fonts: true,
             reflow: true,

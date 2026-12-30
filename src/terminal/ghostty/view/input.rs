@@ -36,10 +36,10 @@ impl GhosttyView {
     pub(super) fn install_input(&self) {
         let keys = gtk4::EventControllerKey::new();
         let view = self.downgrade();
-        keys.connect_key_pressed(move |keys, keyval, _, state| {
-            let handled = view
-                .upgrade()
-                .is_some_and(|view| view.key_event(keyval, state, || view.im_filter(keys)));
+        keys.connect_key_pressed(move |keys, keyval, keycode, state| {
+            let handled = view.upgrade().is_some_and(|view| {
+                view.key_event(keyval, keycode, state, || view.im_filter(keys))
+            });
             if handled {
                 glib::Propagation::Stop
             } else {
@@ -306,10 +306,13 @@ impl GhosttyView {
     }
 
     /// Middle button down: paste PRIMARY, bracketed when the program
-    /// enabled mode 2004, unless the program tracks the mouse.
+    /// enabled mode 2004, unless the program tracks the mouse or the
+    /// desktop turned middle-click paste off.
     pub(super) fn paste_primary(&self, state: gdk::ModifierType) {
         let Some(shared) = self.shared() else { return };
-        if route(shared.engine.mouse_modes(), state, false) != Route::Local {
+        if !self.settings().is_gtk_enable_primary_paste()
+            || route(shared.engine.mouse_modes(), state, false) != Route::Local
+        {
             return;
         }
         let clipboard = self.primary_clipboard();
@@ -359,7 +362,7 @@ impl GhosttyView {
     pub(super) fn focus_changed(&self, gained: bool) {
         self.im_focus(gained);
         if let Some(shared) = self.shared() {
-            shared.input(shared.engine.encode_focus(gained));
+            shared.report(shared.engine.encode_focus(gained));
         }
         self.imp().focused.set(gained);
         self.stop_blink();
@@ -391,7 +394,7 @@ impl GhosttyView {
             }
             Route::Arrows => {
                 let keysym = if rows < 0 { ARROW_UP } else { ARROW_DOWN };
-                shared.input(shared.engine.encode_key(keysym, 0, 0, "").repeat(count));
+                shared.input(shared.engine.encode_key(keysym, 0, 0, 0, "").repeat(count));
             }
         }
         self.queue_draw();
@@ -434,7 +437,7 @@ impl GhosttyView {
         // One report per chunk, as VTE sends them: the macro recorder
         // skips reports chunk by chunk (doc 12).
         for _ in 0..count {
-            shared.input(report.clone());
+            shared.report(report.clone());
         }
     }
 
@@ -472,11 +475,12 @@ impl GhosttyView {
     ) {
         self.imp().motion_cell.set(Some(self.cell_at(at.0, at.1)));
         let event = self.mouse_event(action, button, state, at);
-        shared.input(shared.engine.encode_mouse(&event));
+        shared.report(shared.engine.encode_mouse(&event));
         self.queue_draw();
     }
 
-    /// Send motion to the program once per cell entered.
+    /// Send motion to the program: once per cell entered, or every move
+    /// where it is told pixels.
     fn report_motion(
         &self,
         shared: &Shared,
@@ -485,27 +489,28 @@ impl GhosttyView {
         at: (f64, f64),
     ) {
         let cell = Some(self.cell_at(at.0, at.1));
-        if self.imp().motion_cell.replace(cell) != cell {
+        if self.imp().motion_cell.replace(cell) != cell || shared.engine.reports_pixels() {
             let event = self.mouse_event(ffi::MOUSE_MOTION, button, state, at);
-            shared.input(shared.engine.encode_mouse(&event));
+            shared.report(shared.engine.encode_mouse(&event));
         }
     }
 
     /// Encode a key press with the text its keyval stands for.
-    pub(super) fn key(&self, keyval: gdk::Key, state: gdk::ModifierType) -> bool {
+    pub(super) fn key(&self, keyval: gdk::Key, keycode: u32, state: gdk::ModifierType) -> bool {
         let text: String = keyval
             .to_unicode()
             .filter(|c| !c.is_control())
             .map(String::from)
             .unwrap_or_default();
-        self.key_with_text(keyval, state, &text)
+        self.key_with_text(keyval, keycode, state, &text)
     }
 
     /// Encode a key press producing `text`; `false` lets it propagate
-    /// (modifier-only keys).
+    /// (modifier-only keys). `keycode` is the physical key.
     pub(super) fn key_with_text(
         &self,
         keyval: gdk::Key,
+        keycode: u32,
         state: gdk::ModifierType,
         text: &str,
     ) -> bool {
@@ -525,10 +530,10 @@ impl GhosttyView {
             return true;
         }
         let mods = mods(state);
-        let unshifted = keyval.to_lower().to_unicode().map_or(0, u32::from);
+        let unshifted = self.unshifted(keyval, keycode);
         let bytes = shared
             .engine
-            .encode_key(keyval.into_glib(), unshifted, mods, text);
+            .encode_key(keyval.into_glib(), keycode, unshifted, mods, text);
         if bytes.is_empty() {
             return false;
         }
@@ -537,6 +542,20 @@ impl GhosttyView {
         shared.input(bytes);
         self.queue_draw();
         true
+    }
+
+    /// The codepoint the key `keycode` types with no modifier, in the layout
+    /// that gave `keyval`: how the Kitty protocol names a key. Where the
+    /// keymap says nothing, the keyval's own, lowercased.
+    fn unshifted(&self, keyval: gdk::Key, keycode: u32) -> u32 {
+        let keys = self.display().map_keycode(keycode).unwrap_or_default();
+        let layout = keys.iter().find(|(_, key)| *key == keyval);
+        let layout = layout.map(|(at, _)| at.group());
+        keys.iter()
+            .find(|(at, _)| Some(at.group()) == layout && at.level() == 0)
+            .and_then(|(_, key)| key.to_unicode())
+            .or_else(|| keyval.to_lower().to_unicode())
+            .map_or(0, u32::from)
     }
 }
 
@@ -602,7 +621,8 @@ fn wheel_rows(
 }
 
 /// Shift+PageUp/PageDown scroll a page of `rows`, Shift+Home/End to the
-/// top/bottom, as VTE does; other modifiers let the key reach the remote.
+/// top/bottom, as VTE does, on the keypad too; other modifiers let the key
+/// reach the remote.
 /// The modifiers a local key is told apart by; Caps Lock does not count.
 fn key_mods(state: gdk::ModifierType) -> gdk::ModifierType {
     state
@@ -629,10 +649,10 @@ fn scroll_key(keyval: gdk::Key, state: gdk::ModifierType, rows: u16) -> Option<S
     }
     let page = isize::try_from(rows.max(1)).unwrap_or(isize::MAX);
     match keyval {
-        gdk::Key::Page_Up => Some(Scroll::By(-page)),
-        gdk::Key::Page_Down => Some(Scroll::By(page)),
-        gdk::Key::Home => Some(Scroll::Top),
-        gdk::Key::End => Some(Scroll::Bottom),
+        gdk::Key::Page_Up | gdk::Key::KP_Page_Up => Some(Scroll::By(-page)),
+        gdk::Key::Page_Down | gdk::Key::KP_Page_Down => Some(Scroll::By(page)),
+        gdk::Key::Home | gdk::Key::KP_Home => Some(Scroll::Top),
+        gdk::Key::End | gdk::Key::KP_End => Some(Scroll::Bottom),
         _ => None,
     }
 }
@@ -764,6 +784,11 @@ mod tests {
         assert_eq!(page(gdk::Key::Home), Some(Scroll::Top));
         assert_eq!(page(gdk::Key::End), Some(Scroll::Bottom));
         assert_eq!(page(gdk::Key::A), None);
+        // The keypad's, too.
+        assert_eq!(page(gdk::Key::KP_Page_Up), Some(Scroll::By(-24)));
+        assert_eq!(page(gdk::Key::KP_Page_Down), Some(Scroll::By(24)));
+        assert_eq!(page(gdk::Key::KP_Home), Some(Scroll::Top));
+        assert_eq!(page(gdk::Key::KP_End), Some(Scroll::Bottom));
         // Caps Lock does not count; no Shift or more modifiers go remote.
         let caps = shift | gdk::ModifierType::LOCK_MASK;
         assert!(scroll_key(gdk::Key::Page_Up, caps, 24).is_some());

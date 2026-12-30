@@ -101,6 +101,14 @@ impl Shared {
     fn input(&self, data: Vec<u8>) {
         if !data.is_empty() {
             self.engine.scroll(Scroll::Bottom);
+            self.report(data);
+        }
+    }
+
+    /// Bytes for the remote side that nobody typed, such as mouse and
+    /// focus reports: the viewport stays where it is.
+    fn report(&self, data: Vec<u8>) {
+        if !data.is_empty() {
             for watch in each(&self.watchers.input) {
                 watch(&data);
             }
@@ -205,8 +213,10 @@ impl TerminalBackend for GhosttyBackend {
         self.engine().selection_text()
     }
 
+    /// Blank cells are no text: the clipboard keeps what it holds, as
+    /// PRIMARY does.
     fn copy_selection(&self) {
-        if let Some(text) = self.selected_text() {
+        if let Some(text) = self.selected_text().filter(|text| !text.is_empty()) {
             self.view.clipboard().set_text(&text);
         }
     }

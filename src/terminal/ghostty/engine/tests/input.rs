@@ -4,18 +4,89 @@ use super::*;
 fn keys_follow_terminal_modes() {
     let engine = engine();
     assert_eq!(
-        engine.encode_key(u32::from('a'), u32::from('a'), 0, "a"),
+        engine.encode_key(u32::from('a'), 0, u32::from('a'), 0, "a"),
         b"a"
     );
-    assert_eq!(engine.encode_key(0xff0d, 0, 0, "\r"), b"\r");
+    assert_eq!(engine.encode_key(0xff0d, 0, 0, 0, "\r"), b"\r");
     assert_eq!(
-        engine.encode_key(u32::from('c'), u32::from('c'), ffi::MOD_CTRL, "c"),
+        engine.encode_key(u32::from('c'), 0, u32::from('c'), ffi::MOD_CTRL, "c"),
         b"\x03"
     );
-    assert_eq!(engine.encode_key(0xff52, 0, 0, ""), b"\x1b[A");
+    assert_eq!(engine.encode_key(0xff52, 0, 0, 0, ""), b"\x1b[A");
     // DECCKM (application cursor keys) switches arrows to SS3.
     engine.write(b"\x1b[?1h");
-    assert_eq!(engine.encode_key(0xff52, 0, 0, ""), b"\x1bOA");
+    assert_eq!(engine.encode_key(0xff52, 0, 0, 0, ""), b"\x1bOA");
+}
+
+#[test]
+fn ctrl_chords_work_on_a_non_latin_layout() {
+    let engine = engine();
+    // Russian layout: the physical C key (keycode 54) types a Cyrillic es.
+    let es = |mods| engine.encode_key(0x06d3, 54, 0x0441, mods, "с");
+    assert_eq!(es(ffi::MOD_CTRL), b"\x03");
+    assert_eq!(es(0), "с".as_bytes());
+    // Ctrl+Alt keeps its escape prefix.
+    assert_eq!(es(ffi::MOD_CTRL | ffi::MOD_ALT), b"\x1b\x03");
+    // The Kitty protocol names the key by what the layout types.
+    engine.write(b"\x1b[>1u");
+    assert_eq!(es(ffi::MOD_CTRL), b"\x1b[1089;5u");
+}
+
+#[test]
+fn ctrl_chords_go_by_what_a_latin_layout_types() {
+    let engine = engine();
+    // Dvorak: the key where QWERTY has I types c.
+    let c = engine.encode_key(u32::from('c'), 31, u32::from('c'), ffi::MOD_CTRL, "c");
+    assert_eq!(c, b"\x03");
+    // AZERTY: e-acute sits on the US 2, whose Ctrl chord is NUL; the letter
+    // stays itself.
+    let e_acute = engine.encode_key(0xe9, 11, 0xe9, ffi::MOD_CTRL, "é");
+    assert_eq!(e_acute, b"\x1b[233;5u");
+}
+
+#[test]
+fn shift_that_made_the_text_is_not_a_modifier_under_kitty_keys() {
+    let engine = engine();
+    engine.write(b"\x1b[>1u");
+    let shift = ffi::MOD_SHIFT;
+    let capital = |mods| engine.encode_key(u32::from('A'), 38, u32::from('a'), mods, "A");
+    let bang = |mods| engine.encode_key(u32::from('!'), 10, u32::from('1'), mods, "!");
+    assert_eq!(capital(shift), b"A");
+    assert_eq!(bang(shift), b"!");
+    // With another modifier, and on keys that type nothing, it counts.
+    assert_eq!(capital(shift | ffi::MOD_ALT), b"\x1b[97;4u");
+    assert_eq!(capital(shift | ffi::MOD_CTRL), b"\x1b[97;6u");
+    assert_eq!(engine.encode_key(0xff0d, 36, 13, shift, ""), b"\x1b[13;2u");
+    // Reporting every key names the unshifted one, Shift and all.
+    engine.write(b"\x1b[>9u");
+    assert_eq!(capital(shift), b"\x1b[97;2u");
+    assert_eq!(bang(shift), b"\x1b[49;2u");
+}
+
+#[test]
+fn the_keypad_navigates_with_num_lock_off() {
+    let engine = engine();
+    // KP_Home through KP_Delete, in keysym order.
+    let sent: Vec<Vec<u8>> = (0xff95..=0xff9f)
+        .map(|keysym| engine.encode_key(keysym, 0, 0, 0, ""))
+        .collect();
+    let expected: [&[u8]; 11] = [
+        b"\x1b[H",  // Home
+        b"\x1b[D",  // Left
+        b"\x1b[A",  // Up
+        b"\x1b[C",  // Right
+        b"\x1b[B",  // Down
+        b"\x1b[5~", // Page Up
+        b"\x1b[6~", // Page Down
+        b"\x1b[F",  // End
+        b"\x1b[E",  // Begin, the 5
+        b"\x1b[2~", // Insert
+        b"\x1b[3~", // Delete
+    ];
+    assert_eq!(sent, expected);
+    // Application cursor keys apply, as on the main keys.
+    engine.write(b"\x1b[?1h");
+    assert_eq!(engine.encode_key(0xff97, 0, 0, 0, ""), b"\x1bOA");
 }
 
 #[test]
@@ -79,6 +150,37 @@ fn mouse_modes_report_tracking_alt_scroll_and_the_alt_screen() {
     assert!(engine.mouse_modes().alt_screen);
     engine.write(b"\x1b[?1047l");
     assert!(!engine.mouse_modes().alt_screen);
+}
+
+#[test]
+fn resetting_one_of_two_tracking_modes_ends_tracking() {
+    let engine = engine();
+    engine.write(b"\x1b[?1002h\x1b[?1000h\x1b[?1000l");
+    // Nothing is reported, so the mouse is the view's again.
+    let press = mouse(ffi::MOUSE_PRESS, ffi::BUTTON_LEFT, 0, (1, 1));
+    assert_eq!(engine.encode_mouse(&press), b"");
+    assert_eq!(engine.mouse_modes().tracking, None);
+    // The mode set last decides what is tracked, not the widest one set.
+    engine.write(b"\x1b[?1003h\x1b[?1000h");
+    assert_eq!(engine.mouse_modes().tracking, Some(Tracking::Normal));
+    engine.write(b"\x1b[?9h");
+    assert_eq!(engine.mouse_modes().tracking, Some(Tracking::X10));
+}
+
+#[test]
+fn only_sgr_pixels_reports_positions_in_pixels() {
+    let engine = engine();
+    engine.write(b"\x1b[?1000h");
+    assert!(!engine.reports_pixels(), "X10 bytes");
+    for format in [1005, 1006, 1015] {
+        engine.write(format!("\x1b[?{format}h").as_bytes());
+        assert!(!engine.reports_pixels(), "{format}");
+    }
+    engine.write(b"\x1b[?1016h");
+    assert!(engine.reports_pixels());
+    // The format set last counts.
+    engine.write(b"\x1b[?1006h");
+    assert!(!engine.reports_pixels());
 }
 
 #[test]

@@ -183,6 +183,8 @@ pub struct WtPixels {
 pub struct WtKey {
     /// The GDK keyval (an X11 keysym).
     pub keysym: u32,
+    /// The physical key, as X11 and Wayland number it; 0 if unknown.
+    pub keycode: u32,
     /// The keysym's codepoint without Shift; 0 if none.
     pub unshifted: u32,
     /// `MOD_*` bits.
