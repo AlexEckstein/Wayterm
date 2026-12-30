@@ -104,7 +104,7 @@ address in brackets), `/u:<username>`, `/d:<domain>` (if set), `/w:` and
 - **Environment:** the child gets only `DISPLAY`, `XAUTHORITY`, `PATH`,
   `HOME` and `XDG_RUNTIME_DIR` (the audio socket) — all paths, no secrets.
 - **stderr** goes into a 200-line ring used only for the error view, never
-  logged.
+  logged. Bytes that are not UTF-8 are replaced, not an end to the reading.
 
 ### Credentials
 

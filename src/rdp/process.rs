@@ -278,6 +278,15 @@ pub fn exit_event(status: &std::process::ExitStatus) -> RdpProcessEvent {
     }
 }
 
+/// A line of stderr as text. Lossy: a stray byte costs neither its line nor
+/// the ones after it.
+fn line_text(mut line: Vec<u8>) -> String {
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    String::from_utf8_lossy(&line).into_owned()
+}
+
 /// The last [`RING_CAPACITY`] stderr lines. Never carries the password —
 /// the password is written only to stdin, never to any logged stream.
 #[derive(Debug, Default)]
@@ -453,7 +462,9 @@ impl RdpProcess {
             io::Error::new(io::ErrorKind::BrokenPipe, "xfreerdp stderr not piped")
         })?;
         self.child = Some(child);
-        let mut lines = BufReader::new(stderr).lines();
+        // Raw lines, decoded by `line_text`: `lines()` fails on one that is
+        // not UTF-8.
+        let mut lines = BufReader::new(stderr).split(b'\n');
         let deadline = tokio::time::sleep(self.connected_delay);
         tokio::pin!(deadline);
         let mut timer_done = false;
@@ -463,9 +474,9 @@ impl RdpProcess {
         loop {
             let child = self.child.as_mut().expect("child just stored");
             tokio::select! {
-                line = lines.next_line(), if !stderr_done => {
+                line = lines.next_segment(), if !stderr_done => {
                     match line {
-                        Ok(Some(text)) => self.ring.push(text),
+                        Ok(Some(bytes)) => self.ring.push(line_text(bytes)),
                         // EOF or read error: stop polling stderr, keep
                         // waiting on the timer and the child below.
                         Ok(None) | Err(_) => stderr_done = true,
@@ -480,11 +491,8 @@ impl RdpProcess {
                     // pipe still holds unread lines when wait() returns.
                     // Drain them into the ring (EOF ends it) before
                     // reporting the exit, so error digests are complete.
-                    while let Ok(line) = lines.next_line().await {
-                        match line {
-                            Some(text) => self.ring.push(text),
-                            None => break,
-                        }
+                    while let Ok(Some(bytes)) = lines.next_segment().await {
+                        self.ring.push(line_text(bytes));
                     }
                     let _ = events.send(exit_event(&status)).await;
                     break;

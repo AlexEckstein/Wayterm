@@ -403,6 +403,35 @@ async fn run_against_failing_child_ends_without_connected() {
 }
 
 #[tokio::test]
+async fn a_non_utf8_stderr_line_does_not_end_the_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    // After the first bad line, more than a pipe holds.
+    let bin = fake_binary(
+        &dir,
+        "read -r line\n\
+         printf '\\377\\n' >&2\n\
+         i=0\n\
+         while [ $i -lt 3000 ]; do\n\
+           echo ................................................................ >&2\n\
+           i=$((i+1))\n\
+         done\n\
+         printf '\\377\\r\\n' >&2\n\
+         echo ERRCONNECT_X >&2\n\
+         exit 1",
+    );
+    let mut proc =
+        RdpProcess::new(bin, &test_spec(), None).with_connected_delay(Duration::from_secs(60));
+    let (tx, _rx) = mpsc::channel(8);
+    let password = Zeroizing::new(b"pw".to_vec());
+    tokio::time::timeout(Duration::from_secs(10), proc.run(&password, tx))
+        .await
+        .expect("the child is left blocked on a full pipe")
+        .unwrap();
+    let digest = proc.error_digest();
+    assert_eq!(digest[digest.len() - 2..], ["\u{FFFD}", "ERRCONNECT_X"]);
+}
+
+#[tokio::test]
 async fn spawn_retries_past_transient_text_file_busy() {
     // Holding the binary open for writing makes every exec of it fail
     // with ETXTBSY; releasing it from a timer lets the retry loop in
