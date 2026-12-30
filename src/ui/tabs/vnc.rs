@@ -883,14 +883,17 @@ pub(in crate::ui) mod gtk_tests {
     }
 
     /// Keys and buttons held on the remote are let go when the desktop loses
-    /// the keyboard, to another widget or to another window.
+    /// the keyboard, to another widget, window or tab.
     pub(in crate::ui) fn losing_focus_releases_what_is_held() {
         let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
         let (view, seen) = spy_view(false, red_4x2());
         let area = build_area(&view);
         let entry = gtk4::Entry::new();
+        let notebook = gtk4::Notebook::new();
+        notebook.append_page(&area, None::<&gtk4::Widget>);
+        notebook.append_page(&gtk4::Label::new(None), None::<&gtk4::Widget>);
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        root.append(&area);
+        root.append(&notebook);
         root.append(&entry);
         let window = gtk4::Window::new();
         window.set_child(Some(&root));
@@ -922,6 +925,23 @@ pub(in crate::ui) mod gtk_tests {
         area.grab_focus();
         entry.grab_focus();
         assert_eq!(released(&seen), (vec![], vec![]), "nothing left to let go");
+
+        // A tab switch, with nothing on the other tab to take the keyboard.
+        area.grab_focus();
+        press(gdk::Key::Control_L, 37);
+        released(&seen);
+        notebook.set_current_page(Some(1));
+        // GTK takes the focus off a hidden widget with the next frame.
+        wait_until("the hidden desktop losing the keyboard", || {
+            !area.has_focus()
+        });
+        assert_eq!(
+            released(&seen),
+            (vec![keysym(gdk::Key::Control_L)], vec![]),
+            "another tab"
+        );
+        notebook.set_current_page(Some(0));
+        settle();
 
         // As with Alt+Tab: the window loses the keyboard, the desktop stays
         // its focus widget.
