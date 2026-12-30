@@ -86,6 +86,7 @@ mod gtk_tests {
         super::dialogs::key_setup::gtk_tests::cancelling_goes_back_and_closing_ends_the_setup();
         super::dialogs::key_setup::gtk_tests::the_action_explains_a_refusal();
         super::dialogs::tunnels::gtk_tests::rows_status_and_toggle();
+        super::dialogs::tunnels::gtk_tests::a_gone_dialog_lets_its_status_source_go();
         super::panels::session_tree::gtk_tests::the_menu_offers_key_login_where_it_can_be_set_up();
         super::panels::session_tree::gtk_tests::context_menu_is_reused_and_parented_cleanly();
         super::panels::session_tree::gtk_tests::rows_nest_expand_and_select();

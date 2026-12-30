@@ -44,6 +44,26 @@ pub struct TunnelsDialog {
     rules: RuleEditor,
     vbox: gtk4::Box,
     error: gtk4::Label,
+    /// Goes with the dialog, whether or not it ran.
+    _teardown: Teardown,
+}
+
+/// Lets go of the status source, which stands for the tab's connection, once
+/// the dialog is gone.
+struct Teardown {
+    window: gtk4::ApplicationWindow,
+    /// Paints status updates. It owns the editor, and so the source, which
+    /// holds the sender it waits on: it never ends by itself.
+    drain: glib::JoinHandle<()>,
+}
+
+impl Drop for Teardown {
+    fn drop(&mut self) {
+        self.drain.abort();
+        // The rows' handlers hold the source too, and GTK keeps a window
+        // that was never shown, rows and all.
+        self.window.destroy();
+    }
 }
 
 impl TunnelsDialog {
@@ -97,13 +117,13 @@ impl TunnelsDialog {
 
         // Live updates (the tab.rs pattern): the source broadcasts into
         // this drain, which paints the row's status cell on the GTK thread.
-        // `recv().await` never blocks the UI; the drain ends with the dialog.
+        // `recv().await` never blocks the UI; dropping the dialog ends it.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         if let Some(source) = &source {
             source.subscribe(tx);
         }
         let for_status = rules.clone();
-        glib::MainContext::default().spawn_local(async move {
+        let drain = glib::MainContext::default().spawn_local(async move {
             while let Some(update) = rx.recv().await {
                 if let Some(row) = for_status.rows().get(update.rule_id) {
                     row.show_status(&update.state);
@@ -125,11 +145,16 @@ impl TunnelsDialog {
         vbox.append(&error);
         modal.window.set_child(Some(&vbox));
 
+        let _teardown = Teardown {
+            window: modal.window.clone(),
+            drain,
+        };
         Self {
             modal,
             rules,
             vbox,
             error,
+            _teardown,
         }
     }
 
@@ -228,6 +253,43 @@ pub(in crate::ui) mod gtk_tests {
             ]),
             ..Default::default()
         }
+    }
+
+    /// The status source stands for the SSH connection behind it, so nothing
+    /// of a dialog that is gone may keep it.
+    pub(in crate::ui) fn a_gone_dialog_lets_its_status_source_go() {
+        let session = session_with_rules();
+        let build = |parent: &gtk4::Window| {
+            let source = Arc::new(FakeStatusSource::new(vec![]));
+            let dialog = TunnelsDialog::new(parent, &session, Some(source.clone()));
+            assert!(Arc::strong_count(&source) > 1, "the open dialog holds it");
+            (source, dialog)
+        };
+        let held = |source: &Arc<FakeStatusSource>| {
+            while glib::MainContext::default().iteration(false) {}
+            Arc::strong_count(source) - 1
+        };
+        let parent = gtk4::Window::new();
+
+        // Closed by the user.
+        let (source, dialog) = build(&parent);
+        let window = dialog.modal.window.clone();
+        glib::idle_add_local_once(move || window.close());
+        dialog.run();
+        assert_eq!(held(&source), 0, "closed");
+
+        // Taken down with its parent.
+        let doomed = gtk4::Window::new();
+        let (source, dialog) = build(&doomed);
+        glib::idle_add_local_once(move || doomed.destroy());
+        dialog.run();
+        assert_eq!(held(&source), 0, "destroyed with its parent");
+
+        // Never run.
+        let (source, dialog) = build(&parent);
+        drop(dialog);
+        assert_eq!(held(&source), 0, "never run");
+        parent.destroy();
     }
 
     pub(in crate::ui) fn rows_status_and_toggle() {

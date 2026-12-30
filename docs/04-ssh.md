@@ -825,7 +825,8 @@ dialog still opens for editing and every status reads "no active
 connection". Add rule and Remove edit the list; OK validates (ports
 1–65535, required fields) and saves the rules to the session row; a help
 popover explains each control. The session dialog's SSH group embeds the
-same rule editor, so both accept exactly the same input.
+same rule editor, so both accept exactly the same input. The dialog holds
+the tab's engine, and so its connection, only while it is open.
 
 ## Version anchors
 
