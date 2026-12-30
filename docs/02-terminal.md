@@ -123,10 +123,11 @@ flow control (doc 01 §Threading model).
 
 `src/terminal/vte.rs`, the GTK4 VTE widget (`vte4`):
 
-- **Size.** `resize-window` only reports child-initiated resizes. Pane and
-  window resizes surface as new row and column counts on
-  `contents-changed`, which also fires on every byte of output, so only a
-  changed grid is sent as `SizeChange`. Counts are clamped to at least 1.
+- **Size.** Pane and window resizes surface as new row and column counts
+  on `contents-changed`, which also fires on every byte of output, so only
+  a changed grid is sent as `SizeChange`. Counts are clamped to at least 1.
+  A program's request for another size (`resize-window`) is ignored: the
+  widget does not resize for it, so the PTY keeps the grid's size.
 - **Input.** `commit` sends `DataOut`. `send_input` calls `feed_child`,
   which emits `commit`, so injected input reaches every `commit` listener
   like a keystroke. The vte4 `commit` binding reads its text as a

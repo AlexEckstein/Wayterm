@@ -59,15 +59,10 @@ impl VteBackend {
             commit.send(TerminalEvent::DataOut(bytes));
         });
 
-        // `resize-window` reports child-initiated resizes as (cols, rows).
-        let resize = sender.clone();
-        terminal.connect_resize_window(move |_, cols, rows| {
-            resize.send(TerminalEvent::SizeChange { rows, cols });
-        });
-
         // Widget allocation changes (pane drags, window resizes) only show up
         // as new row/column counts on `contents-changed`, which also fires on
-        // every byte of output — so only a changed grid is sent.
+        // every byte of output — so only a changed grid is sent. A program's
+        // `resize-window` request is not connected: nothing resizes for it.
         let last = Cell::new(grid_from_counts(
             terminal.row_count(),
             terminal.column_count(),

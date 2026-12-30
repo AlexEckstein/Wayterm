@@ -125,5 +125,15 @@ fn vte_search_finds_steps_and_clears() {
     terminal.feed_child(b"\x1b\0");
     assert_eq!(sent(&mut rx), [vec![0], vec![0x1b, 0]]);
 
+    // A program asking for another window size does not get one, so it
+    // must not be told of one.
+    write(&backend, "\x1b[8;50;132t\x1b[40t");
+    let grid = (terminal.row_count() as u32, terminal.column_count() as u32);
+    while let Ok(event) = rx.try_recv() {
+        if let TerminalEvent::SizeChange { rows, cols } = event {
+            assert_eq!((rows, cols), grid);
+        }
+    }
+
     assert_eq!(*logged.lock().unwrap(), Vec::<String>::new(), "VTE log");
 }
