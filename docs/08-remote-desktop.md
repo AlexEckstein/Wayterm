@@ -208,8 +208,19 @@ MIT/Apache-2.0), so no FFI.
   aspect-preserving and centered, padding the source so edge pixels do not
   darken; without it, it is centered 1:1.
 - Keys: GDK keyvals are X11 keysyms, so they are forwarded unchanged;
-  modifiers are key events of their own. Pointer: motion, buttons and the
-  scroll wheel build pointer events, mapped back through the placement.
+  modifiers are key events of their own. A release carries the keysym the
+  press sent, even if the modifiers have changed since and the key now
+  stands for another one. Pointer: motion, buttons and the vertical scroll
+  wheel build pointer events, mapped back through the placement. A wheel
+  notch is one press and release of its button. The small steps of
+  touchpads and high-resolution wheels add up to notches, at 50 pixels of
+  touchpad travel each.
+- Keyboard focus: a connect the user started focuses the desktop, but only
+  while its tab is current. One that finishes in the background leaves the
+  keyboard where it is.
+- When the desktop loses the keyboard, to another widget, tab or window,
+  every key and mouse button held on it is released: a global shortcut or
+  Alt+Tab does not leave its modifier stuck down on the remote.
 - `vnc_options.view_only` suppresses all input.
 
 ### No encryption
@@ -225,6 +236,10 @@ this machine, as with the local end of an SSH forward (doc 04).
 The VNC password resolves through the credential chain as `vnc_password`
 (doc 05) before the engine starts. It stays `Zeroizing` up to the crate
 boundary; the crate copies it into a `String` it gives no way to zeroize.
+
+Closing or retrying the tab cancels the attempt. From then on it raises no
+password prompt, opens no connection and starts no engine; a handshake
+already under way runs to its end and is dropped.
 
 ### vnc-rs 0.6.0 behavior
 
