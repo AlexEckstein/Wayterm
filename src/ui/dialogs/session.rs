@@ -992,11 +992,11 @@ pub(in crate::ui) mod gtk_tests {
         };
         let parent = gtk4::Window::new();
         let dialog = SessionDialog::edit(&parent, &stored, &[], &[]);
-        let (stayed, saved) = drive(
+        let ((stayed, told), saved) = drive(
             dialog,
             |config| Ok(config.id),
             |w, window| {
-                let mut stayed = Vec::new();
+                let (mut stayed, mut told) = (Vec::new(), Vec::new());
                 for typed in ["1920*1080", "1920×1080", "1920x1080"] {
                     w.rdp_resolution.set_text(typed);
                     click_ok(window);
@@ -1005,12 +1005,13 @@ pub(in crate::ui) mod gtk_tests {
                         break;
                     }
                     let message = &w.resolution_message;
-                    assert!(message.is_visible() && message.text().contains("WIDTHxHEIGHT"));
+                    told.push(message.is_visible() && message.text().contains("WIDTHxHEIGHT"));
                 }
-                stayed
+                (stayed, told)
             },
         );
         assert_eq!(stayed, [true, true, false], "saved as {saved:?}");
+        assert_eq!(told, [true, true]);
         let sizes: Vec<_> = saved.iter().map(|c| (c.rdp_width, c.rdp_height)).collect();
         assert_eq!(sizes, [(Some(1920), Some(1080))]);
     }
