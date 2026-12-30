@@ -755,6 +755,27 @@ pub(in crate::ui) fn a_listing_leaves_a_typed_path_alone() {
     settle();
 }
 
+/// OK on a name left as it was renames nothing, spaces at its ends and
+/// all; nor does a name that only gained some.
+pub(in crate::ui) fn an_unedited_name_is_not_renamed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    inner.state.borrow_mut().attach();
+    for (name, typed) in [(" notes ", None), ("plain", Some("plain "))] {
+        show_listing(inner, "/srv", &[entry(name, false)]);
+        inner.widgets.selection.set_selected(1);
+        answer_prompt("Rename", typed, || {});
+        inner.rename_selected();
+        settle();
+        if let Ok(SftpCommand::Rename { from, to, .. }) = rx.try_recv() {
+            panic!("renamed {from:?} to {to:?}");
+        }
+    }
+    sidebar.detach();
+    settle();
+}
+
 /// Dropping the last handle frees the sidebar, and with it the SFTP
 /// task's command sender, so the task ends (doc 07 §Connection model).
 pub(in crate::ui) fn a_dropped_sidebar_is_freed() {

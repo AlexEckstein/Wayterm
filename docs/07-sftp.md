@@ -58,8 +58,9 @@ to the panel it came from; a panel hidden by `toggle_session_tree` comes
 back on SFTP. While focus is in the panel (not its path bar), the
 `sftp_*` shortcuts press the toolbar's Upload, Download, Rename and Delete
 buttons, enabled or not as clicks are (doc 11 §Handlers). Download and
-Upload use file choosers; Rename and New folder ask for a name; Delete
-asks for confirmation. A listing can arrive, or the shell move, while
+Upload use file choosers; Rename and New folder ask for a name, which is
+trimmed of surrounding spaces (a name left as it was renames nothing);
+Delete asks for confirmation. A listing can arrive, or the shell move, while
 one of these or a row's menu is open; what the user then confirms still
 applies in the directory it was started in.
 

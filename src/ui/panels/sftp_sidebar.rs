@@ -695,10 +695,12 @@ impl SidebarInner {
         self.run_simple(|reply| SftpCommand::Mkdir { path, reply });
     }
 
-    /// The name the user types into a prompt, trimmed; `None` for none.
+    /// The name the user types into a prompt, trimmed; `None` for none,
+    /// or for `initial` left as it was, spaces at its ends and all.
     fn ask_name(&self, title: &str, initial: &str) -> Option<String> {
         let typed = prompt_text(self.parent_window().as_ref(), title, initial)?;
-        Some(typed.trim().to_string()).filter(|name| !name.is_empty())
+        let name = typed.trim().to_string();
+        Some(name).filter(|name| typed != initial && !name.is_empty())
     }
 
     /// The directory listed now. An operation that waits for the user
