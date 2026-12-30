@@ -1,9 +1,10 @@
 use std::io::{self, Read};
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
+use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits, TTYPort};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -19,8 +20,11 @@ use crate::transport::types::{
 /// How long one blocking read waits before the reader re-checks its cancel
 /// token. A timeout with no bytes is normal: serial TTYs never EOF.
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
-/// How long a write may stall (e.g. held off by flow control) in total.
+/// How long a write may go without the port taking a byte, as when flow
+/// control holds it off. A slow line that keeps taking bytes is not cut off.
 const WRITE_STALL_LIMIT: Duration = Duration::from_secs(5);
+/// How long a write the port cannot take waits before it tries again.
+const WRITE_RETRY: Duration = Duration::from_millis(10);
 /// How long `disconnect` waits for the reader to notice its cancel token.
 const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -123,7 +127,7 @@ pub struct SerialTransport {
     /// `device@baud`, as the row stores them.
     description: String,
     /// The write side; the reader task owns a cloned handle.
-    port: Option<Arc<Mutex<Box<dyn SerialPort>>>>,
+    port: Option<Arc<Mutex<TTYPort>>>,
     reader_task: Option<JoinHandle<()>>,
     event_tx: mpsc::Sender<TransportEvent>,
     cancel_token: CancellationToken,
@@ -159,15 +163,35 @@ impl SerialTransport {
         err
     }
 
-    fn open(settings: &PortSettings) -> Result<Box<dyn SerialPort>, TransportError> {
-        serialport::new(settings.device.as_str(), settings.baud_rate)
+    fn open(settings: &PortSettings) -> Result<TTYPort, TransportError> {
+        let failed =
+            |e: String| TransportError::ConnectionFailed(format!("{}: {e}", settings.device));
+        let port = serialport::new(settings.device.as_str(), settings.baud_rate)
             .data_bits(settings.data_bits)
             .parity(settings.parity)
             .stop_bits(settings.stop_bits)
             .flow_control(settings.flow_control)
             .timeout(READ_TIMEOUT)
-            .open()
-            .map_err(|e| TransportError::ConnectionFailed(format!("{}: {e}", settings.device)))
+            .open_native()
+            .map_err(|e| failed(e.to_string()))?;
+        set_nonblocking(port.as_raw_fd()).map_err(|e| failed(e.to_string()))?;
+        Ok(port)
+    }
+}
+
+/// `serialport` leaves the port blocking, where a write held off by flow
+/// control waits in the kernel past any limit. The reader's clone shares the
+/// flag.
+fn set_nonblocking(port: RawFd) -> io::Result<()> {
+    // SAFETY: plain fcntl flag updates on a valid fd.
+    let flagged = unsafe {
+        let flags = libc::fcntl(port, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(port, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+    };
+    if flagged {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -186,24 +210,24 @@ fn read_loop(
         match port.read(&mut buf) {
             Ok(0) => {}
             Ok(n) => {
-                if event_tx
-                    .blocking_send(TransportEvent::DataReceived(buf[..n].to_vec()))
-                    .is_err()
-                {
-                    return; // tab closed
+                let event = TransportEvent::DataReceived(buf[..n].to_vec());
+                if !deliver(&event_tx, event, &cancel) {
+                    return; // closed
                 }
             }
             Err(e)
                 if matches!(
                     e.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
                 ) => {}
             Err(_) => {
                 if !cancel.is_cancelled() {
                     // Recorded before it is reported, so `state()` agrees
                     // with the event.
                     state.set(TransportState::Disconnected);
-                    let _ = event_tx.blocking_send(TransportEvent::ConnectionLost);
+                    deliver(&event_tx, TransportEvent::ConnectionLost, &cancel);
                 }
                 return;
             }
@@ -211,17 +235,51 @@ fn read_loop(
     }
 }
 
-/// Write all of `data`, looping over partial writes. Timeouts (flow control
-/// holding us off) retry until [`WRITE_STALL_LIMIT`].
-fn write_all(port: &mut dyn SerialPort, mut data: &[u8]) -> io::Result<()> {
-    let deadline = Instant::now() + WRITE_STALL_LIMIT;
+/// Hand `event` over from the reader's blocking thread, waiting for room
+/// until `cancel` fires: a full channel nobody drains must not keep the
+/// thread, and its handle on the port, past a close. `false` when the
+/// transport or the tab is closed.
+fn deliver(
+    event_tx: &mpsc::Sender<TransportEvent>,
+    event: TransportEvent,
+    cancel: &CancellationToken,
+) -> bool {
+    tokio::runtime::Handle::current().block_on(async {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            sent = event_tx.send(event) => sent.is_ok(),
+        }
+    })
+}
+
+/// Queue what the non-blocking `port` has room for. Not `TTYPort::write`,
+/// which first waits for `POLLOUT`: the kernel raises it only once under 256
+/// bytes are still queued, so a slow line would look held off.
+fn write_some(port: RawFd, data: &[u8]) -> io::Result<usize> {
+    // SAFETY: writing from a slice we borrow, of its length.
+    let n = unsafe { libc::write(port, data.as_ptr().cast(), data.len()) };
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
+}
+
+/// Write all of `data`, looping over partial writes, until the port has taken
+/// nothing for [`WRITE_STALL_LIMIT`] or `cancel` fires.
+fn write_all(port: RawFd, mut data: &[u8], cancel: &CancellationToken) -> io::Result<()> {
+    let mut deadline = Instant::now() + WRITE_STALL_LIMIT;
     while !data.is_empty() {
-        match port.write(data) {
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        match write_some(port, data) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => data = &data[n..],
+            Ok(n) => {
+                data = &data[n..];
+                deadline = Instant::now() + WRITE_STALL_LIMIT;
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline => {}
-            Err(e) => return Err(e),
+            Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
+            Err(_) if Instant::now() >= deadline => return Err(io::ErrorKind::TimedOut.into()),
+            Err(_) => std::thread::sleep(WRITE_RETRY),
         }
     }
     Ok(())
@@ -294,9 +352,10 @@ impl Transport for SerialTransport {
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
         let port = self.port.clone().ok_or(TransportError::Disconnected)?;
         let data = data.to_vec();
+        let cancel = self.cancel_token.clone();
         tokio::task::spawn_blocking(move || {
-            let mut port = port.lock().unwrap_or_else(|e| e.into_inner());
-            write_all(port.as_mut(), &data)
+            let port = port.lock().unwrap_or_else(|e| e.into_inner());
+            write_all(port.as_raw_fd(), &data, &cancel)
         })
         .await
         .map_err(|e| TransportError::ChannelError(e.to_string()))?
@@ -317,6 +376,14 @@ impl Transport for SerialTransport {
 
     fn description(&self) -> String {
         self.description.clone()
+    }
+}
+
+/// A transport dropped without `disconnect` (the tab's close timed out)
+/// still lets go of the port: the reader and a write still under way stop.
+impl Drop for SerialTransport {
+    fn drop(&mut self) {
+        self.cancel_token.cancel();
     }
 }
 

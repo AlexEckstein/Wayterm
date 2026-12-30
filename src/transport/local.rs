@@ -2,8 +2,8 @@
 //! (doc 06 §Local shell).
 
 use std::ffi::{CString, OsStr, OsString};
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,10 +30,21 @@ const REAP_KILL_AFTER: Duration = Duration::from_secs(5);
 /// (`close_range(2)` needs no bound).
 const FALLBACK_CLOSE_LIMIT: libc::c_int = 65_536;
 const REAP_POLL: Duration = Duration::from_millis(20);
+/// How often the reader asks whether the shell has exited.
+const EXIT_POLL: Duration = Duration::from_millis(100);
+/// The most the reader still forwards once the shell has exited. A PTY queues
+/// far less, so all the shell wrote fits, while a job it left behind may
+/// write for ever.
+const EXIT_DRAIN_LIMIT: usize = 64 * 1024;
+/// Where the child keeps its status pipe, just above stderr.
+const STATUS_FD: libc::c_int = 3;
+/// The step a child reports on its status pipe, ahead of the errno.
+const CHDIR_FAILED: u8 = 1;
+const EXEC_FAILED: u8 = 2;
 
 /// The user's shell on a local PTY. The reader task pushes output from the
-/// master side; `EIO` there means the child exited, so it is reaped and
-/// reported as `SessionEnded`.
+/// master side and watches the child: a shell that has exited is reaped and
+/// reported as `SessionEnded`, whatever still holds the PTY.
 pub struct LocalTransport {
     /// The shell as configured; resolved against `$PATH` at connect.
     shell: PathBuf,
@@ -48,7 +59,8 @@ pub struct LocalTransport {
     /// The terminal's measured grid at connect time.
     initial_rows: u32,
     initial_cols: u32,
-    /// Shared with the reader task, which ends the connection on `EIO`.
+    /// Shared with the reader task, which ends the connection when the shell
+    /// exits.
     state: SharedState,
 }
 
@@ -174,6 +186,8 @@ fn spawn_shell(
     let close_limit = libc::c_int::try_from(open_max)
         .unwrap_or(FALLBACK_CLOSE_LIMIT)
         .clamp(3, FALLBACK_CLOSE_LIMIT);
+    // The child says here why it could not start the shell; exec closes it.
+    let (mut status_rx, status_tx) = io::pipe()?;
 
     let mut master: libc::c_int = -1;
     // SAFETY: the out-pointer is valid; null name/termios are allowed.
@@ -192,19 +206,41 @@ fn spawn_shell(
             for signal in 1..32 {
                 libc::signal(signal, libc::SIG_DFL);
             }
-            close_inherited_fds(close_limit);
+            // The terminal sends UTF-8: in canonical mode, Backspace must
+            // erase a whole character, not its last byte.
+            let mut modes: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut modes) == 0 {
+                modes.c_iflag |= libc::IUTF8;
+                libc::tcsetattr(0, libc::TCSANOW, &modes);
+            }
+            // The status pipe moves below the descriptors about to close.
+            if status_tx.as_raw_fd() != STATUS_FD {
+                libc::dup2(status_tx.as_raw_fd(), STATUS_FD);
+            }
+            libc::fcntl(STATUS_FD, libc::F_SETFD, libc::FD_CLOEXEC);
+            close_inherited_fds(STATUS_FD + 1, close_limit);
             if let Some(dir) = &cwd_c
                 && libc::chdir(dir.as_ptr()) != 0
             {
-                libc::_exit(126);
+                give_up(CHDIR_FAILED, 126);
             }
             libc::execve(shell_c.as_ptr(), argv.as_ptr(), envp.as_ptr());
-            libc::_exit(127);
+            give_up(EXEC_FAILED, 127);
         }
     }
 
     // SAFETY: forkpty returned a fresh master fd that nothing else owns.
     let master = unsafe { OwnedFd::from_raw_fd(master) };
+    drop(status_tx);
+    // Returns once the child has exec'd, which closes the pipe, or has said
+    // why it could not.
+    let mut report = Vec::new();
+    let _ = status_rx.read_to_end(&mut report);
+    if let Some(error) = start_failure(&report, shell, cwd) {
+        drop(master);
+        tokio::spawn(reap(pid));
+        return Err(error);
+    }
     let raw = master.as_raw_fd();
     // SAFETY: plain fcntl flag updates on a valid fd.
     let flagged = unsafe {
@@ -222,7 +258,37 @@ fn spawn_shell(
     Ok((master, pid))
 }
 
-/// In the forked child: close every descriptor above stdio, so the shell
+/// In the forked child: report `step` and errno on the status pipe, then
+/// exit with `code`.
+///
+/// # Safety
+///
+/// Child side of a fork only: raw syscalls, async-signal-safe.
+unsafe fn give_up(step: u8, code: libc::c_int) -> ! {
+    let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let [a, b, c, d] = errno.to_ne_bytes();
+    let report = [step, a, b, c, d];
+    // SAFETY: writing a buffer on our stack, of its length, then leaving.
+    unsafe {
+        libc::write(STATUS_FD, report.as_ptr().cast(), report.len());
+        libc::_exit(code)
+    }
+}
+
+/// The error a child's `report` stands for; `None` once it has exec'd.
+fn start_failure(report: &[u8], shell: &Path, cwd: Option<&Path>) -> Option<TransportError> {
+    let (&step, errno) = report.split_first()?;
+    let error = io::Error::from_raw_os_error(i32::from_ne_bytes(errno.try_into().ok()?));
+    let what = match cwd {
+        Some(dir) if step == CHDIR_FAILED => {
+            format!("cannot enter working directory {}", dir.display())
+        }
+        _ => format!("cannot run shell {}", shell.display()),
+    };
+    Some(TransportError::ConnectionFailed(format!("{what}: {error}")))
+}
+
+/// In the forked child: close every descriptor from `first` up, so the shell
 /// inherits only its terminal. Without this it also inherited whatever the
 /// process held without close-on-exec at fork time — notably another
 /// tab's PTY master in the window between `forkpty` and its `FD_CLOEXEC`,
@@ -233,12 +299,12 @@ fn spawn_shell(
 /// # Safety
 ///
 /// Child side of a fork only: raw syscalls, async-signal-safe.
-unsafe fn close_inherited_fds(fallback_limit: libc::c_int) {
-    // SAFETY: close_range(3, ~0U, 0) takes plain integers.
+unsafe fn close_inherited_fds(first: libc::c_int, fallback_limit: libc::c_int) {
+    // SAFETY: close_range(first, ~0U, 0) takes plain integers.
     let closed = unsafe {
         libc::syscall(
             libc::SYS_close_range,
-            libc::c_long::from(3_u32),
+            libc::c_long::from(first),
             libc::c_long::from(u32::MAX),
             libc::c_long::from(0_u32),
         )
@@ -247,7 +313,7 @@ unsafe fn close_inherited_fds(fallback_limit: libc::c_int) {
         return;
     }
     // Kernels before 5.9 have no close_range: close one by one.
-    for fd in 3..fallback_limit {
+    for fd in first..fallback_limit {
         // SAFETY: closing a descriptor we may not hold is a harmless EBADF.
         unsafe { libc::close(fd) };
     }
@@ -282,22 +348,91 @@ async fn reap(pid: libc::pid_t) {
     }
 }
 
+/// Whether the child `pid` has exited. It is left for [`reap`] to collect.
+fn has_exited(pid: libc::pid_t) -> bool {
+    // SAFETY: an all-zero siginfo_t is valid, and waitid only writes to it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: waitid on our own child with a valid siginfo pointer.
+    if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } != 0 {
+        // ECHILD: already collected, so gone.
+        return io::Error::last_os_error().kind() != io::ErrorKind::Interrupted;
+    }
+    // SAFETY: waitid filled in the child's fields, or left them zero.
+    unsafe { info.si_pid() == pid }
+}
+
+/// Return once the shell `pid` has exited. The PTY cannot tell: a job the
+/// shell left behind keeps the slave open.
+async fn wait_for_exit(pid: libc::pid_t) {
+    while !has_exited(pid) {
+        tokio::time::sleep(EXIT_POLL).await;
+    }
+}
+
+/// Read what the non-blocking `master` holds.
+fn read_master(master: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: reading into a buffer we borrow, of the length we pass.
+    let n = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+/// Forward what an exited shell left queued on `master`, at most
+/// [`EXIT_DRAIN_LIMIT`]. `false` when the tab is closed.
+async fn forward_rest(
+    master: RawFd,
+    buf: &mut [u8],
+    event_tx: &mpsc::Sender<TransportEvent>,
+) -> bool {
+    let mut left = EXIT_DRAIN_LIMIT;
+    while left > 0 {
+        match read_master(master, buf) {
+            Ok(n @ 1..) => {
+                let event = TransportEvent::DataReceived(buf[..n].to_vec());
+                if event_tx.send(event).await.is_err() {
+                    return false;
+                }
+                left = left.saturating_sub(n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // Nothing left to read.
+            _ => break,
+        }
+    }
+    true
+}
+
 /// The only read path: push every chunk from the master as `DataReceived`
-/// until the child's side closes (`EIO`), then reap the child and report:
-/// `SessionEnded` when the shell exited, `ConnectionLost` after a read error.
-/// The state is `Disconnected` by the time either arrives.
+/// until the shell `pid` exits or the child's side closes (`EIO`), then reap
+/// the child and report: `SessionEnded` when the shell exited,
+/// `ConnectionLost` after a read error. The state is `Disconnected` by the
+/// time either arrives.
 async fn read_loop(
     master: Arc<AsyncFd<OwnedFd>>,
+    pid: libc::pid_t,
     child_pid: Arc<AtomicI32>,
     state: SharedState,
     event_tx: mpsc::Sender<TransportEvent>,
     cancel: CancellationToken,
 ) {
     let mut buf = vec![0u8; 8192];
+    let shell_exit = wait_for_exit(pid);
+    tokio::pin!(shell_exit);
     let exited = loop {
         let guard = tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
+            // Before the reads, so steady output cannot starve it.
+            () = &mut shell_exit => {
+                if !forward_rest(master.as_raw_fd(), &mut buf, &event_tx).await {
+                    return; // tab closed
+                }
+                break true;
+            }
             guard = master.readable() => guard,
         };
         let mut guard = match guard {
@@ -307,15 +442,7 @@ async fn read_loop(
                 break false;
             }
         };
-        let read = guard.try_io(|fd| {
-            // SAFETY: reading into a buffer we own, of the length we pass.
-            let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(n as usize)
-            }
-        });
+        let read = guard.try_io(|fd| read_master(fd.as_raw_fd(), &mut buf));
         match read {
             Err(_would_block) => continue,
             Ok(Ok(0)) => break true,
@@ -326,7 +453,7 @@ async fn read_loop(
                 }
             }
             Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-            // EIO: every slave fd is closed — the shell exited.
+            // EIO: every slave fd is closed.
             Ok(Err(e)) if e.raw_os_error() == Some(libc::EIO) => break true,
             Ok(Err(e)) => {
                 let _ = event_tx.try_send(TransportEvent::Error(e.to_string()));
@@ -351,9 +478,11 @@ async fn read_loop(
 #[async_trait]
 impl Transport for LocalTransport {
     async fn connect(&mut self) -> Result<(), TransportError> {
-        if self.master.is_some() {
+        if self.state.get() == TransportState::Connected {
             return Err(TransportError::ChannelError("already connected".into()));
         }
+        // A shell that exited left its PTY and reader behind.
+        self.disconnect().await?;
         self.state.set(TransportState::Connecting);
 
         let spawned = resolve_shell(&self.shell).and_then(|shell| {
@@ -393,6 +522,7 @@ impl Transport for LocalTransport {
         self.state.set(TransportState::Connected);
         self.reader_task = Some(tokio::spawn(read_loop(
             master.clone(),
+            pid,
             self.child_pid.clone(),
             self.state.clone(),
             self.event_tx.clone(),

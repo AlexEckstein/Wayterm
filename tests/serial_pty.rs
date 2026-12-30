@@ -206,3 +206,131 @@ async fn hang_up_is_connection_lost() {
     );
     transport.disconnect().await.expect("disconnect");
 }
+
+/// A far end that reads nothing holds a write off, as flow control that is
+/// never released does: the write fails instead of blocking for ever, and
+/// the port can be closed and opened again.
+#[tokio::test]
+async fn a_write_held_off_fails_and_leaves_the_port_usable() {
+    let pty = openpty();
+    let (tx, _rx) = mpsc::channel(64);
+    let mut transport = SerialTransport::new(&serial_config(&pty.slave_path, 115_200), tx);
+    transport.connect().await.expect("connect");
+
+    let started = Instant::now();
+    let data = vec![b'x'; 1 << 20];
+    let Ok(written) = timeout(3 * DEADLINE, transport.write(&data)).await else {
+        drop(pty.master); // ends the stuck write, so the runtime can stop
+        panic!("the write never returned");
+    };
+    assert!(
+        matches!(written, Err(TransportError::IoError(ref e)) if e.kind() == io::ErrorKind::TimedOut),
+        "{written:?}"
+    );
+    assert!(started.elapsed() >= DEADLINE, "{:?}", started.elapsed());
+
+    transport.disconnect().await.expect("disconnect");
+    transport.connect().await.expect("connect again");
+    transport.disconnect().await.expect("disconnect");
+}
+
+/// A line that is only slow keeps taking bytes: a write that lasts longer
+/// than the limit on a stall still arrives whole.
+#[tokio::test]
+async fn a_slow_far_end_gets_the_whole_write() {
+    let pty = openpty();
+    let (tx, _rx) = mpsc::channel(64);
+    let mut transport = SerialTransport::new(&serial_config(&pty.slave_path, 115_200), tx);
+    transport.connect().await.expect("connect");
+
+    // At most 1 KiB every 50 ms: these 128 KiB take over 6 s.
+    let data = vec![b'x'; 128 * 1024];
+    let expected = data.len();
+    let mut far = pty.master.try_clone().expect("clone the master");
+    let reader = std::thread::spawn(move || {
+        let mut received = 0;
+        let mut buf = [0u8; 1024];
+        let deadline = Instant::now() + 6 * DEADLINE;
+        while received < expected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            match far.read(&mut buf) {
+                Ok(n) => received += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+        received
+    });
+    let started = Instant::now();
+    transport.write(&data).await.expect("write");
+    assert!(started.elapsed() > DEADLINE, "{:?}", started.elapsed());
+    assert_eq!(reader.join().expect("far end"), expected);
+    transport.disconnect().await.expect("disconnect");
+}
+
+/// Whether another transport can open `path` within a second.
+async fn opens_within_a_second(path: &str) -> Result<(), TransportError> {
+    let (tx, _rx) = mpsc::channel(64);
+    let mut next = SerialTransport::new(&serial_config(path, 115_200), tx);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match next.connect().await {
+            Ok(()) => return next.disconnect().await,
+            Err(e) if Instant::now() >= deadline => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+}
+
+/// Dropped without `disconnect`, as by a tab whose close timed out, the
+/// transport still lets go of the port.
+#[tokio::test]
+async fn a_dropped_transport_releases_the_port() {
+    let pty = openpty();
+    let (tx, _rx) = mpsc::channel(64);
+    let mut transport = SerialTransport::new(&serial_config(&pty.slave_path, 115_200), tx);
+    transport.connect().await.expect("connect");
+    drop(transport);
+    opens_within_a_second(&pty.slave_path)
+        .await
+        .expect("the port is free");
+}
+
+/// Closing lets go of the port also while the reader waits for room to hand
+/// its output over.
+#[tokio::test]
+async fn closing_releases_the_port_with_output_nobody_takes() {
+    for disconnect in [true, false] {
+        let mut pty = openpty();
+        // One event's room, taken by the first state change.
+        let (tx, _rx) = mpsc::channel(1);
+        let mut transport = SerialTransport::new(&serial_config(&pty.slave_path, 115_200), tx);
+        transport.connect().await.expect("connect");
+        pty.master.write_all(b"unread").expect("far end write");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        if disconnect {
+            transport.disconnect().await.expect("disconnect");
+        }
+        drop(transport);
+        opens_within_a_second(&pty.slave_path)
+            .await
+            .unwrap_or_else(|e| panic!("still held, disconnect {disconnect}: {e}"));
+    }
+}
+
+/// The same while a write is still held off.
+#[tokio::test]
+async fn a_transport_dropped_mid_write_releases_the_port() {
+    let pty = openpty();
+    let (tx, _rx) = mpsc::channel(64);
+    let mut transport = SerialTransport::new(&serial_config(&pty.slave_path, 115_200), tx);
+    transport.connect().await.expect("connect");
+    let data = vec![b'x'; 1 << 20];
+    let written = timeout(Duration::from_millis(500), transport.write(&data)).await;
+    assert!(written.is_err(), "the write was not held off: {written:?}");
+    drop(transport);
+    opens_within_a_second(&pty.slave_path)
+        .await
+        .expect("the port is free");
+}
