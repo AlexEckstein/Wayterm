@@ -292,6 +292,36 @@ async fn dirtied_is_emitted_for_pixel_changes() {
     engine.shutdown().await;
 }
 
+// The application's runtime flavor: a task the engine wakes there waits until
+// the engine yields.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_of_many_rectangles_lands_promptly() {
+    let config = MockConfig {
+        width: 40,
+        height: 25,
+        ..MockConfig::default()
+    };
+    let (server, mut engine) = engine(config, None).await;
+    wait_event(&mut engine.events, |e| *e == VncUiEvent::Resolved(40, 25)).await;
+
+    // One update of 1000 one-pixel rectangles, so one server event each.
+    let update = (0..1000).fold(Update::new(), |update, i| {
+        update.raw(i % 40, i / 40, 1, 1, &[0x00FF_FFFF])
+    });
+    let sent = Instant::now();
+    server.send(update.build());
+    wait_until("the last rectangle", || {
+        px(&pixels(&engine), 39, 24) == 0x00FF_FFFF
+    })
+    .await;
+    let took = sent.elapsed();
+    assert!(took < Duration::from_millis(250), "took {took:?}");
+
+    engine.cancel();
+    wait_event(&mut engine.events, |e| matches!(e, VncUiEvent::Ended(_))).await;
+    engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn copy_rect_moves_region_a_to_b() {
     let (server, mut engine) = engine(MockConfig::default(), None).await;

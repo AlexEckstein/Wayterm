@@ -256,7 +256,9 @@ re-verify before a version bump):
   handshake and never again, so the engine sends an incremental refresh
   every 30 ms — without it the screen freezes after the first frame.
 - `poll_event` never blocks (a `try_recv` on a 2-slot channel); the engine
-  polls rather than holding the client's mutex while waiting.
+  polls rather than holding the client's mutex while waiting. A frame is
+  many events, so a drain that finds the channel empty yields a few times
+  for the crate's decoder to refill it before the engine sleeps.
 - Pseudo-encodings must be requested or their rects are fatal decode
   errors; `DesktopSizePseudo` and `CursorPseudo` are in the default set.
 - A server hang-up is silent (the event channel closes); the engine

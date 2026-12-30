@@ -76,11 +76,15 @@ pub const REFRESH_INTERVAL: Duration = Duration::from_millis(30);
 
 /// Event-drain period while idle (see [`POLL_BUSY`]).
 const POLL_IDLE: Duration = Duration::from_millis(16);
-/// Re-poll delay after a drain that found events: a multi-rect frame is
-/// larger than the crate's 2-slot channel and must keep flowing.
+/// Re-poll delay after a drain that found events: more of the frame may
+/// still be on its way.
 const POLL_BUSY: Duration = Duration::from_millis(1);
 /// Events handled per drain round before yielding to input and cancel.
 const MAX_DRAIN: usize = 256;
+/// How often in a row a drain that has found events yields on an empty
+/// channel before giving up. A multi-rect frame is larger than the crate's
+/// 2-slot channel, so its decoder needs turns in between to keep it flowing.
+const DRAIN_YIELDS: usize = 4;
 /// How long a failed write waits for the event channel to say why the
 /// session ended.
 const REASON_WAIT: Duration = Duration::from_secs(1);
@@ -507,17 +511,24 @@ async fn drain(
     cancel: &CancellationToken,
 ) -> Result<bool, String> {
     let mut handled = 0;
+    let mut yields = 0;
     let mut dirty = false;
     let mut outcome = Ok(());
     while handled < MAX_DRAIN {
         let event = match client.poll_event().await {
             Ok(Some(event)) => event,
+            Ok(None) if handled > 0 && yields < DRAIN_YIELDS => {
+                yields += 1;
+                tokio::task::yield_now().await;
+                continue;
+            }
             Ok(None) => break,
             Err(e) => {
                 outcome = Err(input_error(e));
                 break;
             }
         };
+        yields = 0;
         handled += 1;
         let applied = {
             let mut pixels = pixels.lock().unwrap_or_else(|p| p.into_inner());
