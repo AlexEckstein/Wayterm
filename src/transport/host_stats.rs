@@ -277,16 +277,23 @@ pub async fn stream_server(
     let _ = channel.close().await;
 }
 
+/// This machine's `sh`, to be fed the script.
+fn local_sh() -> tokio::process::Command {
+    let mut sh = tokio::process::Command::new("sh");
+    // The Bitwarden session key is for `bw` alone (doc 05).
+    sh.env_remove("BW_SESSION")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    sh
+}
+
 /// Send this machine's `wanted` figures to `samples` until its receiver is
 /// dropped or the script ends; the same script runs under this machine's
 /// `sh`.
 pub async fn stream_local(wanted: Wanted, samples: mpsc::Sender<Sample>) {
-    let spawned = tokio::process::Command::new("sh")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn();
+    let spawned = local_sh().spawn();
     let Ok(mut sh) = spawned else { return };
     let (Some(mut stdin), Some(stdout)) = (sh.stdin.take(), sh.stdout.take()) else {
         return;

@@ -49,7 +49,8 @@ of a host.
   the background, so a hung network mount never stalls the other figures,
   and the window never waits on the script. The uptime is read when the
   tab is shown, and a hidden segment's figure is not read (doc 03
-  §Status bar). A serial tab shows none.
+  §Status bar). A serial tab shows none. This `sh` and its `df` get
+  Wayterm's environment without `BW_SESSION` (doc 05).
 
 The New Tab picker's "Local shell" and the tab bar's "+" open an unsaved
 local session: the login shell in the home directory (doc 03 §New Tab).

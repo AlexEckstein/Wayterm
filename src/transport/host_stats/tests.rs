@@ -547,6 +547,18 @@ fn a_figure_without_its_files_is_dropped() {
     assert_eq!(fixture.run_wanting(only_cpu, "0", 15, 3), "");
 }
 
+/// The vault session key in Wayterm's environment is for `bw` alone: neither
+/// this machine's script nor its `df` inherits it.
+#[test]
+fn the_local_script_does_not_get_the_vault_session_key() {
+    let sh = local_sh();
+    let removed = sh
+        .as_std()
+        .get_envs()
+        .any(|(name, value)| name == "BW_SESSION" && value.is_none());
+    assert!(removed, "the script inherits BW_SESSION");
+}
+
 /// The stream's end closes the script's output, which the script only learns
 /// by writing: it does so each tick, also with nothing to report, as here,
 /// where only the bandwidth is wanted and no route is a default.
