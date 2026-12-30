@@ -759,8 +759,8 @@ and run the target's SSH session over that stream.
   both hops, and a changed key accepted on either is saved to that hop's
   session.
 - Depth > 1 and self-jump are connect errors
-  (`transport::jump::check_jump_chain`), also refused in the session
-  dialog.
+  (`transport::jump::check_jump_chain`), and so is a jump host that is not
+  an SSH session. The session dialog refuses all three.
 - The jump hop comes from the supervisor like any connection. The target
   connection is never pooled — the pool key describes a TCP endpoint, not
   a connection backed by a jump channel — and the tab holds only the

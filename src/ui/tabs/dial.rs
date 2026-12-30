@@ -229,12 +229,20 @@ pub(crate) fn save_accepted_keys(store: Option<&SessionStore>, trusted: &[(i64, 
     }
 }
 
-/// Look one jump host up by id. `Err` names a deleted host; the store's
-/// own `QueryReturnedNoRows` never reaches the UI.
+/// Look one jump host up by id. `Err` names a deleted host, or one that is
+/// not an SSH session; the store's own `QueryReturnedNoRows` never reaches
+/// the UI.
 fn resolve_jump_session(store: &SessionStore, jump_id: i64) -> Result<SessionConfig, String> {
-    store
+    let jump = store
         .get_session(jump_id)
-        .map_err(|_| format!("Jump session no longer exists (id {jump_id})."))
+        .map_err(|_| format!("Jump session no longer exists (id {jump_id})."))?;
+    if !jump.session_type.can_be_jump_host() {
+        return Err(format!(
+            "Jump session “{}” is not an SSH session.",
+            jump.name
+        ));
+    }
+    Ok(jump)
 }
 
 #[cfg(test)]
@@ -274,6 +282,27 @@ mod tests {
             assert_eq!(jump(&session(other, Some(bastion))), None);
         }
         assert!(Dial::new(&jumped, None).is_err(), "nowhere to look it up");
+    }
+
+    /// The session dialog refuses to pick one; a stored row may still name it.
+    #[test]
+    fn a_jump_host_must_be_an_ssh_session() {
+        let store = SessionStore::in_memory().expect("in-memory store");
+        let screen = store
+            .insert_session(&SessionConfig {
+                name: "screen".into(),
+                session_type: SessionType::VNC,
+                ..Default::default()
+            })
+            .expect("insert");
+        let session = SessionConfig {
+            jump_session_id: Some(screen),
+            ..Default::default()
+        };
+        let Err(why) = Dial::new(&session, Some(&store)) else {
+            panic!("dialed through a VNC session");
+        };
+        assert_eq!(why, "Jump session “screen” is not an SSH session.");
     }
 
     #[tokio::test]
