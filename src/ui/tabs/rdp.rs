@@ -803,8 +803,9 @@ impl Maintainer {
             return;
         }
         if visible {
-            let (x, y) = area_origin(area).unwrap_or((0, 0));
-            let (width, height) = (area.width(), area.height());
+            let origin = area_origin(area).unwrap_or((0, 0));
+            let size = (area.width(), area.height());
+            let (x, y, width, height) = device_rect(origin, size, area.scale_factor());
             configure_child(&self.conn, self.container, x, y, width, height);
             configure_child(&self.conn, child, 0, 0, width, height);
         }
@@ -976,7 +977,14 @@ pub(in crate::ui) mod gtk_tests {
     /// Present `content`, holding `area`, in a window and wait for the map;
     /// returns the window and the host XID.
     fn present(content: &impl IsA<gtk4::Widget>, area: &gtk4::DrawingArea) -> (gtk4::Window, u32) {
-        let window = gtk4::Window::new();
+        present_in(gtk4::Window::new(), content, area)
+    }
+
+    fn present_in(
+        window: gtk4::Window,
+        content: &impl IsA<gtk4::Widget>,
+        area: &gtk4::DrawingArea,
+    ) -> (gtk4::Window, u32) {
         window.set_child(Some(content));
         window.present();
         for _ in 0..200 {
@@ -1163,6 +1171,102 @@ pub(in crate::ui) mod gtk_tests {
         notebook.set_current_page(Some(0));
         assert!(fitted(last), "not there when its tab is shown again");
         window.close();
+    }
+
+    /// The bounding box of the red pixels of `window`, in device pixels.
+    fn painted_red(conn: &RustConnection, window: u32) -> Option<(i32, i32, i32, i32)> {
+        use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
+        let size = conn.get_geometry(window).unwrap().reply().unwrap();
+        let (width, height) = (size.width, size.height);
+        let format = ImageFormat::Z_PIXMAP;
+        // Refused until the window is mapped.
+        let image = conn
+            .get_image(format, window, 0, 0, width, height, !0)
+            .unwrap()
+            .reply()
+            .ok()?;
+        // Four bytes to a pixel: blue, green, red and one unused.
+        let red: Vec<(i32, i32)> = image
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, bgra)| bgra[..3] == [0, 0, 255])
+            .map(|(i, _)| {
+                let i = i32::try_from(i).unwrap();
+                (i % i32::from(width), i / i32::from(width))
+            })
+            .collect();
+        let left = red.iter().map(|p| p.0).min()?;
+        let top = red.iter().map(|p| p.1).min()?;
+        let right = red.iter().map(|p| p.0).max()?;
+        let bottom = red.iter().map(|p| p.1).max()?;
+        Some((left, top, right - left + 1, bottom - top + 1))
+    }
+
+    /// Where `window` is in `host`, and its size, in device pixels.
+    fn placed(conn: &RustConnection, window: u32, host: u32) -> (i32, i32, i32, i32) {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let at = conn.translate_coordinates(window, host, 0, 0).unwrap();
+        let at = at.reply().unwrap();
+        let size = conn.get_geometry(window).unwrap().reply().unwrap();
+        (
+            at.dst_x.into(),
+            at.dst_y.into(),
+            size.width.into(),
+            size.height.into(),
+        )
+    }
+
+    /// Scale every window of the display, as a 200% desktop does. GTK resizes
+    /// those that earlier tests closed too, hence the trap.
+    fn set_display_scale(scale: i32) {
+        let display = gtk4::gdk::Display::default()
+            .and_downcast::<gdk4_x11::X11Display>()
+            .expect("an X11 display");
+        display.error_trap_push();
+        display.set_surface_scale(scale);
+        display.error_trap_pop_ignored();
+    }
+
+    pub(in crate::ui) fn rdp_desktop_covers_the_area_on_a_scaled_display() {
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        // Following clicks waits on the X socket, on the app's runtime.
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _runtime = runtime.enter();
+        set_display_scale(2);
+        let notebook = gtk4::Notebook::new();
+        let (area, attempt) = open_tab(&notebook);
+        area.set_draw_func(|_, cr, _, _| {
+            cr.set_source_rgb(1.0, 0.0, 0.0);
+            cr.paint().expect("paint");
+        });
+        // A header bar of its own puts a border around the window's widgets,
+        // which X counts from outside and GTK from inside.
+        let window = gtk4::Window::new();
+        window.set_titlebar(Some(&gtk4::HeaderBar::new()));
+        let (window, host) = present_in(window, &notebook, &area);
+        let (conn, _) = x11rb::connect(None).expect("x11rb connect under xvfb");
+        let mut painted = None;
+        assert!(run_until(Duration::from_secs(3), || {
+            painted = painted_red(&conn, host);
+            painted.is_some()
+        }));
+        let painted = painted.expect("the area, painted");
+
+        let status = gtk4::Label::new(None).upcast();
+        let embed = Embed::new(area.clone(), gtk4::Overlay::new(), status, host);
+        let desktop = xfreerdp_window(&conn, embed.parent_xid());
+        embed.maintain(&attempt);
+        assert!(
+            run_until(Duration::from_secs(3), || placed(&conn, desktop, host)
+                == painted),
+            "the desktop is at {:?}, the area at {painted:?}",
+            placed(&conn, desktop, host),
+        );
+        window.close();
+        set_display_scale(1);
     }
 
     pub(in crate::ui) fn rdp_child_follows_the_area_and_dies_with_the_page() {

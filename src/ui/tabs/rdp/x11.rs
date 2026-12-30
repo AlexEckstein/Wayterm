@@ -130,11 +130,28 @@ pub(super) fn set_child_mapped(conn: &RustConnection, child: u32, mapped: bool) 
 
 /// The area's origin in toplevel-surface coordinates. The host XID comes
 /// from `native().surface()` — the toplevel window, which the area shares —
-/// so the child must sit at the translated origin, not at (0, 0).
+/// so the child must sit at the translated origin, not at (0, 0). Widgets
+/// are placed from inside any border or shadow the window draws itself.
 pub(super) fn area_origin(area: &gtk4::DrawingArea) -> Option<(i32, i32)> {
     let root = area.root()?;
     let point = area.compute_point(&root, &gtk4::graphene::Point::new(0.0, 0.0))?;
-    Some((point.x() as i32, point.y() as i32))
+    let (left, top) = area.native()?.surface_transform();
+    Some((
+        (f64::from(point.x()) + left) as i32,
+        (f64::from(point.y()) + top) as i32,
+    ))
+}
+
+/// The `ConfigureWindow` rectangle covering `size` at `origin`: GTK counts in
+/// logical pixels, X in device pixels.
+pub(super) fn device_rect(
+    origin: (i32, i32),
+    size: (i32, i32),
+    scale: i32,
+) -> (i32, i32, i32, i32) {
+    let (x, y) = origin;
+    let (width, height) = size;
+    (x * scale, y * scale, width * scale, height * scale)
 }
 
 /// The 1x1 child GTK keeps X focus on. A window manager's `WM_TAKE_FOCUS`

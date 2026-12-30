@@ -76,6 +76,12 @@ fn cert_texts_carry_endpoint_and_fingerprints() {
 }
 
 #[test]
+fn x_windows_are_placed_in_device_pixels() {
+    assert_eq!(device_rect((10, 40), (800, 600), 1), (10, 40, 800, 600));
+    assert_eq!(device_rect((10, 40), (800, 600), 2), (20, 80, 1600, 1200));
+}
+
+#[test]
 fn ended_message_names_the_cause_and_tails_stderr() {
     assert_eq!(
         ended_message(Some(3), None, &[]),

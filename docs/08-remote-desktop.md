@@ -43,7 +43,9 @@ subprocess and reparents its window into the tab (X11 or XWayland only):
    back outside the toplevel until xfreerdp maps another.
 5. `ConfigureWindow` keeps the container at the area's origin and size with
    the child filling it, on every resize plus that poll; both are unmapped
-   while the tab is hidden.
+   while the tab is hidden. X counts device pixels from the toplevel's
+   edge, so GTK's logical ones are shifted past any border or shadow the
+   window draws itself and multiplied by the scale factor.
 6. X input focus moves between the child and GTK (§Keyboard focus).
 
 Only those two windows are configured, and focus moves only between the
