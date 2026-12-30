@@ -32,6 +32,8 @@ use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use crate::store::model::RDP_COLOR_DEPTHS;
+
 /// How long the child must stay alive (with no `ERRCONNECT_*` on stderr)
 /// before [`RdpProcessEvent::Connected`] is emitted.
 pub const CONNECTED_DELAY: Duration = Duration::from_secs(15);
@@ -86,16 +88,25 @@ pub struct RdpSpec {
 /// contract). `parent_xid` is the container's X11 window id when embedding;
 /// `None` opens a top-level window.
 pub fn build_args(spec: &RdpSpec, parent_xid: Option<u32>) -> Vec<String> {
+    // xfreerdp takes an IPv6 address only in brackets.
+    let host = if spec.host.contains(':') && !spec.host.starts_with('[') {
+        format!("[{}]", spec.host)
+    } else {
+        spec.host.clone()
+    };
     let mut args = vec![
-        format!("/v:{}:{}", spec.host, spec.port),
+        format!("/v:{host}:{}", spec.port),
         format!("/u:{}", spec.username),
     ];
     if let Some(domain) = &spec.domain {
         args.push(format!("/d:{domain}"));
     }
-    args.push(format!("/w:{}", spec.width));
-    args.push(format!("/h:{}", spec.height));
-    if let Some(depth) = spec.depth {
+    // Imported sessions can carry a size of 0 and any depth; both count as
+    // unset.
+    let or_default = |side, default| if side == 0 { default } else { side };
+    args.push(format!("/w:{}", or_default(spec.width, 1024)));
+    args.push(format!("/h:{}", or_default(spec.height, 768)));
+    if let Some(depth) = spec.depth.filter(|d| RDP_COLOR_DEPTHS.contains(d)) {
         args.push(format!("/bpp:{depth}"));
     }
     args.push("/from-stdin:force".to_string());
@@ -265,6 +276,15 @@ pub fn exit_event(status: &std::process::ExitStatus) -> RdpProcessEvent {
         code: status.code(),
         signal: status.signal(),
     }
+}
+
+/// A line of stderr as text. Lossy: a stray byte costs neither its line nor
+/// the ones after it.
+fn line_text(mut line: Vec<u8>) -> String {
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    String::from_utf8_lossy(&line).into_owned()
 }
 
 /// The last [`RING_CAPACITY`] stderr lines. Never carries the password —
@@ -442,7 +462,9 @@ impl RdpProcess {
             io::Error::new(io::ErrorKind::BrokenPipe, "xfreerdp stderr not piped")
         })?;
         self.child = Some(child);
-        let mut lines = BufReader::new(stderr).lines();
+        // Raw lines, decoded by `line_text`: `lines()` fails on one that is
+        // not UTF-8.
+        let mut lines = BufReader::new(stderr).split(b'\n');
         let deadline = tokio::time::sleep(self.connected_delay);
         tokio::pin!(deadline);
         let mut timer_done = false;
@@ -452,9 +474,9 @@ impl RdpProcess {
         loop {
             let child = self.child.as_mut().expect("child just stored");
             tokio::select! {
-                line = lines.next_line(), if !stderr_done => {
+                line = lines.next_segment(), if !stderr_done => {
                     match line {
-                        Ok(Some(text)) => self.ring.push(text),
+                        Ok(Some(bytes)) => self.ring.push(line_text(bytes)),
                         // EOF or read error: stop polling stderr, keep
                         // waiting on the timer and the child below.
                         Ok(None) | Err(_) => stderr_done = true,
@@ -469,11 +491,8 @@ impl RdpProcess {
                     // pipe still holds unread lines when wait() returns.
                     // Drain them into the ring (EOF ends it) before
                     // reporting the exit, so error digests are complete.
-                    while let Ok(line) = lines.next_line().await {
-                        match line {
-                            Some(text) => self.ring.push(text),
-                            None => break,
-                        }
+                    while let Ok(Some(bytes)) = lines.next_segment().await {
+                        self.ring.push(line_text(bytes));
                     }
                     let _ = events.send(exit_event(&status)).await;
                     break;

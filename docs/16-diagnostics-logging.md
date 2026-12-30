@@ -43,11 +43,13 @@ escape anything.
 `WAYTERM_LOG` holds the filter, in `tracing_subscriber::EnvFilter`
 directive syntax: a bare level (`debug`), or comma-separated
 `target=level` pairs (`wayterm::sftp=debug,warn`). Levels are `error`,
-`warn`, `info`, `debug`, `trace`.
+`warn`, `info`, `debug`, `trace`. Spaces are ignored, except inside a span
+filter (`[…]`).
 
 - Unset or blank: `info`.
-- A value that does not parse (`wayterm=loud`): `info`, and one warning on
-  stderr naming the value.
+- A value that does not parse (`wayterm=loud`), or with a bare word that is
+  neither a level nor a `wayterm` target (`warning`): `info`, and one
+  warning on stderr naming the value.
 - `filter_for` resolves the value, so the tests drive the function
   production uses.
 

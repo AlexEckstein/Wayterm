@@ -76,6 +76,29 @@ fn unset_optionals_disappear_and_off_toggles_spell_out() {
 }
 
 #[test]
+fn a_zero_size_and_an_unknown_depth_count_as_unset() {
+    let spec = RdpSpec {
+        width: 0,
+        height: 0,
+        depth: Some(99),
+        ..full_spec()
+    };
+    let args = build_args(&spec, None);
+    assert_eq!(args[3..6], ["/w:1024", "/h:768", "/from-stdin:force"]);
+}
+
+#[test]
+fn an_ipv6_host_goes_in_brackets() {
+    for host in ["2001:db8::5", "[2001:db8::5]"] {
+        let spec = RdpSpec {
+            host: host.to_string(),
+            ..full_spec()
+        };
+        assert_eq!(build_args(&spec, None)[0], "/v:[2001:db8::5]:3389");
+    }
+}
+
+#[test]
 fn legacy_rdp_security_is_always_refused() {
     // Without it a peer can skip TLS — and the pin — entirely.
     let mut spec = full_spec();
@@ -377,6 +400,35 @@ async fn run_against_failing_child_ends_without_connected() {
             .iter()
             .any(|l| l.contains("ERRCONNECT_LOGON_FAILURE"))
     );
+}
+
+#[tokio::test]
+async fn a_non_utf8_stderr_line_does_not_end_the_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    // After the first bad line, more than a pipe holds.
+    let bin = fake_binary(
+        &dir,
+        "read -r line\n\
+         printf '\\377\\n' >&2\n\
+         i=0\n\
+         while [ $i -lt 3000 ]; do\n\
+           echo ................................................................ >&2\n\
+           i=$((i+1))\n\
+         done\n\
+         printf '\\377\\r\\n' >&2\n\
+         echo ERRCONNECT_X >&2\n\
+         exit 1",
+    );
+    let mut proc =
+        RdpProcess::new(bin, &test_spec(), None).with_connected_delay(Duration::from_secs(60));
+    let (tx, _rx) = mpsc::channel(8);
+    let password = Zeroizing::new(b"pw".to_vec());
+    tokio::time::timeout(Duration::from_secs(10), proc.run(&password, tx))
+        .await
+        .expect("the child is left blocked on a full pipe")
+        .unwrap();
+    let digest = proc.error_digest();
+    assert_eq!(digest[digest.len() - 2..], ["\u{FFFD}", "ERRCONNECT_X"]);
 }
 
 #[tokio::test]

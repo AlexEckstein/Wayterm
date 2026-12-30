@@ -126,15 +126,56 @@ fn bell_text_error_and_ignored_variants() {
 
 #[test]
 fn full_input_channel_drops_and_counts() {
-    let (input, mut rx) = VncInput::new(2);
+    let (input, mut queue) = VncInput::new(2);
     assert!(input.send(X11Event::Refresh));
     assert!(input.send(X11Event::Refresh));
     assert!(!input.send(X11Event::FullRefresh));
     assert!(!input.send(X11Event::FullRefresh));
     assert_eq!(input.dropped(), 2);
-    rx.try_recv().unwrap();
+    queue.rx.try_recv().unwrap();
     assert!(input.send(X11Event::Refresh), "space freed, queues again");
     assert_eq!(input.dropped(), 2);
+}
+
+/// Everything waiting, in the order the engine takes it.
+async fn taken(queue: &mut InputQueue) -> Vec<X11Event> {
+    let mut events = Vec::new();
+    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(20), queue.recv()).await
+    {
+        events.push(event);
+    }
+    events
+}
+
+#[tokio::test]
+async fn keys_and_buttons_outlast_a_full_queue_in_order() {
+    let pointer = |x: u16, buttons: u8| X11Event::PointerEvent((x, 0, buttons).into());
+    let key = |down: bool| X11Event::KeyEvent((0x61, down).into());
+    let kept = [
+        pointer(1, 0),
+        pointer(2, 0),
+        pointer(3, 1),
+        key(true),
+        pointer(4, 0),
+        key(false),
+        key(true),
+    ];
+    let (input, mut queue) = VncInput::new(2);
+    assert!(input.send(kept[0].clone()));
+    assert!(input.send(kept[1].clone()));
+    assert!(!input.send(pointer(9, 0)), "motion goes while it is full");
+    assert!(input.send(kept[2].clone()), "a button press");
+    assert!(input.send(kept[3].clone()));
+    assert!(!input.send(pointer(9, 1)), "so does motion in a drag");
+    assert!(input.send(kept[4].clone()), "a button release");
+    assert!(input.send(kept[5].clone()));
+    assert_eq!(input.dropped(), 2);
+
+    let mut got = vec![queue.recv().await.unwrap()];
+    // With room in the channel again, a new event still queues behind.
+    assert!(input.send(kept[6].clone()));
+    got.extend(taken(&mut queue).await);
+    assert_eq!(format!("{got:?}"), format!("{kept:?}"));
 }
 
 #[test]
@@ -164,6 +205,18 @@ fn connect_errors_map_to_domain_errors_without_echoing_secrets() {
         map_connect_error(E::IoError(std::io::ErrorKind::UnexpectedEof.into()), true),
         VncError::Io(_)
     ));
+}
+
+#[test]
+fn a_write_to_a_stopped_client_reads_as_server_closed() {
+    use ::vnc::VncError as E;
+    for stopped in [E::ClientNotRunning, E::General("Channel closed".into())] {
+        assert_eq!(input_error(stopped), "server closed");
+    }
+    assert_eq!(
+        input_error(E::General("boom".into())),
+        "VNC Error with message: boom"
+    );
 }
 
 #[test]

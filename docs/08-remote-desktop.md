@@ -91,12 +91,13 @@ embedded window but does not change the remote resolution.
 
 ### Command line
 
-`rdp::process::build_args` emits, in order: `/v:<host>:<port>`,
-`/u:<username>`, `/d:<domain>` (if set), `/w:` and `/h:`, `/bpp:` (if
-set; 16, 24 or 32), `/from-stdin:force` and `/sec:rdp:off` (always), the
-feature toggles, `/parent-window:<xid>` (when embedded), and the
-certificate token (`/cert:fingerprint:sha256:<hex>`, when resolved).
-`/cert:ignore` and `/p:` are never emitted; a test pins both.
+`rdp::process::build_args` emits, in order: `/v:<host>:<port>` (an IPv6
+address in brackets), `/u:<username>`, `/d:<domain>` (if set), `/w:` and
+`/h:` (1024×768 where unset or 0), `/bpp:` (if set; 16, 24 or 32),
+`/from-stdin:force` and `/sec:rdp:off` (always), the feature toggles,
+`/parent-window:<xid>` (when embedded), and the certificate token
+(`/cert:fingerprint:sha256:<hex>`, when resolved). `/cert:ignore` and
+`/p:` are never emitted; a test pins both.
 
 - **Toggles** come from `rdp_options` (default: clipboard, fonts and
   printer on, audio off) and `rdp_compression` (default on). Clipboard,
@@ -112,7 +113,7 @@ certificate token (`/cert:fingerprint:sha256:<hex>`, when resolved).
 - **Environment:** the child gets only `DISPLAY`, `XAUTHORITY`, `PATH`,
   `HOME` and `XDG_RUNTIME_DIR` (the audio socket) — all paths, no secrets.
 - **stderr** goes into a 200-line ring used only for the error view, never
-  logged.
+  logged. Bytes that are not UTF-8 are replaced, not an end to the reading.
 
 ### Credentials
 
@@ -216,7 +217,13 @@ MIT/Apache-2.0), so no FFI.
   `Vec<u32>`, since cairo surfaces are not `Send` — with every pixel forced
   opaque. It drains the input channel, maps the client's events into
   framebuffer writes and UI events (`Dirtied`, `Resolved`, `Bell`,
-  `Clipboard`, `Ended`), and closes the client on cancel or error.
+  `Clipboard`, `Ended`), and closes the client on cancel or error. An
+  empty server clipboard is not passed on, so it cannot erase the local
+  one.
+- The GTK thread never waits to send input. The input channel holds 256
+  events; while writes to the server stall and it is full, key and button
+  changes are parked behind it and sent in order, so none is lost, and
+  pointer motion is dropped.
 - The default port is 5900.
 
 ### Drawing and input
@@ -257,8 +264,8 @@ The VNC password resolves through the credential chain as `vnc_password`
 boundary; the crate copies it into a `String` it gives no way to zeroize.
 
 Closing or retrying the tab cancels the attempt. From then on it raises no
-password prompt, opens no connection and starts no engine; a handshake
-already under way runs to its end and is dropped.
+password prompt, opens no connection and starts no engine, and a handshake
+under way is dropped at once, closing its connection.
 
 ### vnc-rs 0.6.0 behavior
 
@@ -269,11 +276,16 @@ re-verify before a version bump):
   handshake and never again, so the engine sends an incremental refresh
   every 30 ms — without it the screen freezes after the first frame.
 - `poll_event` never blocks (a `try_recv` on a 2-slot channel); the engine
-  polls rather than holding the client's mutex while waiting.
+  polls rather than holding the client's mutex while waiting. A frame is
+  many events, so a drain that finds the channel empty yields a few times
+  for the crate's decoder to refill it before the engine sleeps.
 - Pseudo-encodings must be requested or their rects are fatal decode
   errors; `DesktopSizePseudo` and `CursorPseudo` are in the default set.
 - A server hang-up is silent (the event channel closes); the engine
-  reports "server closed".
+  reports "server closed". The crate refuses input as soon as its network
+  side stops, which can be before the decoder has queued what went wrong,
+  so an engine whose input or refresh is refused reads the events out and
+  reports the queued error, or "server closed".
 - Auth failure is reported inconsistently (RFB 3.8: `General`; 3.3/3.7:
   `WrongPassword`); both map to an auth failure.
 - `SetCursor` carries cursor-shape pixels; the engine ignores them rather
@@ -292,9 +304,18 @@ re-verify before a version bump):
   reached over a VPN or by a name that only resolves to this machine.
   `vnc_options.quality` and `vnc_color_depth` are stored but not applied
   (the crate has no quality knob; the client always requests BGRA32).
-  Clipboard is receive-only (server → Wayterm). The remote cursor shape is
-  not drawn. Bell only rings GTK's error bell. Non-ASCII passwords do not
+  Clipboard is receive-only (server → Wayterm). Its text is read as UTF-8
+  (by vnc-rs, which keeps no bytes to read again), although RFC 6143
+  §7.6.4 says Latin-1: from a server that follows the protocol, characters
+  outside ASCII arrive as U+FFFD. The remote cursor shape is not drawn.
+  Bell only rings GTK's error bell. Non-ASCII passwords do not
   authenticate (the crate uses the first 8 UTF-8 bytes as the DES key).
+  vnc-rs builds in size limits with no setting for them: a desktop over
+  8192 pixels a side or 8,294,400 in all (3840×2160) cannot be shown, so
+  the connect fails naming the desktop's size, and a session whose desktop
+  grows past the limit ends naming the limit. A server clipboard over
+  1 MiB ends the session too. Only vertical scrolling reaches a VNC
+  server: horizontal scroll is not sent.
 - Neither protocol has a save-to-keyring control (doc 05 §Limitations), a
   macro tap, or automatic reconnect. Their tabs are not registered as
   live (doc 03 §Lifecycle), so closing one never asks first and the

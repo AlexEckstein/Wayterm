@@ -99,21 +99,50 @@ fn log_path_from(xdg_state_home: Option<OsString>, home: Option<OsString>) -> Op
     Some(state.join("wayterm/logs/wayterm.log"))
 }
 
-/// The filter for `WAYTERM_LOG`'s value: unset or blank means `info`; an
-/// invalid value also means `info`, with a warning saying why.
+/// The filter for `WAYTERM_LOG`'s value, spaces ignored: unset or blank means
+/// `info`; an invalid value also means `info`, with a warning saying why.
 fn filter_for(directives: Option<&str>) -> (EnvFilter, Option<String>) {
     let default = || EnvFilter::new(DEFAULT_DIRECTIVES);
-    let Some(value) = directives.filter(|value| !value.trim().is_empty()) else {
+    let value = directives.unwrap_or_default();
+    let parts: Vec<String> = value
+        .split(',')
+        .map(unspaced)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
         return (default(), None);
+    }
+    // `EnvFilter` takes a bare word it does not know for a target and enables
+    // it at trace, so a misspelt level would turn everything else off.
+    let unknown = parts.iter().find(|part| {
+        !part.contains(['=', '['])
+            && part.parse::<LevelFilter>().is_err()
+            && !part.starts_with("wayterm")
+    });
+    let parsed = match unknown {
+        Some(word) => Err(format!("{word:?} is neither a level nor a Wayterm target")),
+        None => EnvFilter::builder()
+            .parse(parts.join(","))
+            .map_err(|err| err.to_string()),
     };
-    match EnvFilter::builder().parse(value) {
+    match parsed {
         Ok(filter) => (filter, None),
-        Err(err) => (
+        Err(why) => (
             default(),
             Some(format!(
-                "invalid {LOG_ENV} value {value:?} ({err}); using {DEFAULT_DIRECTIVES:?}"
+                "invalid {LOG_ENV} value {value:?} ({why}); using {DEFAULT_DIRECTIVES:?}"
             )),
         ),
+    }
+}
+
+/// A directive without its spaces. Inside a span filter (`[…]`) they can be
+/// part of a value, so there only the ends are trimmed.
+fn unspaced(directive: &str) -> String {
+    if directive.contains('[') {
+        directive.trim().to_owned()
+    } else {
+        directive.split_whitespace().collect()
     }
 }
 
