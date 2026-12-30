@@ -199,6 +199,40 @@ async fn only_regular_files_are_copied() {
     }
 }
 
+#[tokio::test]
+async fn a_copy_is_logged_under_this_modules_name() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("from"), b"data").unwrap();
+    let (buffer, guard) = crate::logging::tests::capture(None);
+    let client = SftpClient::local();
+    let copied = copy(&client, true, &dir.join("from"), &dir.join("to")).await;
+    assert_eq!(copied, Ok(4));
+    let failed = copy(&client, false, &dir.join("gone"), &dir.join("back")).await;
+    failed.unwrap_err();
+    drop(guard);
+
+    let output = buffer.contents();
+    let logged = |message: &str| {
+        let line = output.lines().find(|line| line.contains(message));
+        let line = line.unwrap_or_else(|| panic!("no {message:?} in {output:?}"));
+        assert!(line.contains("wayterm::sftp::local"), "{line}");
+        line
+    };
+    let started = logged("transfer started");
+    for field in [
+        "direction=upload".to_string(),
+        format!("local={}", text_of(&dir.join("from"))),
+        format!("remote={}", text_of(&dir.join("to"))),
+    ] {
+        assert!(started.contains(&field), "no {field} in {started}");
+    }
+    assert!(logged("transfer finished").contains("bytes=4"));
+    let failed = logged("transfer failed");
+    assert!(failed.contains("WARN"), "{failed}");
+    assert!(failed.contains("direction=download"), "{failed}");
+}
+
 /// Creating the target first would empty the file being read.
 #[tokio::test]
 async fn a_file_is_never_copied_onto_itself() {

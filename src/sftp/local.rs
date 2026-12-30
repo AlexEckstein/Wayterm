@@ -10,7 +10,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::sftp::commands::{DirEntry, Progress, SftpCommand};
 use crate::sftp::listing::sort_entries;
-use crate::sftp::transfer::{Commands, Transfers, copy_with_progress, open_source, text};
+use crate::sftp::transfer::{
+    Commands, TransferRecord, Transfers, copy_with_progress, open_source, text,
+};
 
 /// Serve commands until every sender is gone or `shutdown` fires.
 pub async fn local_task(rx: mpsc::Receiver<SftpCommand>, shutdown: CancellationToken) {
@@ -40,22 +42,31 @@ async fn run(cmd: SftpCommand, transfers: &Transfers) {
         SftpCommand::Mkdir { path, reply } => {
             let _ = reply.send(tokio::fs::create_dir(&path).await.map_err(text));
         }
-        // Either way a copy, from the first path to the second.
         SftpCommand::Download {
             transfer_id,
-            remote_path: from,
-            local_path: to,
-            progress,
-            reply,
-        }
-        | SftpCommand::Upload {
-            transfer_id,
-            local_path: from,
-            remote_path: to,
+            remote_path,
+            local_path,
             progress,
             reply,
         } => transfers.spawn(transfer_id, reply, async move {
-            copy_file(&from, &to, &progress).await
+            let record =
+                TransferRecord::start_copy("download", transfer_id, &local_path, &remote_path);
+            let done = copy_file(&remote_path, &local_path, &progress).await;
+            record.finish(&done);
+            done
+        }),
+        SftpCommand::Upload {
+            transfer_id,
+            local_path,
+            remote_path,
+            progress,
+            reply,
+        } => transfers.spawn(transfer_id, reply, async move {
+            let record =
+                TransferRecord::start_copy("upload", transfer_id, &local_path, &remote_path);
+            let done = copy_file(&local_path, &remote_path, &progress).await;
+            record.finish(&done);
+            done
         }),
         SftpCommand::Cancel { transfer_id } => transfers.cancel(transfer_id),
     }

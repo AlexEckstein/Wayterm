@@ -215,6 +215,18 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Log an event of `$record`'s transfer under the module it belongs to
+/// (doc 16): a local tab's copy would otherwise read as one with a server.
+macro_rules! record_event {
+    ($record:expr, $level:ident, $($event:tt)+) => {
+        if $record.local_copy {
+            tracing::$level!(target: "wayterm::sftp::local", $($event)+)
+        } else {
+            tracing::$level!($($event)+)
+        }
+    };
+}
+
 /// One transfer's log record (doc 16): its start, and how it ended. A
 /// record dropped unfinished was cancelled mid-flight, by Cancel or by the
 /// task shutting down, which drop the transfer at whatever it awaits.
@@ -225,26 +237,48 @@ pub(super) struct TransferRecord {
     remote: String,
     started: std::time::Instant,
     finished: bool,
+    /// A local tab's copy.
+    local_copy: bool,
 }
 
 impl TransferRecord {
-    /// Log the start of transfer `id`.
+    /// Log the start of transfer `id` with a server.
     pub(super) fn start(direction: &'static str, id: u64, local: &str, remote: &str) -> Self {
-        tracing::info!(
-            transfer_id = id,
-            direction = %direction,
-            local = %local,
-            remote = %remote,
-            "transfer started"
-        );
-        Self {
+        Self::begin(false, direction, id, local, remote)
+    }
+
+    /// Log the start of a local tab's copy, `remote` being the path on the
+    /// side the tab browses.
+    pub(super) fn start_copy(direction: &'static str, id: u64, local: &str, remote: &str) -> Self {
+        Self::begin(true, direction, id, local, remote)
+    }
+
+    fn begin(
+        local_copy: bool,
+        direction: &'static str,
+        id: u64,
+        local: &str,
+        remote: &str,
+    ) -> Self {
+        let record = Self {
             direction,
             id,
             local: local.to_owned(),
             remote: remote.to_owned(),
             started: std::time::Instant::now(),
             finished: false,
-        }
+            local_copy,
+        };
+        record_event!(
+            record,
+            info,
+            transfer_id = id,
+            direction = %direction,
+            local = %local,
+            remote = %remote,
+            "transfer started"
+        );
+        record
     }
 
     /// Log the result: the byte count of a finished transfer, or a failed
@@ -253,7 +287,9 @@ impl TransferRecord {
         self.finished = true;
         let elapsed_ms = self.elapsed_ms();
         match result {
-            Ok(bytes) => tracing::info!(
+            Ok(bytes) => record_event!(
+                self,
+                info,
                 transfer_id = self.id,
                 direction = %self.direction,
                 local = %self.local,
@@ -262,7 +298,9 @@ impl TransferRecord {
                 elapsed_ms,
                 "transfer finished"
             ),
-            Err(err) => tracing::warn!(
+            Err(err) => record_event!(
+                self,
+                warn,
                 transfer_id = self.id,
                 direction = %self.direction,
                 local = %self.local,
@@ -282,7 +320,9 @@ impl TransferRecord {
 impl Drop for TransferRecord {
     fn drop(&mut self) {
         if !self.finished {
-            tracing::info!(
+            record_event!(
+                self,
+                info,
                 transfer_id = self.id,
                 direction = %self.direction,
                 local = %self.local,
