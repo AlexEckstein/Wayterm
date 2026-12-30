@@ -98,6 +98,31 @@ fn changed_detail_says_the_key_is_kept_for_this_session_only() {
     );
 }
 
+/// A shell reads the name in the suggested command back as one word,
+/// whatever it holds.
+#[test]
+fn the_suggested_command_quotes_the_host_name() {
+    for (port, named) in [(22, "lab's;box"), (2222, "[lab's;box]:2222")] {
+        let odd = HostKeyFacts {
+            host: "lab's;box".to_string(),
+            port,
+            ..facts()
+        };
+        let detail = notice_detail(&odd, HostKeyQuestion::Changed);
+        let (_, argument) = detail.split_once("ssh-keygen -R ").expect("the remedy");
+        let words = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf '<%s>' {argument}"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&words.stdout),
+            format!("<{named}>"),
+            "{detail}"
+        );
+    }
+}
+
 #[test]
 fn the_changed_dialog_offers_deny_first_then_accept_for_the_session() {
     assert_eq!(CHANGED_BUTTONS, ["Deny", "Accept and add to this session"]);

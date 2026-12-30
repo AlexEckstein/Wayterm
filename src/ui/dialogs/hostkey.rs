@@ -55,7 +55,8 @@ pub fn notice_detail(facts: &HostKeyFacts, question: HostKeyQuestion) -> String 
              the global ~/.ssh/known_hosts is not touched. If its entry for \
              this host is stale, remove that entry with:\n\
              \x20   ssh-keygen -R '{}'",
-            known_hosts_name(host, *port)
+            // Inside single quotes only a quote needs escaping.
+            known_hosts_name(host, *port).replace('\'', r"'\''")
         ),
     }
 }

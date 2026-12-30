@@ -65,9 +65,8 @@ const BACKEND_TOOLTIP: &str = "The terminal this session's tabs open in; Default
 const SCHEME_TOOLTIP: &str = "This session's colors; Default follows the backend's scheme \
                               in Settings. A text or background color set there still applies.";
 
-/// Persists the saved session: its id, or `None` when saving failed (the
-/// callback reports why).
-pub type SaveSessionFn = Box<dyn Fn(&SessionConfig) -> Option<i64>>;
+/// Persists the saved session: its id, or why saving failed.
+pub type SaveSessionFn = Box<dyn Fn(&SessionConfig) -> Result<i64, String>>;
 
 /// Labelled rows in a two-column grid.
 struct FormGrid {
@@ -199,6 +198,7 @@ struct Widgets {
     compression: gtk4::CheckButton,
     jump: gtk4::DropDown,
     jump_ids: Vec<Option<i64>>,
+    jump_message: gtk4::Label,
     forward_rules: RuleEditor,
     forward_error: gtk4::Label,
     serial_device: gtk4::Entry,
@@ -209,6 +209,7 @@ struct Widgets {
     serial_flow_control: gtk4::DropDown,
     rdp_domain: gtk4::Entry,
     rdp_resolution: gtk4::Entry,
+    resolution_message: gtk4::Label,
     rdp_color_depth: gtk4::DropDown,
     local_shell: gtk4::Entry,
     local_working_dir: gtk4::Entry,
@@ -259,6 +260,34 @@ impl Widgets {
 
     fn apply_auth(&self) {
         show_auth_rows(&self.key_file, &self.secrets, self.auth.selected());
+    }
+
+    /// Show why OK cannot save `fields`, if saving would lose something from
+    /// the selected type's group; `false` when it can.
+    fn refuses(&self, fields: &DialogFields, peers: &[SessionConfig]) -> bool {
+        // What an earlier OK said may no longer hold. The jump host's
+        // message follows the dropdown.
+        self.forward_error.set_text("");
+        self.resolution_message.set_visible(false);
+        let refusal = match session_type_from_index(fields.type_index) {
+            SessionType::SSH => self
+                .forward_rules
+                .rules()
+                .err()
+                .map(|message| (&self.forward_error, message))
+                .or_else(|| {
+                    jump_save_error(peers, fields.base.id, fields.jump_session_id)
+                        .map(|message| (&self.jump_message, message))
+                }),
+            SessionType::RDP => resolution_error(&fields.rdp_resolution)
+                .map(|message| (&self.resolution_message, message)),
+            _ => None,
+        };
+        if let Some((label, message)) = &refusal {
+            label.set_text(message);
+            label.set_visible(true);
+        }
+        refusal.is_some()
     }
 
     /// What OK does to the keyring; the auth methods exclude each other,
@@ -390,24 +419,26 @@ impl SessionDialog {
     }
 
     /// Run modally; `None` on cancel. OK only closes on success: an
-    /// invalid forward draft keeps the dialog open with the error inline,
-    /// and the jump choice resolves through [`resolve_jump`] on save.
+    /// invalid forward draft or resolution, or an SSH jump host that cannot
+    /// be one, keeps the dialog open with the error inline. A deleted jump
+    /// host resolves to none through [`resolve_jump`] on save.
     ///
-    /// OK saves through `save`, then hands the keyring change, if there is
-    /// one, to `secrets` with the saved id, off the UI thread; the dialog
-    /// closes once that is done. A failed change leaves the session saved
-    /// and the dialog open on the reason, with OK turned into Close.
+    /// OK saves through `save`; when that fails the dialog stays open on the
+    /// reason. It then hands the keyring change, if there is one, to
+    /// `secrets` with the saved id, off the UI thread; the dialog closes
+    /// once that is done. A failed change leaves the session saved and the
+    /// dialog open on the reason, with OK turned into Close.
     pub fn run(self, save: SaveSessionFn, secrets: SecretActions) -> Option<SessionConfig> {
         let checks = self.check_saved_secrets(&secrets.is_saved);
         let ok = gtk4::Button::with_label("OK");
         let cancel = self.modal.button("Cancel", || None);
-        let keyring_error = error_label();
-        keyring_error.set_visible(false);
-        set_margins(&keyring_error, 12);
-        self.vbox.append(&keyring_error);
+        let failure = error_label();
+        failure.set_visible(false);
+        set_margins(&failure, 12);
+        self.vbox.append(&failure);
         let saved = Rc::new(Cell::new(false));
         {
-            let (window, result, cancel, widgets, base, folders, peers) = (
+            let (window, result, cancel, widgets, base, folders, peers, failure) = (
                 self.modal.window.clone(),
                 self.modal.result.clone(),
                 cancel.clone(),
@@ -415,22 +446,27 @@ impl SessionDialog {
                 self.base.clone(),
                 self.folders.clone(),
                 self.peers.clone(),
+                failure.clone(),
             );
             ok.connect_clicked(move |ok| {
                 if saved.get() {
                     window.close();
                     return;
                 }
-                if let Err(message) = widgets.forward_rules.rules() {
-                    widgets.forward_error.set_text(&message);
+                let fields = widgets.fields(&base);
+                if widgets.refuses(&fields, &peers) {
                     return;
                 }
-                let fields = widgets.fields(&base);
                 let mut config = config_from_fields(&fields, &folders, &peers);
                 let change = widgets.secret_change();
-                let Some(id) = save(&config) else {
-                    window.close();
-                    return;
+                failure.set_visible(false);
+                let id = match save(&config) {
+                    Ok(id) => id,
+                    Err(reason) => {
+                        failure.set_text(&format!("Could not save the session: {reason}"));
+                        failure.set_visible(true);
+                        return;
+                    }
                 };
                 config.id = id;
                 let (name, opened_name) = (config.name.clone(), base.name.clone());
@@ -446,15 +482,14 @@ impl SessionDialog {
                 let work = tokio::task::spawn_blocking(move || {
                     secrets.apply(secret, &change, id, &name, &opened_name)
                 });
-                let (window, ok, keyring_error) =
-                    (window.clone(), ok.clone(), keyring_error.clone());
+                let (window, ok, failure) = (window.clone(), ok.clone(), failure.clone());
                 gtk4::glib::spawn_future_local(async move {
                     let changed = work.await.unwrap_or_else(|err| Err(err.to_string()));
                     if let Err(message) = changed {
                         // The window may have been closed meanwhile.
                         tracing::warn!(session = id, error = %message, "keyring change failed");
-                        keyring_error.set_text(&message);
-                        keyring_error.set_visible(true);
+                        failure.set_text(&message);
+                        failure.set_visible(true);
                         ok.set_label("Close");
                         ok.set_sensitive(true);
                     } else {
@@ -509,13 +544,14 @@ impl SessionDialog {
             .collect();
         let folder = form.dropdown("Folder:", &folder_names);
         let host = form.entry("Host:", "");
-        let port = form.spin("Port:", 1.0, 65535.0);
+        // 0 is the type's default port.
+        let port = form.spin("Port:", 0.0, 65535.0);
         let username = form.entry("Username:", "");
-        let auth = form.dropdown("Auth Method:", &AUTH_LABELS);
         let icon = IconPicker::new(session_type_icon(&SessionType::SSH));
         form.add("Icon:", icon.widget());
 
         let mut ssh = FormGrid::new(6);
+        let auth = ssh.dropdown("Auth Method:", &AUTH_LABELS);
         let key_file = KeyFileField::new();
         ssh.span(key_file.widget());
         let secrets = [&PASSWORD, &KEY_PASSPHRASE].map(SecretRows::new);
@@ -617,6 +653,9 @@ impl SessionDialog {
         let mut rdp = FormGrid::new(6);
         let rdp_domain = rdp.entry("Domain:", "optional");
         let rdp_resolution = rdp.entry("Resolution:", "1024x768 (default)");
+        let resolution_message = error_label();
+        resolution_message.set_visible(false);
+        rdp.span(&resolution_message);
         let rdp_color_depth = rdp.dropdown("Color Depth:", &RDP_COLOR_DEPTHS);
 
         let mut vnc = FormGrid::new(6);
@@ -674,6 +713,7 @@ impl SessionDialog {
             compression,
             jump,
             jump_ids,
+            jump_message,
             forward_rules,
             forward_error,
             serial_device,
@@ -684,6 +724,7 @@ impl SessionDialog {
             serial_flow_control,
             rdp_domain,
             rdp_resolution,
+            resolution_message,
             rdp_color_depth,
             local_shell,
             local_working_dir,
@@ -722,7 +763,7 @@ impl SessionDialog {
             });
         groups.apply(widgets.session_type.selected());
         // The handler above only runs on a change, so a new session would
-        // otherwise start at the spin's minimum (1); `fill` overrides this
+        // otherwise start at the spin's minimum (0); `fill` overrides this
         // when editing.
         let initial_type = session_type_from_index(widgets.session_type.selected());
         widgets.port.set_value(
@@ -842,7 +883,7 @@ pub(in crate::ui) mod gtk_tests {
                     .lock()
                     .unwrap()
                     .push(format!("save {}", config.name));
-                Some(config.id)
+                Ok(config.id)
             }),
             SecretActions {
                 is_saved,
@@ -874,6 +915,210 @@ pub(in crate::ui) mod gtk_tests {
 
     fn placeholder(rows: &SecretRows) -> String {
         rows.entry.placeholder_text().unwrap_or_default().into()
+    }
+
+    /// Run `dialog`, calling `act` once it is up and then closing whatever is
+    /// still open. `save` stands in for the store. Returns what `act` saw and
+    /// every config `save` was given. Assert on those afterwards: a panic in
+    /// `act` cannot unwind through GTK.
+    fn drive<T: 'static>(
+        dialog: SessionDialog,
+        save: impl Fn(&SessionConfig) -> Result<i64, String> + 'static,
+        act: impl FnOnce(&Widgets, &gtk4::ApplicationWindow) -> T + 'static,
+    ) -> (T, Vec<SessionConfig>) {
+        let (widgets, window) = (dialog.widgets.clone(), dialog.modal.window.clone());
+        let seen = Rc::new(RefCell::new(None));
+        let for_act = seen.clone();
+        glib::idle_add_local_once(move || {
+            *for_act.borrow_mut() = Some(act(&widgets, &window));
+            window.close();
+        });
+        let saved: Rc<RefCell<Vec<SessionConfig>>> = Rc::default();
+        let for_save = saved.clone();
+        dialog.run(
+            Box::new(move |config| {
+                for_save.borrow_mut().push(config.clone());
+                save(config)
+            }),
+            SecretActions {
+                is_saved: Arc::new(|_, _, _| false),
+                store: Arc::new(|_, _, _, _| Ok(())),
+                forget: Arc::new(|_, _, _| Ok(())),
+            },
+        );
+        let seen = seen.borrow_mut().take().expect("the dialog was driven");
+        (seen, saved.take())
+    }
+
+    /// A jump host that has since become invalid keeps the dialog open until
+    /// another one, or none, is picked: saving over it would drop the jump.
+    pub(in crate::ui) fn ok_waits_for_a_usable_jump_host() {
+        let ssh = |id, name: &str, jump| SessionConfig {
+            id,
+            name: name.into(),
+            jump_session_id: jump,
+            ..Default::default()
+        };
+        // "bastion" has been given a jump host of its own since "web" chose it.
+        let peers = [
+            ssh(1, "gate", None),
+            ssh(2, "bastion", Some(1)),
+            ssh(3, "web", Some(2)),
+        ];
+        let parent = gtk4::Window::new();
+        let dialog = SessionDialog::edit(&parent, &peers[2], &[], &peers);
+        let (stayed, saved) = drive(
+            dialog,
+            |config| Ok(config.id),
+            |w, window| {
+                click_ok(window);
+                let stayed = window.is_visible();
+                if stayed {
+                    w.jump.set_selected(0);
+                    click_ok(window);
+                }
+                stayed
+            },
+        );
+        assert!(stayed, "saved as {saved:?}");
+        let jumps: Vec<_> = saved.iter().map(|c| c.jump_session_id).collect();
+        assert_eq!(jumps, [None], "only once None (direct) is picked");
+    }
+
+    /// A resolution that cannot be read keeps the dialog open: saving would
+    /// put 1024×768 in place of the stored one.
+    pub(in crate::ui) fn ok_waits_for_a_readable_resolution() {
+        let stored = SessionConfig {
+            id: 4,
+            session_type: SessionType::RDP,
+            rdp_width: Some(2560),
+            rdp_height: Some(1440),
+            ..Default::default()
+        };
+        let parent = gtk4::Window::new();
+        let dialog = SessionDialog::edit(&parent, &stored, &[], &[]);
+        let ((stayed, told), saved) = drive(
+            dialog,
+            |config| Ok(config.id),
+            |w, window| {
+                let (mut stayed, mut told) = (Vec::new(), Vec::new());
+                for typed in ["1920*1080", "1920×1080", "1920x1080"] {
+                    w.rdp_resolution.set_text(typed);
+                    click_ok(window);
+                    stayed.push(window.is_visible());
+                    if !window.is_visible() {
+                        break;
+                    }
+                    let message = &w.resolution_message;
+                    told.push(message.is_visible() && message.text().contains("WIDTHxHEIGHT"));
+                }
+                (stayed, told)
+            },
+        );
+        assert_eq!(stayed, [true, true, false], "saved as {saved:?}");
+        assert_eq!(told, [true, true]);
+        let sizes: Vec<_> = saved.iter().map(|c| (c.rdp_width, c.rdp_height)).collect();
+        assert_eq!(sizes, [(Some(1920), Some(1080))]);
+    }
+
+    /// Forward rows belong to the SSH group: once another type is picked they
+    /// are neither stored nor in the way of OK.
+    pub(in crate::ui) fn hidden_forward_rows_do_not_hold_ok() {
+        let parent = gtk4::Window::new();
+        let dialog = SessionDialog::new_session(&parent, &[], &[]);
+        let (stayed, saved) = drive(
+            dialog,
+            |_| Ok(1),
+            |w, window| {
+                w.forward_rules.add(&ForwardRuleDraft::default(), None);
+                click_ok(window);
+                let as_ssh = window.is_visible();
+                w.session_type.set_selected(TYPE_INDEX_SERIAL);
+                click_ok(window);
+                (as_ssh, window.is_visible())
+            },
+        );
+        assert_eq!(stayed, (true, false), "open as SSH only");
+        let kinds: Vec<_> = saved
+            .iter()
+            .map(|c| (&c.session_type, &c.forward_rules))
+            .collect();
+        assert_eq!(kinds, [(&SessionType::Serial, &None)]);
+    }
+
+    /// Whether a label on show under `widget` contains `text`.
+    fn shows(widget: &gtk4::Widget, text: &str) -> bool {
+        widget.is_visible()
+            && (widget
+                .downcast_ref::<gtk4::Label>()
+                .is_some_and(|label| label.text().contains(text))
+                || std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                    .any(|child| shows(&child, text)))
+    }
+
+    /// A save that fails keeps the dialog, and what was typed, open with the
+    /// reason; OK tries again.
+    pub(in crate::ui) fn a_failed_save_keeps_the_dialog_open() {
+        let parent = gtk4::Window::new();
+        let dialog = SessionDialog::new_session(&parent, &[], &[]);
+        let full = Rc::new(Cell::new(true));
+        let disk = full.clone();
+        let (seen, saved) = drive(
+            dialog,
+            move |_| match disk.get() {
+                true => Err("database or disk is full".into()),
+                false => Ok(1),
+            },
+            move |w, window| {
+                w.name.set_text("web");
+                click_ok(window);
+                let stayed = window.is_visible();
+                let reason = shows(window.upcast_ref(), "database or disk is full");
+                full.set(false);
+                click_ok(window);
+                (stayed, reason, window.is_visible())
+            },
+        );
+        assert_eq!(seen, (true, true, false), "stayed, reason shown, then open");
+        let names: Vec<_> = saved.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["web", "web"]);
+    }
+
+    /// An error OK showed goes once the field is fixed, also when the dialog
+    /// stays open because the save failed.
+    pub(in crate::ui) fn a_fixed_field_drops_its_error() {
+        let parent = gtk4::Window::new();
+        let dialog = SessionDialog::new_session(&parent, &[], &[]);
+        let (shown, _) = drive(
+            dialog,
+            |_| Err("database or disk is full".into()),
+            |w, window| {
+                w.session_type.set_selected(TYPE_INDEX_RDP);
+                ["800*600", "800x600"].map(|typed| {
+                    w.rdp_resolution.set_text(typed);
+                    click_ok(window);
+                    w.resolution_message.is_visible()
+                })
+            },
+        );
+        assert_eq!(shown, [true, false]);
+    }
+
+    /// 0 in the Port box means the type's default (doc 09), so the box takes
+    /// it.
+    pub(in crate::ui) fn the_port_box_takes_zero() {
+        let dialog = SessionDialog::new_session(&gtk4::Window::new(), &[], &[]);
+        let port = &dialog.widgets.port;
+        port.set_text("0");
+        port.update();
+        assert_eq!(port.value(), 0.0);
+    }
+
+    /// Auth Method shows and hides with the SSH group.
+    pub(in crate::ui) fn the_auth_method_is_in_the_ssh_group() {
+        let dialog = SessionDialog::new_session(&gtk4::Window::new(), &[], &[]);
+        let ssh = &dialog.groups.per_type[TYPE_INDEX_SSH as usize];
+        assert!(dialog.widgets.auth.is_ancestor(ssh));
     }
 
     pub(in crate::ui) fn a_saved_secret_shows_and_is_forgotten_on_ok_only() {

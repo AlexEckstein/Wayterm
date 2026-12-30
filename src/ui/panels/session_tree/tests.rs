@@ -3,7 +3,9 @@
 use crate::store::SessionStore;
 use crate::store::model::{SessionConfig, SessionType};
 
-use super::{SessionRow, cloned_session, collect_rows};
+use super::{
+    SessionRow, cloned_session, collect_peer_sessions, collect_rows, folder_name, keep_jump_host,
+};
 
 #[test]
 fn collect_rows_empty_store() {
@@ -151,6 +153,111 @@ fn session_persists_across_fresh_connection() {
         loaded.auth_method,
         Some(crate::store::model::AuthMethod::Key)
     );
+}
+
+/// Make session `id` in the database at `path` one the store cannot read.
+fn make_unreadable(path: &std::path::Path, id: i64) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("UPDATE sessions SET type = 'floppy' WHERE id = ?1", [id])
+        .unwrap();
+}
+
+#[test]
+fn an_unreadable_row_does_not_empty_the_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wayterm.db");
+    let store = SessionStore::open(&path).unwrap();
+    let work = store.insert_folder("Work", None).unwrap();
+    let session = |name: &str, folder_id| SessionConfig {
+        name: name.to_string(),
+        folder_id,
+        ..Default::default()
+    };
+    let bad = store.insert_session(&session("bad", Some(work))).unwrap();
+    store.insert_session(&session("home", None)).unwrap();
+    make_unreadable(&path, bad);
+
+    let names: Vec<String> = collect_rows(&store)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    assert_eq!(names, ["Work", "home"]);
+}
+
+#[test]
+fn an_unreadable_folder_does_not_empty_the_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wayterm.db");
+    let store = SessionStore::open(&path).unwrap();
+    let work = store.insert_folder("Work", None).unwrap();
+    let bad = store.insert_folder("bad", Some(work)).unwrap();
+    let home = SessionConfig {
+        name: "home".to_string(),
+        ..Default::default()
+    };
+    let home = store.insert_session(&home).unwrap();
+    make_folder_unreadable(&path, bad);
+
+    let names: Vec<String> = collect_rows(&store)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    assert_eq!(names, ["Work", "home"]);
+
+    // With nothing left to show, the caller still hears why.
+    store.delete_session(home).unwrap();
+    make_folder_unreadable(&path, work);
+    assert!(collect_rows(&store).is_err());
+}
+
+/// Put text where the store expects a number in folder `id`.
+pub(super) fn make_folder_unreadable(path: &std::path::Path, id: i64) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("UPDATE folders SET sort_order = 'last' WHERE id = ?1", [id])
+        .unwrap();
+}
+
+#[test]
+fn a_jump_host_beside_an_unreadable_row_is_still_offered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wayterm.db");
+    let store = SessionStore::open(&path).unwrap();
+    let hosts = store.insert_folder("Hosts", None).unwrap();
+    let session = |name: &str, folder_id, jump_session_id| SessionConfig {
+        name: name.to_string(),
+        folder_id,
+        jump_session_id,
+        ..Default::default()
+    };
+    let bastion = store
+        .insert_session(&session("bastion", Some(hosts), None))
+        .unwrap();
+    let bad = store
+        .insert_session(&session("bad", Some(hosts), None))
+        .unwrap();
+    let web = session("web", None, Some(bastion));
+    make_unreadable(&path, bad);
+
+    let mut peers = collect_peer_sessions(&store);
+    assert!(peers.is_empty(), "{peers:?}");
+    keep_jump_host(&store, &web, &mut peers).unwrap();
+    let ids: Vec<i64> = peers.iter().map(|peer| peer.id).collect();
+    assert_eq!(ids, [bastion]);
+
+    make_unreadable(&path, bastion);
+    assert!(keep_jump_host(&store, &web, &mut Vec::new()).is_err());
+}
+
+#[test]
+fn a_blank_name_makes_no_folder() {
+    for typed in ["", "   ", "\t"] {
+        assert_eq!(folder_name(typed), None, "{typed:?}");
+    }
+    assert_eq!(folder_name("  Work "), Some("Work"));
 }
 
 #[test]

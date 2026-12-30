@@ -181,12 +181,14 @@ sessions — each with its icon.
   on folders; New Session, Edit Session, Clone Session, Delete Session on
   sessions, and on SSH sessions without a usable key **Set Up Key Login…**
   (doc 04 §Key setup).
+  New Folder trims the name, and creates nothing for a blank one.
   Deletes ask first.
 - **Activate** (double-click, Return): a session opens in a new tab; a
   folder expands or collapses.
 - **Drag and drop:** dragging a session or folder onto a folder moves it
   there (a folder brings its contents); dropping on a session joins that
-  session's folder; dropping below the rows moves to the root. A folder
+  session's folder; dropping below the rows moves to the root, and only
+  there: the padding around a row takes no drop. A folder
   never moves into itself or one of its sub-folders
   (`SessionStore::move_folder` refuses). Drags carry their own GType, so
   only drags from this tree are accepted.
@@ -194,7 +196,13 @@ sessions — each with its icon.
   without the id or connection history; keyring secrets stay with the
   original, and the copy trusts the original's host keys.
 - **Delete** also removes the session's keyring entries (doc 05 §Saving
-  and deleting).
+  and deleting), off the UI thread: the window does not wait for a keyring
+  that waits to be unlocked.
+- **Failures:** a folder change, a move, a clone or a delete that the store
+  refuses shows an alert; the session dialog shows its own (below). A level
+  whose folders or sessions cannot be read is listed without them, the rest
+  as usual. An alert also says why an editor cannot open: what it needs
+  cannot be read, a session's jump host included.
 - The session-tree shortcuts (`edit_session`, `duplicate_session`,
   `delete_session`, `connect_session`) act on the selected row (doc 11
   §Handlers).
@@ -220,7 +228,8 @@ and is display-free; the GTK part only gathers `DialogFields`.
     as `~/…`. While the file is a key without a passphrase, an empty
     passphrase field takes none. Any other method hides the key file and
     keeps the stored path; jump host (only
-    SSH sessions that do not themselves jump; depth > 1 and self-jump are
+    SSH sessions that do not themselves jump, and none for a session that
+    another jumps through: depth > 1 and self-jump are
     refused); forward rules (the Tunnels dialog's editor, doc 04
     §Tunnels dialog); tmux toggle and name (doc 04 §Tmux session
     persistence); **Compress traffic** (`ssh_options.compression`, doc 04
@@ -244,9 +253,14 @@ and is display-free; the GTK part only gathers `DialogFields`.
   back unchanged. Both columns store as picked whatever the type, like the
   tmux ones.
 - OK validates and saves; errors (an unparsable forward rule, a bad
-  resolution, a jump chain) show inline and keep the dialog open.
-- The fields scroll, with OK, Cancel and a keyring error kept in view
-  below them. The port and baud spins ignore the mouse wheel, so
+  resolution, a jump chain) show inline and keep the dialog open. That
+  includes a stored jump host that can no longer be one (it has a jump
+  host of its own now, or is not SSH any more): OK waits for another, or
+  for none. A deleted jump host is cleared on save. What a hidden group
+  holds is neither checked nor stored. When the save itself fails, the
+  dialog stays open with the reason, and nothing is written to the keyring.
+- The fields scroll, with OK, Cancel and a save or keyring error kept in
+  view below them. The port and baud spins ignore the mouse wheel, so
   scrolling over one moves the dialog rather than the value.
 
 ## Folders
@@ -300,6 +314,10 @@ and a reset to the default.
   is, so a later change to a table's columns needs its own step for
   databases created before it.
 - `sort_order` is never edited: siblings sort by name.
+- One unreadable session row hides the other sessions of its folder, and one
+  at the root hides every session outside a folder; an unreadable folder row
+  likewise hides its sibling folders and all they hold. The store reads a
+  level's rows all or none. The tree logs it and shows no notice.
 - The dialog edits none of `font_family`, `font_size`,
   `opacity`, `ssh_options` beyond its `compression`, `host_key_policy`,
   `host_keys`, `vnc_options` or `vnc_color_depth`; imports and JSON
