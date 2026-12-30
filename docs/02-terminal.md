@@ -480,7 +480,8 @@ says so (§Backend selection).
   reaches PRIMARY when
   the button is released, and Select All at once; a click that selects
   nothing leaves PRIMARY alone. A middle click pastes like the Paste
-  action, bracketed when the program enabled mode 2004.
+  action, bracketed when the program enabled mode 2004, unless the
+  desktop turned middle-click paste off (`gtk-enable-primary-paste`).
 
   Holding Shift keeps a press, its drag, a middle click and the wheel
   local even while the program tracks the mouse. The wheel counts three rows per notch by default,

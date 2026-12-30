@@ -953,6 +953,13 @@ fn primary_selection(
     assert!(primary().is_some_and(|text| text.contains("alpha beta gamma")));
 
     view.primary_clipboard().set_text("a\nb");
+    // A desktop with middle-click paste turned off gets none.
+    let settings = view.settings();
+    let primary_paste = settings.is_gtk_enable_primary_paste();
+    settings.set_gtk_enable_primary_paste(false);
+    assert_eq!(pasted(none), b"", "gtk-enable-primary-paste is off");
+    assert_eq!(pasted(shift), b"", "with Shift too");
+    settings.set_gtk_enable_primary_paste(true);
     assert_eq!(pasted(none), b"a\rb");
     backend.write(b"\x1b[?2004h");
     assert_eq!(pasted(none), b"\x1b[200~a\nb\x1b[201~");
@@ -969,6 +976,7 @@ fn primary_selection(
     assert_eq!(backend.selected_text().as_deref(), Some("beta"));
     backend.write(b"\x1b[?1000l");
     while rx.try_recv().is_ok() {}
+    settings.set_gtk_enable_primary_paste(primary_paste);
 }
 
 /// Hovering a link underlines it and sets the cursor, Ctrl+click opens

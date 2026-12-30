@@ -306,10 +306,13 @@ impl GhosttyView {
     }
 
     /// Middle button down: paste PRIMARY, bracketed when the program
-    /// enabled mode 2004, unless the program tracks the mouse.
+    /// enabled mode 2004, unless the program tracks the mouse or the
+    /// desktop turned middle-click paste off.
     pub(super) fn paste_primary(&self, state: gdk::ModifierType) {
         let Some(shared) = self.shared() else { return };
-        if route(shared.engine.mouse_modes(), state, false) != Route::Local {
+        if !self.settings().is_gtk_enable_primary_paste()
+            || route(shared.engine.mouse_modes(), state, false) != Route::Local
+        {
             return;
         }
         let clipboard = self.primary_clipboard();
