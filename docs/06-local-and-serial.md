@@ -27,11 +27,15 @@ of a host.
   same push model as SSH. `resize` sets `TIOCSWINSZ`; the kernel delivers
   `SIGWINCH` to the child's foreground process group. The PTY opens at the
   terminal's measured grid.
-- **Ending:** `EIO` on the master means the child exited: it is reaped
-  and reported as `SessionEnded` (doc 03 §Session end). `disconnect`
-  closes the master, which hangs up the PTY (`SIGHUP`); the transport
-  reaps the child on disconnect and on drop, sending `SIGKILL` after 5 s
-  if a hung-up shell lingers, so no zombie remains.
+- **Ending:** the reader watches the shell's process as well as the PTY. A
+  shell that exits ends the session even while a job it left behind still
+  holds the PTY: what is queued on the master is forwarded first (at most
+  64 KiB, so a job that keeps writing cannot delay the end), then the shell
+  is reaped and reported as `SessionEnded` (doc 03 §Session end). `EIO` on
+  the master (every slave descriptor closed) ends it the same way.
+  `disconnect` closes the master, which hangs up the PTY (`SIGHUP`); the
+  transport reaps the child on disconnect and on drop, sending `SIGKILL`
+  after 5 s if a hung-up shell lingers, so no zombie remains.
 - **tmux** does not apply locally: the flag is accepted and ignored.
 - **Host figures:** while the tab is shown, it runs the script an SSH
   tab runs on its server under this machine's `sh`
