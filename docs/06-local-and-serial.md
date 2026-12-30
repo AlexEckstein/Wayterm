@@ -15,14 +15,17 @@ of a host.
 
 - **Shell:** the session's `local_shell`, else `$SHELL`, else `/bin/sh`.
   A bare name (`zsh`) is looked up in `$PATH` before the fork, so the
-  child only calls `execve`. A shell that is set but missing or not
-  executable is a connect error, never a silent fallback.
-- **Working directory:** `local_working_dir` when set; a missing
-  directory is a connect error. Unset, the child inherits Wayterm's.
+  child only calls `execve`. A shell that is set but missing, not
+  executable or refused by the kernel (a script whose `#!` interpreter is
+  missing) is a connect error, never a silent fallback.
+- **Working directory:** `local_working_dir` when set; a directory that is
+  missing or cannot be entered is a connect error. Unset, the child
+  inherits Wayterm's.
 - **Environment:** Wayterm's own, with `TERM=xterm-256color` and
   `COLORTERM=truecolor` on top. The child closes every inherited
   descriptor above stderr (`close_range`, or one by one on kernels before
-  5.9).
+  5.9), but for a pipe on which it reports a failed `chdir` or `execve`,
+  and which `execve` closes. `connect` reads that pipe before it succeeds.
 - **I/O:** an `AsyncFd` reader on the master pushes `DataReceived`, the
   same push model as SSH. `resize` sets `TIOCSWINSZ`; the kernel delivers
   `SIGWINCH` to the child's foreground process group. The PTY opens at the

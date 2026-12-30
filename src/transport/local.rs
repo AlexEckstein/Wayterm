@@ -2,7 +2,7 @@
 //! (doc 06 §Local shell).
 
 use std::ffi::{CString, OsStr, OsString};
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,11 @@ const EXIT_POLL: Duration = Duration::from_millis(100);
 /// far less, so all the shell wrote fits, while a job it left behind may
 /// write for ever.
 const EXIT_DRAIN_LIMIT: usize = 64 * 1024;
+/// Where the child keeps its status pipe, just above stderr.
+const STATUS_FD: libc::c_int = 3;
+/// The step a child reports on its status pipe, ahead of the errno.
+const CHDIR_FAILED: u8 = 1;
+const EXEC_FAILED: u8 = 2;
 
 /// The user's shell on a local PTY. The reader task pushes output from the
 /// master side and watches the child: a shell that has exited is reaped and
@@ -181,6 +186,8 @@ fn spawn_shell(
     let close_limit = libc::c_int::try_from(open_max)
         .unwrap_or(FALLBACK_CLOSE_LIMIT)
         .clamp(3, FALLBACK_CLOSE_LIMIT);
+    // The child says here why it could not start the shell; exec closes it.
+    let (mut status_rx, status_tx) = io::pipe()?;
 
     let mut master: libc::c_int = -1;
     // SAFETY: the out-pointer is valid; null name/termios are allowed.
@@ -199,19 +206,34 @@ fn spawn_shell(
             for signal in 1..32 {
                 libc::signal(signal, libc::SIG_DFL);
             }
-            close_inherited_fds(close_limit);
+            // The status pipe moves below the descriptors about to close.
+            if status_tx.as_raw_fd() != STATUS_FD {
+                libc::dup2(status_tx.as_raw_fd(), STATUS_FD);
+            }
+            libc::fcntl(STATUS_FD, libc::F_SETFD, libc::FD_CLOEXEC);
+            close_inherited_fds(STATUS_FD + 1, close_limit);
             if let Some(dir) = &cwd_c
                 && libc::chdir(dir.as_ptr()) != 0
             {
-                libc::_exit(126);
+                give_up(CHDIR_FAILED, 126);
             }
             libc::execve(shell_c.as_ptr(), argv.as_ptr(), envp.as_ptr());
-            libc::_exit(127);
+            give_up(EXEC_FAILED, 127);
         }
     }
 
     // SAFETY: forkpty returned a fresh master fd that nothing else owns.
     let master = unsafe { OwnedFd::from_raw_fd(master) };
+    drop(status_tx);
+    // Returns once the child has exec'd, which closes the pipe, or has said
+    // why it could not.
+    let mut report = Vec::new();
+    let _ = status_rx.read_to_end(&mut report);
+    if let Some(error) = start_failure(&report, shell, cwd) {
+        drop(master);
+        tokio::spawn(reap(pid));
+        return Err(error);
+    }
     let raw = master.as_raw_fd();
     // SAFETY: plain fcntl flag updates on a valid fd.
     let flagged = unsafe {
@@ -229,7 +251,37 @@ fn spawn_shell(
     Ok((master, pid))
 }
 
-/// In the forked child: close every descriptor above stdio, so the shell
+/// In the forked child: report `step` and errno on the status pipe, then
+/// exit with `code`.
+///
+/// # Safety
+///
+/// Child side of a fork only: raw syscalls, async-signal-safe.
+unsafe fn give_up(step: u8, code: libc::c_int) -> ! {
+    let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let [a, b, c, d] = errno.to_ne_bytes();
+    let report = [step, a, b, c, d];
+    // SAFETY: writing a buffer on our stack, of its length, then leaving.
+    unsafe {
+        libc::write(STATUS_FD, report.as_ptr().cast(), report.len());
+        libc::_exit(code)
+    }
+}
+
+/// The error a child's `report` stands for; `None` once it has exec'd.
+fn start_failure(report: &[u8], shell: &Path, cwd: Option<&Path>) -> Option<TransportError> {
+    let (&step, errno) = report.split_first()?;
+    let error = io::Error::from_raw_os_error(i32::from_ne_bytes(errno.try_into().ok()?));
+    let what = match cwd {
+        Some(dir) if step == CHDIR_FAILED => {
+            format!("cannot enter working directory {}", dir.display())
+        }
+        _ => format!("cannot run shell {}", shell.display()),
+    };
+    Some(TransportError::ConnectionFailed(format!("{what}: {error}")))
+}
+
+/// In the forked child: close every descriptor from `first` up, so the shell
 /// inherits only its terminal. Without this it also inherited whatever the
 /// process held without close-on-exec at fork time — notably another
 /// tab's PTY master in the window between `forkpty` and its `FD_CLOEXEC`,
@@ -240,12 +292,12 @@ fn spawn_shell(
 /// # Safety
 ///
 /// Child side of a fork only: raw syscalls, async-signal-safe.
-unsafe fn close_inherited_fds(fallback_limit: libc::c_int) {
-    // SAFETY: close_range(3, ~0U, 0) takes plain integers.
+unsafe fn close_inherited_fds(first: libc::c_int, fallback_limit: libc::c_int) {
+    // SAFETY: close_range(first, ~0U, 0) takes plain integers.
     let closed = unsafe {
         libc::syscall(
             libc::SYS_close_range,
-            libc::c_long::from(3_u32),
+            libc::c_long::from(first),
             libc::c_long::from(u32::MAX),
             libc::c_long::from(0_u32),
         )
@@ -254,7 +306,7 @@ unsafe fn close_inherited_fds(fallback_limit: libc::c_int) {
         return;
     }
     // Kernels before 5.9 have no close_range: close one by one.
-    for fd in 3..fallback_limit {
+    for fd in first..fallback_limit {
         // SAFETY: closing a descriptor we may not hold is a harmless EBADF.
         unsafe { libc::close(fd) };
     }
