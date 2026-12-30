@@ -72,7 +72,7 @@ not captured either.
 | `transport::credentials` | a keyring or Bitwarden lookup that failed: the provider consulted, the session's id and the failure, never the item or what a lookup returned (doc 05 §Credential sources) |
 | `transport::jump` | a dial through a jump host starting and how it ended; the fall back to `ssh -W` (doc 04 §Jump hosts) |
 | `transport::forward` | a rule's listener starting and stopping; a bind or a channel open that failed; a rule skipped for its kind (doc 04 §Port forwarding) |
-| `sftp::task`, `sftp::transfer` | an SFTP session opened or failing to open; each upload and download starting, finishing (bytes, duration), failing (error, duration) or being cancelled, with its local and remote path (doc 07 §Transfers) |
+| `sftp::task`, `sftp::local`, `sftp::transfer` | an SFTP session opened or failing to open; each upload and download (a local tab's copies under `sftp::local`) starting, finishing (bytes, duration), failing (error, duration) or being cancelled, with its local and remote path (one cancelled before its turn never starts and leaves no line, doc 07 §Transfers) |
 | `terminal::backend` | Ghostty asked for and VTE built instead (doc 02 §Backend selection) |
 | `terminal::options` | a color row that is not `#rrggbb`, with its key and value; a blank row is unset, not logged (doc 02 §View options) |
 | `terminal::ghostty` | a program's clipboard write that was dropped, with its size and never its contents; a link refused or failing to open, without the URI; a color scheme the engine refused (doc 02 §GhosttyBackend) |
@@ -188,9 +188,8 @@ display and no process-global state except where noted:
   widget test (`ui/panels/session_tree.rs`).
 - The events are those of §What is logged, which follow what used to be
   stderr notes plus the connection, store, SFTP and theme paths. The RDP
-  and VNC engines (`src/rdp`, `src/vnc`) and the local file task's copies
-  (doc 07 §Local tabs) log nothing; of RDP only the tab's trust-record and
-  window failures are logged.
+  and VNC engines (`src/rdp`, `src/vnc`) log nothing; of RDP only the
+  tab's trust-record and window failures are logged.
 - A scheme or color row that cannot be used is warned about each time the
   settings are applied, which is after any setting changes, not once per
   run. Other unusable rows, such as a cursor shape or a line height, keep

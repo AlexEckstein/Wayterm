@@ -62,7 +62,13 @@ asks for confirmation.
 ## Listing
 
 Directories first, then files, case-insensitive; a `..` row except at `/`.
-Four columns:
+A symbolic link shows as what it points to, so a linked directory opens,
+and one that cannot be followed shows as itself; Delete removes the link,
+never what it points to. An SFTP server lists the link itself, so each
+one costs a `STAT`, 32 at a time. A `STAT` still unanswered at the time
+limit (§Transfers) ends this: links not yet followed show as themselves,
+and the next command opens a new session, since the server may be stuck
+on that target. Four columns:
 
 | Column | Shows |
 |---|---|
@@ -141,10 +147,10 @@ spawns one SFTP task per sidebar; until then the sidebar is empty with its
 toolbar disabled. The task opens a session channel with the `sftp`
 subsystem and turns it into a `russh_sftp` session on the first command.
 Dropping the last sidebar handle ends the task, once any transfer still
-running has finished (its futures hold the sidebar). Detaching (§Layout)
-shuts it down at once: the command in progress is dropped, queued ones
-are discarded, and running transfers are cancelled. Either way the
-connection stays with the supervisor.
+running or waiting has finished (its futures hold the sidebar). Detaching
+(§Layout) shuts it down at once: the command in progress is dropped,
+queued ones are discarded, and transfers, running or waiting, are
+cancelled. Either way the connection stays with the supervisor.
 
 When it attaches depends on the `sftp_on_connect` setting (on by default,
 doc 13 §Settings rows):
@@ -185,6 +191,11 @@ The enum is a module boundary (AGENTS.md).
   ending. Any failure drops the cached SFTP session and the
   next command reopens it, so a server closing the subsystem shows up as
   an error ("SFTP session ended — reconnect?") and recovers.
+- A task runs its commands one at a time, in the order sent; a transfer
+  is only started there, and runs on by itself (§Transfers). `Cancel`
+  does not wait its turn: while the task opens its session or waits for a
+  listing or another command, it still stops the transfer named, running
+  or not yet started.
 - `Cd` doubles as the listing command. There is no `getcwd`, so the path
   bar shows the requested path; browsing starts at `.`, the SFTP home,
   unless the shell's directory is known by then. From `.` the `..` row
@@ -192,9 +203,9 @@ The enum is a module boundary (AGENTS.md).
 - `Delete` stats first: russh-sftp 4 splits removal into file and
   directory calls (directories must be empty).
 
-russh-sftp 4.0 anchors: `SftpSession::new(channel.into_stream())`;
-`read_dir` is a sync iterator; `remove_file`/`remove_dir`; async
-`File::close`.
+russh-sftp 4.0 anchors:
+`SftpSession::new_with_config(channel.into_stream(), …)`; `read_dir` is a
+sync iterator; `remove_file`/`remove_dir`; async `File::close`.
 
 ## Transfers
 
@@ -210,17 +221,36 @@ transfer starts, and a success never replaces a failure still shown. An
 upload's final flush and close must succeed or the transfer fails, since
 the remote file may be incomplete. Only a regular file is uploaded: a
 folder, chosen or dropped, is refused before the server is asked to
-create a file of its name. A download gives a new file the remote file's
+create a file of its name. A download is likewise written only to a new
+file or a regular one: opening a FIFO would wait for its reader on a
+thread no Cancel reaches. A download gives a new file the remote file's
 permission bits, less the umask, from the moment it is created, and
 `0600` when the server reports no mode: a file private on the server
-arrives private. Its owner can always read and write it, whatever the
-remote mode, since a retry has to reopen the file and an editor to save
-it (§Opening files). Setuid, setgid and sticky bits are not taken over. A
-file already there is replaced in place and keeps its own mode. Every
-successful operation
-refreshes the listing. Cancel takes effect at whatever step a transfer is
-on, even one waiting on a stalled server. Ending the tab's session, or
-closing the tab, cancels every running transfer, as Cancel does (§Layout).
+arrives private. An upload asks the server to create its file with the
+local file's bits, less the server's umask, in the same way. Either way
+the owner can always read and write the new file, whatever the source's
+mode, since a retry has to reopen it and an editor to save it (§Opening
+files). Setuid, setgid and sticky bits are not taken over. A file already
+there is replaced in place and keeps its own mode. Every successful
+operation refreshes the listing. Cancel takes effect at whatever step a
+transfer is on, even one waiting on a stalled server. Ending the tab's
+session, or closing the tab, cancels every running transfer, as Cancel
+does (§Layout).
+
+A task runs four transfers at a time (`MAX_TRANSFERS`). Each holds its
+local file open, so a large drop run all at once would use up the
+process's file descriptors. The rest wait for a turn, and a place that
+frees goes to the one asked for last: an opened file's download or save
+(§Opening files) goes ahead of a drop's waiting files, which themselves
+go last first. Cancel, and the end of the session, stop a waiting
+transfer as they do a running one.
+
+A request to the server may wait 120 s for its reply (`new_session`).
+Replies come in order, so a request also waits for the data ahead of it —
+a download keeps up to 8 reads in flight, as much as the SSH channel's
+window holds, an upload up to 16 writes of 32 KiB — and on a slow link a
+transfer only has to keep moving. A dead link is found by SSH keepalives
+(doc 04 §Keepalives), not by this limit.
 
 ## Following the shell
 
@@ -247,12 +277,15 @@ It learns that two ways:
   of the shared connection, its script on stdin so the login shell never
   parses it (`transport::remote_script`; the status bar's figures run the
   same way, doc 04 §Server figures). A tmux tab asks
-  `tmux display-message -p -t '=<name>:' '#{pane_current_path}'`. A plain
+  `tmux -u display-message -p -t '=<name>:' '#{pane_current_path}'`. A plain
   tab walks `/proc` from the probe up to this connection's SSH server
-  process, takes its one child on a terminal that is not running tmux (the
+  process, takes its one child on a terminal that is not a tmux tab's (the
   tab's shell), and reads the working directory of that terminal's
-  foreground process. Attaching and ticking the check box probe once too.
-  Probing stops once the shell sends an OSC 7 report.
+  foreground process. A tmux tab's terminal is known by its command,
+  `tmux new -A -s wayterm-…`. A shell running tmux by hand is a plain
+  shell like any other, and gets no answer: tmux's client is not where the
+  pane is. Attaching and ticking the check box probe once too. Probing
+  stops once the shell sends an OSC 7 report.
 
 Rules both sources share:
 
@@ -337,6 +370,14 @@ system to browse. On their tabs the SFTP panel shows its placeholder and
 - The row menu has only Open and Open With…; the toolbar's operations
   are not in it. No dragging files out of the listing.
 - A cancelled transfer leaves its partial file behind, local or remote.
+- A transfer fails when a request waits more than 120 s: below about
+  17 KiB/s for a download and 4 KiB/s for an upload, and up to four times
+  those rates while four run at once. A server that stops answering leaves
+  a listing pending that long before it shows as an error. A link whose
+  target hangs the server, such as a dead network mount, delays a listing
+  of its directory as long.
+- While four transfers run, an opened file's download or save waits for
+  one of them to end, however large they are.
 - Opened files: a save overwrites the remote file as it is then, without
   checking whether it changed on the server since it was opened, and
   writes it in place, so a failed upload can leave it incomplete until
@@ -356,7 +397,8 @@ system to browse. On their tabs the SFTP panel shows its placeholder and
 - Following the shell: plain-tab probes need a Linux remote. Tabs to the
   same user@host share one connection, and probing tells their shells
   apart only while at most one of them is a plain shell; with two, it
-  gives no answer. A tmux tab follows the active pane, so switching panes
+  gives no answer. A shell running tmux by hand counts, and is not
+  followed itself. A tmux tab follows the active pane, so switching panes
   shows after the next command. Probes see physical paths where OSC 7
   reports `$PWD`, so a symlinked directory may show under its target's
   name.
@@ -367,9 +409,13 @@ system to browse. On their tabs the SFTP panel shows its placeholder and
   over an existing file writes it in place, so a failed or cancelled one
   leaves that file partial, its old contents gone. Rename's
   check for a taken name and the rename are two steps, so a file created
-  between them is replaced. A name that is not valid UTF-8 lists with
-  replacement characters and cannot be opened or changed. In the Flatpak
-  the sidebar sees what the sandbox does: the home directory, and the
-  runtime's files elsewhere (doc 14 §Flatpak).
+  between them is replaced. In the Flatpak the sidebar sees what the
+  sandbox does: the home directory, and the runtime's files elsewhere
+  (doc 14 §Flatpak).
+- Names are handled as UTF-8 text. On SFTP and local tabs alike, a name
+  that is not valid UTF-8 lists with replacement characters and cannot be
+  opened or changed. A local file whose path is not valid UTF-8, chosen
+  or dropped, cannot be uploaded, and a download cannot be saved under
+  such a path.
 - Dragged narrower than the sidebar needs, the SFTP panel is cut off on
   the left (doc 01 §Side dock).
