@@ -26,7 +26,7 @@ use super::backend::{
     TerminalBackend, TerminalEvent, TerminalFeatures, clamp_opacity, mark_translucent,
 };
 use super::color_scheme;
-use super::vte::EventSender;
+use super::vte::{EventSender, MAX_WAITING_EVENTS};
 use engine::{ClipboardDestination, Effect, Engine, Scroll};
 use view::GhosttyView;
 pub use view::install_options;
@@ -64,7 +64,9 @@ fn each<F: ?Sized>(list: &WatchList<F>) -> Vec<Rc<F>> {
 
 impl Shared {
     /// Forward an engine effect as a terminal event; a reported directory
-    /// and a clipboard write go to the watchers instead.
+    /// and a clipboard write go to the watchers instead. The remote's
+    /// output raises these, so past [`MAX_WAITING_EVENTS`] they are
+    /// dropped.
     fn emit(&self, effects: Vec<Effect>) {
         for effect in effects {
             let event = match effect {
@@ -84,7 +86,7 @@ impl Shared {
                     continue;
                 }
             };
-            self.events.send(event);
+            self.events.send_capped(event, MAX_WAITING_EVENTS);
         }
     }
 
@@ -281,15 +283,20 @@ impl TerminalBackend for GhosttyBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::dialogs::auth::tests::acquire_default_ctx;
+    use gtk4::glib;
 
-    fn shared() -> (Shared, mpsc::Receiver<TerminalEvent>) {
-        let (tx, rx) = mpsc::channel(8);
-        let shared = Shared {
+    fn shared_with(tx: mpsc::Sender<TerminalEvent>) -> Shared {
+        Shared {
             engine: Engine::new(INITIAL_GRID.0, INITIAL_GRID.1).expect("engine"),
             events: EventSender::new(tx),
             watchers: Watchers::default(),
-        };
-        (shared, rx)
+        }
+    }
+
+    fn shared() -> (Shared, mpsc::Receiver<TerminalEvent>) {
+        let (tx, rx) = mpsc::channel(8);
+        (shared_with(tx), rx)
     }
 
     /// OSC 9 and OSC 777 leave the backend as `Notification`, on the same
@@ -306,5 +313,33 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(TerminalEvent::Bell));
         assert_eq!(rx.try_recv(), Ok(notification("CI", "green")));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// What program output raises waits for the transport only up to a
+    /// cap, so a remote that asks and does not read costs no more memory.
+    /// What the user types is never dropped.
+    #[test]
+    fn a_flood_of_queries_does_not_pile_up_replies() {
+        let _owned = acquire_default_ctx();
+        let ctx = glib::MainContext::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let shared = shared_with(tx);
+        shared.output(&b"\x1b[c".repeat(100_000));
+        shared.output(&b"\x07\x1b]9;n\x1b\\".repeat(1_000));
+        shared.input(b"x".to_vec());
+
+        // Each event taken lets the drain fill the channel again.
+        let events: Vec<TerminalEvent> = std::iter::from_fn(|| {
+            for _ in 0..1000 {
+                if !ctx.iteration(false) {
+                    break;
+                }
+            }
+            rx.try_recv().ok()
+        })
+        .collect();
+        // One in the channel, the cap behind it, and the key.
+        assert_eq!(events.len(), MAX_WAITING_EVENTS + 2);
+        assert_eq!(events.last(), Some(&TerminalEvent::DataOut(b"x".to_vec())));
     }
 }

@@ -56,7 +56,8 @@ impl VteBackend {
             // NUL a key such as Ctrl+Space types. `size` counts it.
             let mut bytes = data.as_bytes().to_vec();
             bytes.resize(size as usize, 0);
-            commit.send(TerminalEvent::DataOut(bytes));
+            // Replies to the remote's queries come this way too.
+            commit.send_capped(TerminalEvent::DataOut(bytes), MAX_WAITING_EVENTS);
         });
 
         // Widget allocation changes (pane drags, window resizes) only show up
@@ -127,8 +128,12 @@ fn clear_css_background_when_translucent() {
 }
 
 /// How every GTK backend sends its events: never blocking the main
-/// thread, never dropping one while the pump lives (doc 02 §Backpressure).
+/// thread (doc 02 §Backpressure).
 pub(super) type EventSender = IdleSender<TerminalEvent>;
+
+/// How many events may wait for the pump before more of what remote output
+/// raises is dropped ([`IdleSender::send_capped`]).
+pub(super) const MAX_WAITING_EVENTS: usize = 65_536;
 
 /// VTE reports signed cell counts; never emit a zero or negative grid.
 fn grid_from_counts(rows: i64, cols: i64) -> (u32, u32) {
@@ -338,5 +343,43 @@ mod tests {
         assert_eq!(grid_from_counts(0, 0), (1, 1));
         assert_eq!(grid_from_counts(-5, -5), (1, 1));
         assert_eq!(grid_from_counts(i64::MAX, 80), (u32::MAX, 80));
+    }
+}
+
+/// Widget checks; run from `ui::gtk_tests`.
+#[cfg(test)]
+pub mod gtk_tests {
+    use super::*;
+
+    /// VTE's replies to a remote that asks and reads no answer stop
+    /// piling up too.
+    pub fn a_flood_of_queries_does_not_pile_up_replies() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let backend = VteBackend::new(tx);
+        backend.write(&b"\x1b[c".repeat(100_000));
+        backend.write(b"done");
+        let context = gtk4::glib::MainContext::default();
+        let start = std::time::Instant::now();
+        while !backend
+            .scrollback_text()
+            .is_some_and(|t| t.contains("done"))
+        {
+            assert!(start.elapsed().as_secs() < 60, "VTE never caught up");
+            context.iteration(true);
+        }
+
+        // Each event taken lets the drain fill the channel again.
+        let replies = std::iter::from_fn(|| {
+            for _ in 0..1000 {
+                if !context.iteration(false) {
+                    break;
+                }
+            }
+            rx.try_recv().ok()
+        })
+        .filter(|event| matches!(event, TerminalEvent::DataOut(_)))
+        .count();
+        // One in the channel, and the cap behind it.
+        assert_eq!(replies, MAX_WAITING_EVENTS + 1);
     }
 }

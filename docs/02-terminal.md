@@ -110,10 +110,17 @@ through an `IdleSender` (`src/backpressure.rs`):
    until the queue is empty — then it ends.
 
 Nothing runs while the channel stays full. A new event always queues
-behind parked ones, so order holds. Nothing is dropped unless the pump is
-gone; then the queue is cleared and the drain stops. Keystrokes take the
-fast path; large pastes exercise the queue. The SFTP sidebar sends its
-commands the same way (doc 07 §Commands).
+behind parked ones, so order holds. When the pump is gone the queue is
+cleared and the drain stops. Keystrokes take the fast path; large pastes
+exercise the queue. The SFTP sidebar sends its commands the same way
+(doc 07 §Commands).
+
+The remote side's output raises events too — replies to its queries,
+bells and notifications — and a remote that asks without reading the
+answers must not grow the queue without end: once 65,536 events wait,
+more of these are dropped. Keystrokes, pastes and new sizes are never
+dropped on Ghostty. VTE hands Wayterm its replies and the typed input
+through the one `commit` signal, so there the cap counts for both.
 
 Output flows the other way through a bounded channel drained on the main
 context, so a stalled UI backs up into the transport and, for SSH, into
