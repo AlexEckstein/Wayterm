@@ -177,7 +177,8 @@ paste (from the clipboard), select all, clear, and the two searches.
 Both searches open a popover anchored to the terminal: Enter finds the
 next match, Shift+Enter the previous one, Escape closes. `search` starts
 forwards, `search_scrollback` backwards. The popover holds the backend
-weakly, so a closed tab is not kept alive by it.
+weakly, so a closed tab is not kept alive by it, and it is taken off the
+terminal widget when that widget is destroyed, so it goes too.
 
 ## Color schemes
 
