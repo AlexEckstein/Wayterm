@@ -296,6 +296,29 @@ async fn a_dropped_transport_releases_the_port() {
         .expect("the port is free");
 }
 
+/// Closing lets go of the port also while the reader waits for room to hand
+/// its output over.
+#[tokio::test]
+async fn closing_releases_the_port_with_output_nobody_takes() {
+    for disconnect in [true, false] {
+        let mut pty = openpty();
+        // One event's room, taken by the first state change.
+        let (tx, _rx) = mpsc::channel(1);
+        let mut transport = SerialTransport::new(&serial_config(&pty.slave_path, 115_200), tx);
+        transport.connect().await.expect("connect");
+        pty.master.write_all(b"unread").expect("far end write");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        if disconnect {
+            transport.disconnect().await.expect("disconnect");
+        }
+        drop(transport);
+        opens_within_a_second(&pty.slave_path)
+            .await
+            .unwrap_or_else(|e| panic!("still held, disconnect {disconnect}: {e}"));
+    }
+}
+
 /// The same while a write is still held off.
 #[tokio::test]
 async fn a_transport_dropped_mid_write_releases_the_port() {

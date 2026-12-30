@@ -210,11 +210,9 @@ fn read_loop(
         match port.read(&mut buf) {
             Ok(0) => {}
             Ok(n) => {
-                if event_tx
-                    .blocking_send(TransportEvent::DataReceived(buf[..n].to_vec()))
-                    .is_err()
-                {
-                    return; // tab closed
+                let event = TransportEvent::DataReceived(buf[..n].to_vec());
+                if !deliver(&event_tx, event, &cancel) {
+                    return; // closed
                 }
             }
             Err(e)
@@ -229,12 +227,30 @@ fn read_loop(
                     // Recorded before it is reported, so `state()` agrees
                     // with the event.
                     state.set(TransportState::Disconnected);
-                    let _ = event_tx.blocking_send(TransportEvent::ConnectionLost);
+                    deliver(&event_tx, TransportEvent::ConnectionLost, &cancel);
                 }
                 return;
             }
         }
     }
+}
+
+/// Hand `event` over from the reader's blocking thread, waiting for room
+/// until `cancel` fires: a full channel nobody drains must not keep the
+/// thread, and its handle on the port, past a close. `false` when the
+/// transport or the tab is closed.
+fn deliver(
+    event_tx: &mpsc::Sender<TransportEvent>,
+    event: TransportEvent,
+    cancel: &CancellationToken,
+) -> bool {
+    tokio::runtime::Handle::current().block_on(async {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            sent = event_tx.send(event) => sent.is_ok(),
+        }
+    })
 }
 
 /// Queue what the non-blocking `port` has room for. Not `TTYPort::write`,
