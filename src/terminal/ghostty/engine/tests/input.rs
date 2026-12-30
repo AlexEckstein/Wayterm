@@ -45,6 +45,25 @@ fn ctrl_chords_go_by_what_a_latin_layout_types() {
 }
 
 #[test]
+fn shift_that_made_the_text_is_not_a_modifier_under_kitty_keys() {
+    let engine = engine();
+    engine.write(b"\x1b[>1u");
+    let shift = ffi::MOD_SHIFT;
+    let capital = |mods| engine.encode_key(u32::from('A'), 38, u32::from('a'), mods, "A");
+    let bang = |mods| engine.encode_key(u32::from('!'), 10, u32::from('1'), mods, "!");
+    assert_eq!(capital(shift), b"A");
+    assert_eq!(bang(shift), b"!");
+    // With another modifier, and on keys that type nothing, it counts.
+    assert_eq!(capital(shift | ffi::MOD_ALT), b"\x1b[97;4u");
+    assert_eq!(capital(shift | ffi::MOD_CTRL), b"\x1b[97;6u");
+    assert_eq!(engine.encode_key(0xff0d, 36, 13, shift, ""), b"\x1b[13;2u");
+    // Reporting every key names the unshifted one, Shift and all.
+    engine.write(b"\x1b[>9u");
+    assert_eq!(capital(shift), b"\x1b[97;2u");
+    assert_eq!(bang(shift), b"\x1b[49;2u");
+}
+
+#[test]
 fn paste_is_bracketed_only_when_the_program_asks() {
     let engine = engine();
     assert_eq!(engine.encode_paste("a\nb"), b"a\rb");

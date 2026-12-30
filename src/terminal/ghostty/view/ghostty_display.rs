@@ -1897,6 +1897,14 @@ fn input_method(
     assert!(view.key_event(gdk::Key::Cyrillic_es, 54, ctrl, || false));
     assert_eq!(sent(), [b"\x03".to_vec()]);
 
+    // Shift+1 on the display's US layout: the key reported is 1, not the
+    // "!" it types.
+    backend.write(b"\x1b[>9u");
+    let shift = gdk::ModifierType::SHIFT_MASK;
+    assert!(view.key(gdk::Key::exclam, 10, shift));
+    assert_eq!(sent(), [b"\x1b[49;2u".to_vec()]);
+    backend.write(b"\x1b[<u");
+
     // An asynchronous answer: the press is kept and the commit comes later.
     assert!(view.key_event(gdk::Key::a, 0, none, || true));
     assert_eq!(sent(), [] as [Vec<u8>; 0]);

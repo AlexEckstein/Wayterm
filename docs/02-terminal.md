@@ -436,7 +436,10 @@ says so (§Backend selection).
   what the key types, so Latin layouts keep their own letters; a key that
   types another script (Cyrillic, Greek, Hebrew, …: anything past the
   Latin blocks) is told by its position, as a US keyboard labels it, so
-  Ctrl chords work there too. Shift+PageUp/PageDown scroll a page and
+  Ctrl chords work there too. Shift that only chose the text is spent on
+  it, so under the Kitty protocol a typed capital or symbol stays text;
+  where a key is reported as a code, it is what the key types unshifted,
+  from the keymap. Shift+PageUp/PageDown scroll a page and
   Shift+Home/End jump to the top and bottom, as in VTE, instead of
   reaching the remote side. Ctrl+Shift+Up/Down jump between shell prompts
   and Ctrl+Shift+O selects a command's output (§Prompt marks and command

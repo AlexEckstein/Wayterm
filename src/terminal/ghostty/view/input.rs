@@ -526,7 +526,7 @@ impl GhosttyView {
             return true;
         }
         let mods = mods(state);
-        let unshifted = keyval.to_lower().to_unicode().map_or(0, u32::from);
+        let unshifted = self.unshifted(keyval, keycode);
         let bytes = shared
             .engine
             .encode_key(keyval.into_glib(), keycode, unshifted, mods, text);
@@ -538,6 +538,20 @@ impl GhosttyView {
         shared.input(bytes);
         self.queue_draw();
         true
+    }
+
+    /// The codepoint the key `keycode` types with no modifier, in the layout
+    /// that gave `keyval`: how the Kitty protocol names a key. Where the
+    /// keymap says nothing, the keyval's own, lowercased.
+    fn unshifted(&self, keyval: gdk::Key, keycode: u32) -> u32 {
+        let keys = self.display().map_keycode(keycode).unwrap_or_default();
+        let layout = keys.iter().find(|(_, key)| *key == keyval);
+        let layout = layout.map(|(at, _)| at.group());
+        keys.iter()
+            .find(|(at, _)| Some(at.group()) == layout && at.level() == 0)
+            .and_then(|(_, key)| key.to_unicode())
+            .or_else(|| keyval.to_lower().to_unicode())
+            .map_or(0, u32::from)
     }
 }
 

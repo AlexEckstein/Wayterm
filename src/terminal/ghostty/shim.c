@@ -1181,7 +1181,13 @@ int wt_ghostty_encode_key(WtGhostty *g, const WtKey *key, char *out,
   ghostty_key_event_set_action(g->key_event, GHOSTTY_KEY_ACTION_PRESS);
   ghostty_key_event_set_key(g->key_event, physical_key(key));
   ghostty_key_event_set_mods(g->key_event, m);
-  ghostty_key_event_set_consumed_mods(g->key_event, 0);
+  /* Shift that only chose the text is spent on it: a program asking for
+   * disambiguated keys still gets `A` as text, not as Shift+a. */
+  bool typed = key->utf8_len > 0 && !(m & (GHOSTTY_MODS_CTRL |
+                                           GHOSTTY_MODS_ALT |
+                                           GHOSTTY_MODS_SUPER));
+  ghostty_key_event_set_consumed_mods(g->key_event,
+                                      typed ? m & GHOSTTY_MODS_SHIFT : 0);
   ghostty_key_event_set_composing(g->key_event, false);
   ghostty_key_event_set_utf8(
       g->key_event,
