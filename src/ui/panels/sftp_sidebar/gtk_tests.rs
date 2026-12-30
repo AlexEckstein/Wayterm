@@ -853,6 +853,78 @@ pub(in crate::ui) fn one_file_has_one_copy_however_it_is_spelled() {
     settle();
 }
 
+/// A copy that cannot be watched once a new sidebar takes it over is
+/// kept, and the panel says its saves are no longer uploaded until the
+/// file is opened again and can be watched.
+pub(in crate::ui) fn a_copy_that_cannot_be_watched_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, mut rx) = editing_sidebar(tmp.path());
+    let local = open_notes(&old, &mut rx, b"from the server");
+    std::fs::write(&local, b"not yet uploaded").unwrap();
+    // Two reconnects in a row, neither able to watch.
+    let takes_over = |old: &SftpSidebar| {
+        let next = SftpSidebar::new();
+        next.inner.open_files.unwatchable.set(true);
+        next.adopt_open_files(old);
+        old.detach();
+        assert!(local.exists(), "the copy was removed");
+        next
+    };
+    let next = takes_over(&takes_over(&old));
+    let inner = &next.inner;
+    let said = || {
+        let label = &inner.widgets.error_label;
+        let text = label.text();
+        label.is_visible() && text.contains("notes.txt") && text.contains("no longer uploaded")
+    };
+    assert!(said(), "nothing says the saves are not uploaded");
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    next.attach_client(SftpClient::from_parts(tx, shutdown));
+    let listed = |rx: &mut mpsc::Receiver<SftpCommand>| {
+        let entries = vec![entry("notes.txt", false)];
+        expect_listing(rx).1.send(Ok(entries)).unwrap();
+        settle();
+    };
+    // What was saved before is still sent, and the notice stays.
+    inner.send_unsent_edits();
+    let (_, remote, reply) = expect_upload(&mut rx);
+    assert_eq!(remote, "/srv/notes.txt");
+    reply.send(Ok(16)).unwrap();
+    listed(&mut rx);
+    assert!(said());
+
+    // Opened again, a save that lands during the download is sent, and
+    // the copy stays though it still cannot be watched.
+    inner.open_file("/srv/notes.txt".into(), false);
+    let (staged, reply) = expect_download(&mut rx);
+    std::fs::write(&staged, b"from the server").unwrap();
+    std::fs::write(&local, b"saved meanwhile").unwrap();
+    reply.send(Ok(15)).unwrap();
+    let (sent, _, reply) = expect_upload(&mut rx);
+    assert_eq!(std::fs::read(&sent).unwrap(), b"saved meanwhile");
+    reply.send(Ok(15)).unwrap();
+    listed(&mut rx);
+    assert!(said());
+
+    // Once it can be watched, saves are uploaded again.
+    inner.open_files.unwatchable.set(false);
+    inner.open_file("/srv/notes.txt".into(), false);
+    let (staged, reply) = expect_download(&mut rx);
+    std::fs::write(&staged, b"from the server").unwrap();
+    reply.send(Ok(15)).unwrap();
+    settle();
+    assert!(!inner.widgets.error_label.is_visible());
+    std::fs::write(&local, b"saved and watched").unwrap();
+    let (_, _, reply) = expect_upload(&mut rx);
+    drop(reply);
+
+    next.detach();
+    assert!(!local.exists(), "the copy outlived the tab");
+    settle();
+}
+
 /// Dropping the last handle frees the sidebar, and with it the SFTP
 /// task's command sender, so the task ends (doc 07 §Connection model).
 pub(in crate::ui) fn a_dropped_sidebar_is_freed() {

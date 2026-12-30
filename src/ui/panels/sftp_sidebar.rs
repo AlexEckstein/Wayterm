@@ -496,14 +496,25 @@ impl SidebarInner {
             .collect();
         widgets.rows.splice(0, widgets.rows.n_items(), &rows);
 
+        self.render_error();
         let state = self.state.borrow();
-        let error = state.error.as_deref();
-        widgets.error_label.set_text(error.unwrap_or_default());
-        widgets.error_label.set_visible(error.is_some());
         widgets.follow_check.set_active(state.following);
         widgets.container.set_visible(state.shown);
         drop(state);
         self.render_transfers();
+    }
+
+    /// The error line: the latest error, else what holds for as long as
+    /// an opened file's copy goes unwatched.
+    fn render_error(&self) {
+        let state = self.state.borrow();
+        let notice = self.open_files.notice();
+        let error = state.error.as_deref().or(notice.as_deref());
+        let label = &self.widgets.error_label;
+        label.set_text(error.unwrap_or_default());
+        // Cut short in a narrow dock; hovering shows it all.
+        label.set_tooltip_text(error);
+        label.set_visible(error.is_some());
     }
 
     /// Only the bar, the status line and the toolbar: a progress sample or

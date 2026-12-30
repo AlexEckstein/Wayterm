@@ -136,7 +136,10 @@ the progress bar), so saving in the editor saves to the server:
   replaces the old one takes the opened files over and keeps watching
   them. A save made with no session shows "SFTP needs a live SSH
   connection" and is uploaded when the tab connects again, as is one
-  whose upload the lost connection cut off.
+  whose upload the lost connection cut off. A copy that cannot be watched
+  again is kept too, and the error line says that its saves are no longer
+  uploaded; opening the file again sends what it holds, or, with nothing
+  left to send, downloads it and tries the watch again.
 
 Copies live in `$XDG_CACHE_HOME/wayterm/sftp-edit/<pid>-<n>/<name>` (the
 staging file is `<pid>-<n>.part` beside the directory), one directory per
