@@ -1,12 +1,19 @@
 use std::cell::RefCell;
+use std::error::Error;
+use std::ffi::OsString;
 use std::fs::{DirBuilder, Permissions};
-use std::io;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use gtk4::glib;
 use gtk4::prelude::*;
+use gtk4::{gio, glib};
 
 use crate::hotkeys::HotkeyEngine;
 use crate::store::SessionStore;
@@ -14,9 +21,27 @@ use crate::ui::{MainWindow, tray};
 
 pub const APP_ID: &str = "com.alex-eckstein.wayterm";
 
+/// The argument that marks a relaunched instance (doc 08 §Wayland).
+const RELAUNCHED: &str = "--relaunched";
+
+/// What a relaunched instance writes once its display is open.
+const READY: &[u8] = b"ready\n";
+
+/// How long a relaunched instance waits for the bus to drop the name of the
+/// one before it, whose process is gone by then.
+const NAME_WAIT: Duration = Duration::from_secs(5);
+
 pub fn run() -> glib::ExitCode {
     crate::logging::init();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Wayterm starting");
+    let mut args: Vec<OsString> = std::env::args_os().collect();
+    if take_relaunched(&mut args)
+        && let Err(err) = take_over()
+    {
+        tracing::error!(error = %err, "cannot take over from the running Wayterm");
+        crate::logging::flush();
+        return glib::ExitCode::FAILURE;
+    }
     install_tokio_runtime();
     let app = gtk4::Application::builder().application_id(APP_ID).build();
     // Local copies of files opened from an SFTP sidebar (doc 07 §Opening
@@ -24,12 +49,110 @@ pub fn run() -> glib::ExitCode {
     app.connect_startup(|_| crate::ui::panels::sftp_sidebar::discard_edit_copies());
     app.connect_shutdown(|_| crate::ui::panels::sftp_sidebar::discard_edit_copies());
     app.connect_activate(|app| build_ui(app, &default_db_path()));
-    let code = app.run();
+    let code = app.run_with_args_os(&args);
     tracing::info!("Wayterm shutting down");
     // Last, so the shutdown line and anything still buffered reach the
     // log file before the process exits.
     crate::logging::flush();
     code
+}
+
+/// Start `program` as the instance that takes over from this one, under
+/// `GDK_BACKEND=x11`, and block until it has opened its display. Keep the
+/// returned end of the hand-over open until this process exits: the new
+/// instance waits for that. On an error nothing is left running.
+pub(crate) fn start_successor(
+    program: &Path,
+    args: &[OsString],
+    ready_within: Duration,
+) -> Result<UnixStream, String> {
+    let (ours, theirs) =
+        UnixStream::pair().map_err(|err| format!("no channel to the new instance: {err}"))?;
+    let mut successor = Command::new(program)
+        .args(args.iter().filter(|arg| *arg != RELAUNCHED))
+        .arg(RELAUNCHED)
+        .env("GDK_BACKEND", "x11")
+        .stdin(Stdio::from(OwnedFd::from(theirs)))
+        .spawn()
+        .map_err(|err| format!("{} could not be started: {err}", program.display()))?;
+    let mut said = [0; READY.len()];
+    let heard = ours
+        .set_read_timeout(Some(ready_within))
+        .and_then(|()| (&ours).read_exact(&mut said));
+    if heard.is_ok() && said == READY {
+        return Ok(ours);
+    }
+    // One still starting would otherwise appear later, unasked.
+    let _ = successor.kill();
+    let status = successor.wait();
+    Err(match (heard, status) {
+        (Err(err), _) if err.kind() == io::ErrorKind::WouldBlock => {
+            format!("the new instance did not open its display within {ready_within:?}")
+        }
+        (_, Ok(status)) => {
+            format!("the new instance stopped before it could open its display ({status})")
+        }
+        (_, Err(err)) => format!("the new instance was lost: {err}"),
+    })
+}
+
+/// Whether these are a relaunched instance's arguments. The mark is taken
+/// out: nothing else knows it.
+fn take_relaunched(args: &mut Vec<OsString>) -> bool {
+    let count = args.len();
+    args.retain(|arg| arg != RELAUNCHED);
+    args.len() < count
+}
+
+/// The new instance's half of [`start_successor`], over the stdin it was
+/// given. It fails if the display cannot be opened, which leaves the old
+/// instance running.
+fn take_over() -> Result<(), Box<dyn Error>> {
+    gtk4::init()?;
+    let channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    // Without a session bus no instance holds the name.
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok();
+    wait_for_predecessor(&channel, bus.as_ref(), APP_ID)?;
+    Ok(())
+}
+
+/// Say over `channel` that this instance is ready, then wait until the old
+/// one is gone. It saves the open tabs as it shuts down, so they can only be
+/// read after that; and while it holds `name`, starting would only raise its
+/// window and exit.
+fn wait_for_predecessor(
+    mut channel: &UnixStream,
+    bus: Option<&gio::DBusConnection>,
+    name: &str,
+) -> io::Result<()> {
+    channel.write_all(READY)?;
+    // The other end closes with its process.
+    io::copy(&mut channel, &mut io::sink())?;
+    // The bus drops the name only once it has seen that process go.
+    if let Some(bus) = bus {
+        let deadline = Instant::now() + NAME_WAIT;
+        while is_owned(bus, name) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(())
+}
+
+fn is_owned(bus: &gio::DBusConnection, name: &str) -> bool {
+    bus.call_sync(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameHasOwner",
+        Some(&(name,).to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        -1,
+        gio::Cancellable::NONE,
+    )
+    .ok()
+    .and_then(|reply| reply.get::<(bool,)>())
+    .is_some_and(|(owned,)| owned)
 }
 
 /// Enter a process-wide multi-threaded tokio runtime on the GTK main
@@ -120,7 +243,123 @@ fn build_ui(app: &gtk4::Application, db: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::process::Child;
+
     use super::*;
+
+    /// A `dbus-daemon` of the test's own; `None` where there is none.
+    struct PrivateBus {
+        daemon: Child,
+        address: String,
+    }
+
+    impl PrivateBus {
+        fn start() -> Option<Self> {
+            let spawned = Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn();
+            let mut daemon = spawned
+                .inspect_err(|err| eprintln!("skipping: no dbus-daemon ({err})"))
+                .ok()?;
+            let mut address = String::new();
+            BufReader::new(daemon.stdout.take()?)
+                .read_line(&mut address)
+                .ok()?;
+            Some(Self {
+                daemon,
+                address: address.trim().to_string(),
+            })
+        }
+
+        fn connect(&self) -> gio::DBusConnection {
+            gio::DBusConnection::for_address_sync(
+                &self.address,
+                gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+                    | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+                None,
+                gio::Cancellable::NONE,
+            )
+            .expect("connect to the private bus")
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+        }
+    }
+
+    #[test]
+    fn a_relaunched_instance_waits_for_the_one_before_it() {
+        let Some(bus) = PrivateBus::start() else {
+            return;
+        };
+        let (old, new) = (bus.connect(), bus.connect());
+        old.call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "RequestName",
+            Some(&(APP_ID, 4u32).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            -1,
+            gio::Cancellable::NONE,
+        )
+        .expect("the old instance's name");
+        let (mut old_end, new_end) = UnixStream::pair().unwrap();
+        let successor = thread::spawn(move || wait_for_predecessor(&new_end, Some(&new), APP_ID));
+
+        let mut said = [0; 6];
+        old_end
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        old_end.read_exact(&mut said).expect("a word from it");
+        assert_eq!(&said, b"ready\n");
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !successor.is_finished(),
+            "went ahead beside the running instance"
+        );
+        // Its end of the hand-over closes as it exits; the bus may only
+        // drop the name afterwards.
+        drop(old_end);
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !successor.is_finished(),
+            "went ahead while the name was still taken"
+        );
+        old.close_sync(gio::Cancellable::NONE).unwrap();
+        successor.join().unwrap().expect("the hand-over");
+    }
+
+    #[test]
+    fn an_instance_that_never_gets_ready_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!("echo $$ >'{}'; exec sleep 30", pid_file.display());
+        let args = ["-c".into(), script.into()];
+        let started = Instant::now();
+        let error = start_successor(Path::new("/bin/sh"), &args, Duration::from_secs(2))
+            .expect_err("it never said it was ready");
+        assert!(error.contains("did not open its display"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let process = Path::new("/proc").join(pid.trim());
+        assert!(!process.exists(), "left running");
+    }
+
+    #[test]
+    fn the_relaunch_mark_is_kept_from_the_application() {
+        let mut args: Vec<OsString> = ["wayterm", "--relaunched"].map(Into::into).into();
+        assert!(take_relaunched(&mut args));
+        assert_eq!(args, ["wayterm"]);
+        assert!(!take_relaunched(&mut args));
+    }
 
     #[test]
     fn the_data_directory_is_private_new_or_not() {

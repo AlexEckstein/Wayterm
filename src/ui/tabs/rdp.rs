@@ -5,10 +5,10 @@
 //!   password and the server certificate (`rdp_trust`, a probe run on first
 //!   contact), then spawn. Everything that blocks runs on the blocking pool
 //!   in `dial`; the GTK thread builds widgets and pumps the runner's events.
-//! - **Embedding:** poll for the area's XID, spawn with `/parent-window:`,
-//!   then on one x11rb connection track only the child that appeared after
-//!   our spawn (`track_newcomer`; GTK keeps children of its own there),
-//!   and keep it at the area's origin and size.
+//! - **Embedding:** poll for the area's XID, make a window of the attempt's
+//!   own in the toplevel ([`open_container`]) and spawn with it as
+//!   `/parent-window:`, then track the window xfreerdp opens in it, whenever
+//!   that is, and keep both on the area.
 //! - **Keyboard:** X input focus follows GTK's focus widget both ways
 //!   ([`Maintainer::sync_focus`]); GTK itself knows nothing of the child.
 //! - **Teardown:** `EngineSlot` owns the process and its runner; close,
@@ -24,8 +24,10 @@
 //! [`SessionStore`]: crate::store::SessionStore
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,9 +37,11 @@ use gtk4::prelude::*;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use x11rb::rust_connection::RustConnection;
 use zeroize::Zeroizing;
 
+use crate::app::{default_db_path, start_successor};
 use crate::rdp::cert::{PROBE_FINGERPRINT, parse_seen_fingerprint};
 use crate::rdp::{
     CERT_ARG_PREFIX, CertDecision, RdpProcess, RdpProcessEvent, RdpSpec, cert_arg, decide,
@@ -75,11 +79,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const XID_POLL: Duration = Duration::from_millis(50);
 /// Give up waiting for a map after ~10 s.
 const XID_POLLS_MAX: u32 = 200;
-/// Child discovery: first query ~1 s after spawn, second ~3 s.
-const DISCOVER_FIRST: Duration = Duration::from_secs(1);
-const DISCOVER_SECOND: Duration = Duration::from_secs(3);
-/// `ConfigureWindow` fallback poll.
+/// Child discovery, and the `ConfigureWindow` fallback.
 const CONFIGURE_POLL: Duration = Duration::from_millis(250);
+/// How long the instance a relaunch starts may take to open its display.
+const READY_WITHIN: Duration = Duration::from_secs(30);
 /// X input-focus poll.
 const FOCUS_POLL: Duration = Duration::from_millis(150);
 
@@ -103,9 +106,34 @@ struct Attempt {
     port: u16,
     tab_gen: u64,
     our_gen: u64,
+    /// Fired when the attempt is cancelled, for its dial on the blocking
+    /// pool, which cannot look at the page.
+    cancel: CancellationToken,
 }
 
 impl Attempt {
+    /// Attempt `our_gen` of tab generation `tab_gen` on `page`; closing or
+    /// reconnecting the tab cancels it.
+    fn new(
+        notebook: &gtk4::Notebook,
+        page: &gtk4::Widget,
+        session: &Rc<SessionConfig>,
+        host: &str,
+        tab_gen: u64,
+        our_gen: u64,
+    ) -> Self {
+        Self {
+            notebook: notebook.clone(),
+            page: page.downgrade(),
+            session: session.clone(),
+            host: host.into(),
+            port: session.port.unwrap_or(DEFAULT_PORT),
+            tab_gen,
+            our_gen,
+            cancel: state(page).attempt.borrow().child_token(),
+        }
+    }
+
     /// The page, while it exists and this is still its newest attempt.
     fn page(&self) -> Option<gtk4::Widget> {
         self.page
@@ -212,33 +240,80 @@ struct ReadyDial {
     pinned: String,
 }
 
+/// What a dial takes from outside the attempt besides the password, so tests
+/// can stand in for each.
+struct DialEnv {
+    /// The FreeRDP to run, or why none can.
+    freerdp: Result<String, String>,
+    /// The database holding the certificate pins.
+    db: PathBuf,
+    /// Ask about an unknown certificate, unless the attempt was cancelled.
+    ask: AskCert,
+}
+
+type AskCert = Box<dyn Fn(&str, u16, &str, &CancellationToken) -> Option<AcceptRecord> + Send>;
+
+impl DialEnv {
+    fn new() -> Self {
+        Self {
+            freerdp: usable_freerdp().map(|(binary, _)| binary.clone()),
+            db: default_db_path(),
+            ask: Box::new(ask_unknown_cert),
+        }
+    }
+}
+
+/// [`unknown_cert_decision`] on the GTK thread. `cancel` is looked at there,
+/// where tabs are closed, so that none closes between the look and the dialog.
+fn ask_unknown_cert(
+    host: &str,
+    port: u16,
+    seen: &str,
+    cancel: &CancellationToken,
+) -> Option<AcceptRecord> {
+    let (host, seen, cancel) = (host.to_string(), seen.to_string(), cancel.clone());
+    let ask = move || {
+        let decision = (!cancel.is_cancelled()).then(|| unknown_cert_decision(&host, port, &seen));
+        decision.flatten()
+    };
+    run_on_gtk_main_thread(ask).flatten()
+}
+
 /// Resolve the password, then the certificate, then spawn. Blocks on the
 /// prompts and the probe, so it runs on the blocking pool. `base` is the
-/// session's spec without a certificate token.
+/// session's spec without a certificate token. Once `cancel` fires, nothing
+/// more is asked or started.
 fn dial(
+    env: &DialEnv,
     base: RdpSpec,
-    session_id: &str,
     parent_xid: Option<u32>,
     creds: &CredentialManager,
+    cancel: &CancellationToken,
 ) -> Dial {
-    let Some(password) = creds.lookup(session_id, PASSWORD_SECRET) else {
+    let saved = creds
+        .lookup_saved(PASSWORD_SECRET)
+        .map(|saved| saved.secret);
+    let Some(password) = saved.or_else(|| {
+        let answer = (!cancel.is_cancelled()).then(|| creds.ask(PASSWORD_SECRET));
+        answer.flatten()
+    }) else {
         return Dial::Cancelled;
     };
-    let (binary, _) = match usable_freerdp() {
-        Ok(probe) => probe,
-        Err(message) => return Dial::Failed(message),
+    let binary = match &env.freerdp {
+        Ok(binary) => binary,
+        Err(message) => return Dial::Failed(message.clone()),
     };
     // Fail closed: an unreadable store is not first contact. Treating it as
     // one would re-prompt for — and let the user re-pin — a host whose
     // stored pin we merely failed to read.
-    let stored = match rdp_trust_lookup(&base.host, base.port) {
+    let stored = match rdp_trust_lookup(&env.db, &base.host, base.port) {
         Ok(stored) => stored,
         Err(err) => return Dial::Failed(format!("RDP trust store unreadable: {err}")),
     };
     let pinned = match stored {
         // Known host: pass-through spawn, xfreerdp enforces the pin.
         Some(fingerprint) => fingerprint,
-        None => match first_contact(binary, &base, parent_xid) {
+        None => match first_contact(env, binary, &base, parent_xid, cancel) {
             Ok(fingerprint) => fingerprint,
             Err(dial) => return dial,
         },
@@ -249,6 +324,9 @@ fn dial(
         }),
         ..base
     };
+    if cancel.is_cancelled() {
+        return Dial::Cancelled;
+    }
     spawn_real(binary, &spec, parent_xid, &password, pinned)
 }
 
@@ -259,12 +337,21 @@ fn dial(
 /// (~1 s on 3.15, ~0.1 s on 3.32). It is fed an empty password regardless:
 /// nothing secret goes to a server the user has not accepted, whatever the
 /// peer negotiates. Returns the accepted (and recorded) fingerprint.
-fn first_contact(binary: &str, base: &RdpSpec, parent_xid: Option<u32>) -> Result<String, Dial> {
+fn first_contact(
+    env: &DialEnv,
+    binary: &str,
+    base: &RdpSpec,
+    parent_xid: Option<u32>,
+    cancel: &CancellationToken,
+) -> Result<String, Dial> {
     let (host, port) = (base.host.as_str(), base.port);
     let probe_spec = RdpSpec {
         cert_arg: Some(format!("{CERT_ARG_PREFIX}{PROBE_FINGERPRINT}")),
         ..base.clone()
     };
+    if cancel.is_cancelled() {
+        return Err(Dial::Cancelled);
+    }
     let mut probe = RdpProcess::new(binary, &probe_spec, parent_xid);
     let (tx, _) = mpsc::channel(8);
     let runtime = tokio::runtime::Handle::current();
@@ -289,11 +376,16 @@ fn first_contact(binary: &str, base: &RdpSpec, parent_xid: Option<u32>) -> Resul
             "could not read the certificate fingerprint of {host}:{port}{tail}"
         )));
     };
-    let dialog_host = host.to_string();
-    let accepted = run_on_gtk_main_thread(move || unknown_cert_decision(&dialog_host, port, &seen))
-        .flatten()
-        .ok_or(Dial::Cancelled)?;
-    if let Err(err) = rdp_trust_record(&accepted.host, accepted.port, &accepted.fingerprint) {
+    if cancel.is_cancelled() {
+        return Err(Dial::Cancelled);
+    }
+    let accepted = (env.ask)(host, port, &seen, cancel).ok_or(Dial::Cancelled)?;
+    if let Err(err) = rdp_trust_record(
+        &env.db,
+        &accepted.host,
+        accepted.port,
+        &accepted.fingerprint,
+    ) {
         tracing::warn!(
             host = %accepted.host,
             port = accepted.port,
@@ -328,17 +420,60 @@ fn spawn_real(
     })
 }
 
-/// The embedded widgets an attempt spawned into, if any. `baseline` is the
-/// host tree snapshot taken before OUR spawn, so discovery tracks only the
-/// newcomer (see [`track_newcomer`]); `conn` took it and runs maintenance
-/// (`None` when the display refused the connection).
+/// The embedded widgets an attempt spawned into, if any.
 struct Embed {
     area: gtk4::DrawingArea,
     overlay: gtk4::Overlay,
     status: gtk4::Widget,
     host_xid: u32,
-    conn: Option<RustConnection>,
-    baseline: Vec<u32>,
+    /// The attempt's X connection and its window in the toplevel
+    /// ([`open_container`]); `None` when the display refused them.
+    x11: Option<(RustConnection, u32)>,
+}
+
+impl Embed {
+    /// Get ready to embed into `area`, in the toplevel `host_xid`, before
+    /// the spawn.
+    fn new(
+        area: gtk4::DrawingArea,
+        overlay: gtk4::Overlay,
+        status: gtk4::Widget,
+        host_xid: u32,
+    ) -> Self {
+        // GTK's requests making its window reach the server before ours.
+        area.display().sync();
+        let x11 = open_container(host_xid)
+            .map_err(|err| {
+                tracing::warn!(
+                    error = %err,
+                    "no X11 window for the RDP desktop; it will not be resized"
+                );
+            })
+            .ok();
+        Self {
+            area,
+            overlay,
+            status,
+            host_xid,
+            x11,
+        }
+    }
+
+    /// The window `/parent-window:` names.
+    fn parent_xid(&self) -> u32 {
+        self.x11
+            .as_ref()
+            .map_or(self.host_xid, |(_, container)| *container)
+    }
+
+    /// Keep our xfreerdp's window on the area from here on; returns the
+    /// overlay and the connecting view on it.
+    fn maintain(self, attempt: &Attempt) -> (gtk4::Overlay, gtk4::Widget) {
+        if let Some((conn, container)) = self.x11 {
+            start_maintenance(attempt, &self.area, conn, self.host_xid, container);
+        }
+        (self.overlay, self.status)
+    }
 }
 
 /// Start (or retry) the RDP connect for `page`; `generation` is the attempt
@@ -361,15 +496,7 @@ pub(crate) fn start(
         Ok(probe) => probe,
         Err(message) => return show_error_view(notebook, page, session, &message),
     };
-    let attempt = Attempt {
-        notebook: notebook.clone(),
-        page: page.downgrade(),
-        session: session.clone(),
-        host: host.into(),
-        port: session.port.unwrap_or(DEFAULT_PORT),
-        tab_gen: generation,
-        our_gen,
-    };
+    let attempt = Attempt::new(notebook, page, session, host, generation, our_gen);
     // The FreeRDP version notice lives in the connecting overlay and
     // disappears at Connected with it.
     let warning = warn_below(version).then(|| {
@@ -405,6 +532,7 @@ fn connecting_overlay(attempt: &Attempt, warning: Option<&str>) -> gtk4::Widget 
         let Some(page) = attempt.page() else {
             return;
         };
+        attempt.cancel.cancel();
         bump_rdp_gen(&page);
         retire_slot(&page);
         attempt.disconnected(&page);
@@ -431,29 +559,12 @@ fn wait_for_xid(
                 let Some((overlay, status)) = parts.take() else {
                     return glib::ControlFlow::Break;
                 };
-                // Baseline BEFORE the spawn: discovery later tracks only
-                // the newcomer, never GTK's own children or an orphan.
-                let conn = x11rb::connect(None).ok().map(|(conn, _)| conn);
-                let baseline = conn
-                    .as_ref()
-                    .map(|conn| child_windows(conn, xid))
-                    .unwrap_or_default();
-                launch_dial(
-                    &attempt,
-                    Some(xid),
-                    Some(Embed {
-                        area,
-                        overlay,
-                        status,
-                        host_xid: xid,
-                        conn,
-                        baseline,
-                    }),
-                );
+                let embed = Embed::new(area, overlay, status, xid);
+                launch_dial(&attempt, Some(embed.parent_xid()), Some(embed));
                 glib::ControlFlow::Break
             }
             XidState::Wayland => {
-                show_wayland_choice(&attempt, &page);
+                show_wayland_choice(&attempt, &page, None);
                 glib::ControlFlow::Break
             }
             XidState::Unmapped if ticks >= XID_POLLS_MAX => {
@@ -475,9 +586,9 @@ fn wait_for_xid(
 fn launch_dial(attempt: &Attempt, parent_xid: Option<u32>, embed: Option<Embed>) {
     let store = attempt.page().as_ref().and_then(page_store);
     let creds = credential_manager(attempt.session.id, &attempt.session.name, store.as_deref());
-    let session_id = attempt.session.id.to_string();
     let base = spec_from_session(&attempt.session, None);
-    let task = tokio::task::spawn_blocking(move || dial(base, &session_id, parent_xid, &creds));
+    let (env, cancel) = (DialEnv::new(), attempt.cancel.clone());
+    let task = tokio::task::spawn_blocking(move || dial(&env, base, parent_xid, &creds, &cancel));
     let attempt = attempt.clone();
     glib::MainContext::default().spawn_local(async move {
         let result = task.await;
@@ -518,14 +629,7 @@ fn attach(attempt: &Attempt, page: &gtk4::Widget, ready: ReadyDial, embed: Optio
             if requested && current_page(&attempt.notebook).as_ref() == Some(page) {
                 embed.area.grab_focus();
             }
-            start_maintenance(
-                attempt,
-                &embed.area,
-                embed.conn,
-                embed.host_xid,
-                embed.baseline,
-            );
-            Some((embed.overlay, embed.status))
+            Some(embed.maintain(attempt))
         }
         None => {
             // A top-level window has no host area: say where the desktop went.
@@ -582,6 +686,9 @@ fn attach(attempt: &Attempt, page: &gtk4::Widget, ready: ReadyDial, embed: Optio
 /// The pinned connect met a different certificate: warn, and only an
 /// explicit update records it and retries.
 fn changed_cert(attempt: &Attempt, stored: &str, seen: &str) {
+    if !attempt.live() {
+        return;
+    }
     let choice = changed_cert_decision(&attempt.host, attempt.port, stored, seen);
     // The modal ran a nested main loop: the tab may be closed or retried.
     let Some(page) = attempt.page() else {
@@ -589,7 +696,8 @@ fn changed_cert(attempt: &Attempt, stored: &str, seen: &str) {
     };
     match choice {
         ChangeChoice::UpdateAndRetry => {
-            if let Err(err) = rdp_trust_record(&attempt.host, attempt.port, seen) {
+            let db = default_db_path();
+            if let Err(err) = rdp_trust_record(&db, &attempt.host, attempt.port, seen) {
                 tracing::warn!(
                     host = %attempt.host,
                     port = attempt.port,
@@ -633,14 +741,10 @@ fn digest_tail(digest: &[String]) -> Option<String> {
 fn start_maintenance(
     attempt: &Attempt,
     area: &gtk4::DrawingArea,
-    conn: Option<RustConnection>,
+    conn: RustConnection,
     host: u32,
-    baseline: Vec<u32>,
+    container: u32,
 ) {
-    let Some(conn) = conn else {
-        tracing::warn!("RDP x11rb connect failed; the child window will not be resized");
-        return;
-    };
     if let Err(err) = watch_clicks(&conn, host) {
         tracing::warn!(error = %err, "clicks on the RDP desktop will not focus it");
     }
@@ -648,41 +752,15 @@ fn start_maintenance(
         gtk_focus: gtk_focus_window(&conn, host),
         conn,
         host,
+        container,
         child: Cell::new(0),
-        shown: Cell::new(false),
+        shown: Cell::new(true),
         pointer_inside: Cell::new(false),
     });
 
-    // Discovery: once ~1 s after spawn, once more ~3 s (a late mapper or a
-    // retry's second child). Only the newcomer past the pre-spawn baseline
-    // is ever tracked; the second pass additionally replaces the tracked
-    // window when it died.
-    let baseline: Rc<[u32]> = baseline.into();
-    for delay in [DISCOVER_FIRST, DISCOVER_SECOND] {
-        let (attempt, maintainer, baseline, weak_area) = (
-            attempt.clone(),
-            maintainer.clone(),
-            baseline.clone(),
-            area.downgrade(),
-        );
-        glib::timeout_add_local_once(delay, move || {
-            let (true, Some(area)) = (attempt.live(), weak_area.upgrade()) else {
-                return;
-            };
-            let children = child_windows(&maintainer.conn, maintainer.host);
-            let Some(newcomer) = track_newcomer(&baseline, &children) else {
-                return;
-            };
-            let known = maintainer.child.get();
-            if delay == DISCOVER_FIRST || known == 0 || !children.contains(&known) {
-                maintainer.track(newcomer);
-                maintainer.sync(&area, area.is_mapped());
-            }
-        });
-    }
-
-    // Follow the area: hide with it, show with it, fit it on resize, plus a
-    // 250 ms poll fallback.
+    // Follow the area: hide with it, show with it, fit it on resize. A 250 ms
+    // poll looks for xfreerdp's window, however late it opens, and catches
+    // what the signals miss.
     {
         let maintainer = maintainer.clone();
         area.connect_map(move |area| maintainer.sync(area, true));
@@ -702,6 +780,7 @@ fn start_maintenance(
             let (true, Some(area)) = (attempt.live(), weak_area.upgrade()) else {
                 return glib::ControlFlow::Break;
             };
+            maintainer.discover();
             maintainer.sync(&area, area.is_mapped());
             glib::ControlFlow::Continue
         });
@@ -755,11 +834,12 @@ impl AsRawFd for XSocket {
 }
 
 /// The x11rb side of one embedded attempt: the host window, GTK's focus
-/// window in it, our tracked child, whether we last left that child mapped,
-/// and whether the pointer is on it.
+/// window in it, our container, the child tracked in it, whether we last left
+/// the two mapped, and whether the pointer is on the child.
 struct Maintainer {
     conn: RustConnection,
     host: u32,
+    container: u32,
     gtk_focus: u32,
     child: Cell<u32>,
     shown: Cell<bool>,
@@ -767,29 +847,66 @@ struct Maintainer {
 }
 
 impl Maintainer {
-    /// Track `child`; xfreerdp maps its own window when it creates it.
+    /// Track the window xfreerdp has mapped in the container, when it opens
+    /// one and when it replaces it. One not mapped yet is left alone: hiding
+    /// the container first, for a hidden tab, would keep xfreerdp from seeing
+    /// its window become viewable, which it waits for.
+    fn discover(&self) {
+        let windows = child_windows(&self.conn, self.container);
+        let child = self.child.get();
+        if windows.contains(&child) {
+            return;
+        }
+        if child != 0 {
+            self.forget();
+        }
+        let newest = windows.iter().rfind(|&&w| window_mapped(&self.conn, w));
+        if let Some(&window) = newest {
+            self.track(window);
+        }
+    }
+
+    /// Let go of a window that is gone: take the keyboard back from around it
+    /// and put the container out of the way again, mapped for the next one.
+    fn forget(&self) {
+        self.settle_focus(false);
+        configure_child(&self.conn, self.container, -1, -1, 1, 1);
+        set_child_mapped(&self.conn, self.container, true);
+        self.child.set(0);
+        self.shown.set(true);
+        self.pointer_inside.set(false);
+    }
+
+    /// Track `child`, a window xfreerdp has mapped.
     fn track(&self, child: u32) {
         self.child.set(child);
-        self.shown.set(true);
-        let inside = watch_pointer(&self.conn, self.host, child);
+        let inside = watch_pointer(&self.conn, self.container, child);
         self.pointer_inside.set(inside.unwrap_or_else(|err| {
             tracing::warn!(error = %err, "clicks on the RDP desktop will not focus it");
             false
         }));
     }
 
-    /// Mirror the area onto our child: fitted to the area while `visible`,
-    /// unmapped while it is not.
+    /// Mirror the area onto our windows: the container on the area with the
+    /// child filling it while `visible`, both unmapped while it is not.
     fn sync(&self, area: &gtk4::DrawingArea, visible: bool) {
         let child = self.child.get();
         if child == 0 {
             return;
         }
         if visible {
-            let (x, y) = area_origin(area).unwrap_or((0, 0));
-            configure_child(&self.conn, child, x, y, area.width(), area.height());
+            let origin = area_origin(area).unwrap_or((0, 0));
+            let size = (area.width(), area.height());
+            let (x, y, width, height) = device_rect(origin, size, area.scale_factor());
+            configure_child(&self.conn, self.container, x, y, width, height);
+            configure_child(&self.conn, child, 0, 0, width, height);
         }
         if visible != self.shown.get() {
+            if !visible {
+                // Before X drops the focus along with what holds it.
+                self.settle_focus(false);
+            }
+            set_child_mapped(&self.conn, self.container, visible);
             set_child_mapped(&self.conn, child, visible);
             self.shown.set(visible);
         }
@@ -799,8 +916,7 @@ impl Maintainer {
     /// desktop is on screen: a hidden RDP tab must never take the keys
     /// typed into another tab.
     fn sync_focus(&self, area: &gtk4::DrawingArea) {
-        let child = self.child.get();
-        if child == 0 || !area.is_mapped() {
+        if self.child.get() == 0 || !area.is_mapped() {
             return;
         }
         let remote = desktop_has_focus(area);
@@ -809,7 +925,19 @@ impl Maintainer {
             // tab does not focus that tab's content.
             area.grab_focus();
         }
-        settle_focus(&self.conn, self.host, self.gtk_focus, child, remote);
+        self.settle_focus(remote);
+    }
+
+    fn settle_focus(&self, remote: bool) {
+        let child = self.child.get();
+        settle_focus(
+            &self.conn,
+            self.host,
+            self.gtk_focus,
+            self.container,
+            child,
+            remote,
+        );
     }
 
     /// A click on the desktop focuses it, as a click on any widget would.
@@ -833,11 +961,19 @@ fn desktop_has_focus(area: &gtk4::DrawingArea) -> bool {
 }
 
 /// The doc-08 choice for Wayland-native GDK: relaunch under X11 or open
-/// xfreerdp un-embedded. Never a silent second window.
-fn show_wayland_choice(attempt: &Attempt, page: &gtk4::Widget) {
+/// xfreerdp un-embedded. Never a silent second window. `failed` says why a
+/// relaunch did not happen.
+fn show_wayland_choice(attempt: &Attempt, page: &gtk4::Widget, failed: Option<&str>) {
     let relaunch = gtk4::Button::with_label("Relaunch under GDK_BACKEND=x11");
     relaunch.add_css_class("suggested-action");
-    relaunch.connect_clicked(|_| relaunch_under_x11());
+    let for_relaunch = attempt.clone();
+    relaunch.connect_clicked(move |button| {
+        // No other choice while the new instance starts.
+        if let Some(choices) = button.parent() {
+            choices.set_sensitive(false);
+        }
+        relaunch_under_x11(&for_relaunch, std::env::current_exe());
+    });
     let separate = gtk4::Button::with_label("Open window instead");
     let attempt = attempt.clone();
     separate.connect_clicked(move |_| {
@@ -851,25 +987,52 @@ fn show_wayland_choice(attempt: &Attempt, page: &gtk4::Widget) {
         attempt.publish(&page, TransportState::Connecting);
         launch_dial(&attempt, None, None);
     });
-    let view = notice_view(
-        "RDP embedding needs X11",
-        "This display is Wayland-native, and xfreerdp can only embed into an \
-         X11 window. Relaunch Wayterm under XWayland, or open this session \
-         in a separate xfreerdp window.",
-        &[relaunch, separate],
-    );
+    let mut detail = "This display is Wayland-native, and xfreerdp can only embed into an \
+                      X11 window. Relaunch Wayterm under XWayland, or open this session \
+                      in a separate xfreerdp window."
+        .to_string();
+    if let Some(reason) = failed {
+        detail = format!("{detail}\n\nThe relaunch failed and Wayterm is still running: {reason}.");
+    }
+    let view = notice_view("RDP embedding needs X11", &detail, &[relaunch, separate]);
     set_terminal_area(page, &view);
 }
 
-/// Respawn ourselves with `GDK_BACKEND=x11`, then exit this instance.
-fn relaunch_under_x11() {
-    if let Ok(exe) = std::env::current_exe() {
-        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-        let _ = std::process::Command::new(exe)
-            .args(args)
-            .env("GDK_BACKEND", "x11")
-            .spawn();
-    }
+/// Hand over to a new instance under X11, started from `program`. Until that
+/// one is ready, and if it cannot be started, Wayterm keeps running; then the
+/// page says why.
+fn relaunch_under_x11(attempt: &Attempt, program: io::Result<PathBuf>) {
+    let args = std::env::args_os().skip(1).collect();
+    let attempt = attempt.clone();
+    glib::MainContext::default().spawn_local(async move {
+        if let Err(reason) = relaunch(program, args, quit_application).await {
+            tracing::warn!(%reason, "relaunch under X11 failed");
+            if let Some(page) = attempt.page() {
+                show_wayland_choice(&attempt, &page, Some(&reason));
+            }
+        }
+    });
+}
+
+/// Start `program` as this instance's successor and, once it is ready,
+/// `quit`. An error says why there is nothing to quit for.
+async fn relaunch(
+    program: io::Result<PathBuf>,
+    args: Vec<OsString>,
+    quit: impl FnOnce(),
+) -> Result<(), String> {
+    let program = program.map_err(|err| format!("the running program cannot be found: {err}"))?;
+    let handover =
+        tokio::task::spawn_blocking(move || start_successor(&program, &args, READY_WITHIN))
+            .await
+            .map_err(|err| format!("the relaunch task failed: {err}"))??;
+    // Stays open until this process is gone, which the new one waits for.
+    std::mem::forget(handover);
+    quit();
+    Ok(())
+}
+
+fn quit_application() {
     if let Some(app) =
         gtk4::gio::Application::default().and_then(|app| app.downcast::<gtk4::Application>().ok())
     {
@@ -915,28 +1078,40 @@ pub(in crate::ui) mod gtk_tests {
         // Real X round-trip: present in a window and wait for the map.
         let (window, host) = present(&area, &area);
 
-        // The host tree round-trips over a real X connection. GTK keeps its
-        // own children under the toplevel, so discovery is baseline-relative
-        // (`track_newcomer`, unit-tested above): with no newcomers there is
-        // nothing to track, and maintenance on nothing is a silent no-op.
+        // GTK keeps children of its own in the toplevel, so xfreerdp gets a
+        // window of its own there: empty until something opens in it, and
+        // gone with its connection.
         let (conn, _) = x11rb::connect(None).expect("x11rb connect under xvfb");
-        let baseline = child_windows(&conn, host);
-        assert_eq!(track_newcomer(&baseline, &baseline), None);
-        let mut with_new = baseline.clone();
-        with_new.push(0x0D_ECAF);
-        assert_eq!(track_newcomer(&baseline, &with_new), Some(0x0D_ECAF));
+        let (own, container) = open_container(host).expect("a container");
+        assert!(child_windows(&conn, host).contains(&container));
+        assert!(child_windows(&own, container).is_empty());
+        drop(own);
+        assert!(run_until(Duration::from_secs(1), || !child_windows(
+            &conn, host
+        )
+        .contains(&container)));
         configure_child(&conn, 0, 0, 0, 800, 600);
         // GTK names its focus window; a fallback here would bring back an
         // RDP tab without a keyboard.
         let gtk_focus = gtk_focus_window(&conn, host);
-        assert!(baseline.contains(&gtk_focus), "GTK's own focus window");
+        assert!(
+            child_windows(&conn, host).contains(&gtk_focus),
+            "GTK's own focus window"
+        );
         window.close();
     }
 
     /// Present `content`, holding `area`, in a window and wait for the map;
     /// returns the window and the host XID.
     fn present(content: &impl IsA<gtk4::Widget>, area: &gtk4::DrawingArea) -> (gtk4::Window, u32) {
-        let window = gtk4::Window::new();
+        present_in(gtk4::Window::new(), content, area)
+    }
+
+    fn present_in(
+        window: gtk4::Window,
+        content: &impl IsA<gtk4::Widget>,
+        area: &gtk4::DrawingArea,
+    ) -> (gtk4::Window, u32) {
         window.set_child(Some(content));
         window.present();
         for _ in 0..200 {
@@ -951,6 +1126,311 @@ pub(in crate::ui) mod gtk_tests {
 
     fn pump() {
         while glib::MainContext::default().iteration(false) {}
+    }
+
+    /// A tab of its own in `notebook`, with an attempt as `start` makes it.
+    fn open_tab(notebook: &gtk4::Notebook) -> (gtk4::DrawingArea, Attempt) {
+        let area = build_area();
+        area.set_size_request(320, 200);
+        let page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        page.append(&area);
+        notebook.append_page(&page, None::<&gtk4::Widget>);
+        let page: gtk4::Widget = page.upcast();
+        let session = Rc::new(SessionConfig::default());
+        let (tab_gen, our_gen) = (current_gen(&page), bump_rdp_gen(&page));
+        let host = "rdp.example.lan";
+        let attempt = Attempt::new(notebook, &page, &session, host, tab_gen, our_gen);
+        (area, attempt)
+    }
+
+    /// A stand-in for the window an xfreerdp opens in its `/parent-window:`:
+    /// made and mapped by an X client that is not Wayterm's.
+    fn xfreerdp_window(conn: &RustConnection, parent: u32) -> u32 {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let window = unmapped_window(conn, parent);
+        conn.map_window(window).unwrap().check().unwrap();
+        window
+    }
+
+    /// [`xfreerdp_window`] before xfreerdp has mapped it.
+    fn unmapped_window(conn: &RustConnection, parent: u32) -> u32 {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};
+        let window = conn.generate_id().unwrap();
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            parent,
+            0,
+            0,
+            10,
+            10,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        window
+    }
+
+    /// Whether `window` is `width` by `height`.
+    fn sized(conn: &RustConnection, window: u32, width: i32, height: i32) -> bool {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let geometry = conn.get_geometry(window).unwrap().reply().unwrap();
+        (i32::from(geometry.width), i32::from(geometry.height)) == (width, height)
+    }
+
+    /// Whether `window` and everything around it is mapped.
+    fn viewable(conn: &RustConnection, window: u32) -> bool {
+        use x11rb::protocol::xproto::{ConnectionExt, MapState};
+        let attributes = conn.get_window_attributes(window).unwrap().reply().unwrap();
+        attributes.map_state == MapState::VIEWABLE
+    }
+
+    /// Run the main loop until `done`, for at most `limit`; whether it was.
+    fn run_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let end = std::time::Instant::now() + limit;
+        loop {
+            pump();
+            if done() {
+                return true;
+            }
+            if std::time::Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub(in crate::ui) fn rdp_tabs_track_only_their_own_windows() {
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        // Following clicks waits on the X socket, on the app's runtime.
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _runtime = runtime.enter();
+        let notebook = gtk4::Notebook::new();
+        let tabs = [open_tab(&notebook), open_tab(&notebook)];
+        let (window, host) = present(&notebook, &tabs[0].0);
+        let (conn, _) = x11rb::connect(None).expect("x11rb connect under xvfb");
+
+        // Both get ready before either xfreerdp has a window, as two tabs
+        // restored together do.
+        let embeds = tabs.each_ref().map(|(area, _)| {
+            let status = gtk4::Label::new(None).upcast();
+            Embed::new(area.clone(), gtk4::Overlay::new(), status, host)
+        });
+        let desktops = embeds
+            .each_ref()
+            .map(|embed| xfreerdp_window(&conn, embed.parent_xid()));
+        for (embed, (_, attempt)) in embeds.into_iter().zip(&tabs) {
+            embed.maintain(attempt);
+        }
+
+        for (shown, hidden) in [(0, 1), (1, 0), (0, 1)] {
+            notebook.set_current_page(Some(shown as u32));
+            let area = &tabs[shown].0;
+            let own_desktop_only = run_until(Duration::from_secs(3), || {
+                sized(&conn, desktops[shown], area.width(), area.height())
+                    && viewable(&conn, desktops[shown])
+                    && !viewable(&conn, desktops[hidden])
+            });
+            assert!(
+                own_desktop_only,
+                "tab {shown}: its own desktop fitted {}, shown {}; the other tab's shown {}",
+                sized(&conn, desktops[shown], area.width(), area.height()),
+                viewable(&conn, desktops[shown]),
+                viewable(&conn, desktops[hidden]),
+            );
+        }
+        window.close();
+    }
+
+    pub(in crate::ui) fn rdp_finds_the_desktop_whenever_it_opens() {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        // Following clicks waits on the X socket, on the app's runtime.
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _runtime = runtime.enter();
+        let notebook = gtk4::Notebook::new();
+        let (area, attempt) = open_tab(&notebook);
+        let (window, host) = present(&notebook, &area);
+        let (conn, _) = x11rb::connect(None).expect("x11rb connect under xvfb");
+        let status = gtk4::Label::new(None).upcast();
+        let embed = Embed::new(area.clone(), gtk4::Overlay::new(), status, host);
+        let parent = embed.parent_xid();
+        embed.maintain(&attempt);
+        let fitted = |desktop| {
+            run_until(Duration::from_secs(1), || {
+                sized(&conn, desktop, area.width(), area.height()) && viewable(&conn, desktop)
+            })
+        };
+
+        // A slow login: the window comes long after the spawn.
+        run_until(Duration::from_millis(3500), || false);
+        let desktop = xfreerdp_window(&conn, parent);
+        assert!(fitted(desktop), "a window opened late is left as it was");
+
+        // Another takes its place.
+        conn.destroy_window(desktop).unwrap().check().unwrap();
+        let next = xfreerdp_window(&conn, parent);
+        assert!(fitted(next), "the window replacing it is left as it was");
+
+        // In a hidden tab it is left to map itself before it is hidden.
+        notebook.append_page(&gtk4::Label::new(None), None::<&gtk4::Widget>);
+        notebook.set_current_page(Some(1));
+        conn.destroy_window(next).unwrap().check().unwrap();
+        run_until(Duration::from_millis(600), || false);
+        let last = unmapped_window(&conn, parent);
+        run_until(Duration::from_millis(600), || false);
+        conn.map_window(last).unwrap().check().unwrap();
+        assert!(viewable(&conn, last), "hidden before it was mapped");
+        assert!(
+            run_until(Duration::from_secs(1), || !viewable(&conn, last)),
+            "left showing over another tab"
+        );
+        notebook.set_current_page(Some(0));
+        assert!(fitted(last), "not there when its tab is shown again");
+        window.close();
+    }
+
+    /// The bounding box of the red pixels of `window`, in device pixels.
+    fn painted_red(conn: &RustConnection, window: u32) -> Option<(i32, i32, i32, i32)> {
+        use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
+        let size = conn.get_geometry(window).unwrap().reply().unwrap();
+        let (width, height) = (size.width, size.height);
+        let format = ImageFormat::Z_PIXMAP;
+        // Refused until the window is mapped.
+        let image = conn
+            .get_image(format, window, 0, 0, width, height, !0)
+            .unwrap()
+            .reply()
+            .ok()?;
+        // Four bytes to a pixel: blue, green, red and one unused.
+        let red: Vec<(i32, i32)> = image
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, bgra)| bgra[..3] == [0, 0, 255])
+            .map(|(i, _)| {
+                let i = i32::try_from(i).unwrap();
+                (i % i32::from(width), i / i32::from(width))
+            })
+            .collect();
+        let left = red.iter().map(|p| p.0).min()?;
+        let top = red.iter().map(|p| p.1).min()?;
+        let right = red.iter().map(|p| p.0).max()?;
+        let bottom = red.iter().map(|p| p.1).max()?;
+        Some((left, top, right - left + 1, bottom - top + 1))
+    }
+
+    /// Where `window` is in `host`, and its size, in device pixels.
+    fn placed(conn: &RustConnection, window: u32, host: u32) -> (i32, i32, i32, i32) {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let at = conn.translate_coordinates(window, host, 0, 0).unwrap();
+        let at = at.reply().unwrap();
+        let size = conn.get_geometry(window).unwrap().reply().unwrap();
+        (
+            at.dst_x.into(),
+            at.dst_y.into(),
+            size.width.into(),
+            size.height.into(),
+        )
+    }
+
+    /// Scale every window of the display, as a 200% desktop does. GTK resizes
+    /// those that earlier tests closed too, hence the trap.
+    fn set_display_scale(scale: i32) {
+        let display = gtk4::gdk::Display::default()
+            .and_downcast::<gdk4_x11::X11Display>()
+            .expect("an X11 display");
+        display.error_trap_push();
+        display.set_surface_scale(scale);
+        display.error_trap_pop_ignored();
+    }
+
+    pub(in crate::ui) fn rdp_desktop_covers_the_area_on_a_scaled_display() {
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        // Following clicks waits on the X socket, on the app's runtime.
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _runtime = runtime.enter();
+        set_display_scale(2);
+        let notebook = gtk4::Notebook::new();
+        let (area, attempt) = open_tab(&notebook);
+        area.set_draw_func(|_, cr, _, _| {
+            cr.set_source_rgb(1.0, 0.0, 0.0);
+            cr.paint().expect("paint");
+        });
+        // A header bar of its own puts a border around the window's widgets,
+        // which X counts from outside and GTK from inside.
+        let window = gtk4::Window::new();
+        window.set_titlebar(Some(&gtk4::HeaderBar::new()));
+        let (window, host) = present_in(window, &notebook, &area);
+        let (conn, _) = x11rb::connect(None).expect("x11rb connect under xvfb");
+        let mut painted = None;
+        assert!(run_until(Duration::from_secs(3), || {
+            painted = painted_red(&conn, host);
+            painted.is_some()
+        }));
+        let painted = painted.expect("the area, painted");
+
+        let status = gtk4::Label::new(None).upcast();
+        let embed = Embed::new(area.clone(), gtk4::Overlay::new(), status, host);
+        let desktop = xfreerdp_window(&conn, embed.parent_xid());
+        embed.maintain(&attempt);
+        assert!(
+            run_until(Duration::from_secs(3), || placed(&conn, desktop, host)
+                == painted),
+            "the desktop is at {:?}, the area at {painted:?}",
+            placed(&conn, desktop, host),
+        );
+        window.close();
+        set_display_scale(1);
+    }
+
+    pub(in crate::ui) fn closing_or_cancelling_an_rdp_tab_cancels_its_attempt() {
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        let notebook = gtk4::Notebook::new();
+        let (_, attempt) = open_tab(&notebook);
+        let view = connecting_overlay(&attempt, None);
+        let cancel = view.last_child().and_downcast::<gtk4::Button>();
+        assert!(!attempt.cancel.is_cancelled());
+        cancel.expect("a Cancel button").emit_clicked();
+        assert!(attempt.cancel.is_cancelled(), "Cancel left the dial going");
+
+        // As closing the tab and reconnecting it do.
+        let (_, attempt) = open_tab(&notebook);
+        crate::ui::tabs::bump_gen(&attempt.page().expect("live"));
+        assert!(attempt.cancel.is_cancelled(), "the tab left the dial going");
+    }
+
+    pub(in crate::ui) fn a_failed_relaunch_says_why_and_keeps_the_choice() {
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _runtime = runtime.enter();
+        let notebook = gtk4::Notebook::new();
+        let (_, attempt) = open_tab(&notebook);
+        let page = attempt.page().expect("live");
+        show_wayland_choice(&attempt, &page, None);
+        // What the notice on the page reads, and its row of buttons.
+        let notice = || {
+            let title = page.first_child()?.first_child()?;
+            let text = title.next_sibling().and_downcast::<gtk4::Label>()?;
+            Some((text.text().to_string(), text.next_sibling()?))
+        };
+
+        relaunch_under_x11(&attempt, Ok("/nonexistent/wayterm".into()));
+        let why = "/nonexistent/wayterm could not be started";
+        let told = run_until(Duration::from_secs(5), || {
+            notice().is_some_and(|(text, _)| text.contains(why))
+        });
+        assert!(told, "{:?}", notice().map(|(text, _)| text));
+        let (_, choices) = notice().expect("the notice");
+        assert!(choices.is_sensitive());
+        assert!(choices.first_child() != choices.last_child(), "one choice");
     }
 
     pub(in crate::ui) fn rdp_child_follows_the_area_and_dies_with_the_page() {
@@ -969,33 +1449,19 @@ pub(in crate::ui) mod gtk_tests {
         content.append(&area);
         let (window, host) = present(&content, &area);
 
-        // A stand-in for xfreerdp's window: a plain child of the toplevel.
-        let (conn, screen) = x11rb::connect(None).expect("x11rb connect under xvfb");
-        let root = conn.setup().roots[screen].root;
-        let child = conn.generate_id().unwrap();
-        conn.create_window(
-            x11rb::COPY_DEPTH_FROM_PARENT,
-            child,
-            host,
-            0,
-            0,
-            10,
-            10,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            x11rb::COPY_FROM_PARENT,
-            &CreateWindowAux::new(),
-        )
-        .unwrap();
-        conn.map_window(child).unwrap();
-        conn.flush().unwrap();
+        // A stand-in for xfreerdp's window: a plain window in the container.
+        let (conn, container) = open_container(host).expect("a container");
+        let (xfreerdp, screen) = x11rb::connect(None).expect("x11rb connect under xvfb");
+        let root = xfreerdp.setup().roots[screen].root;
+        let child = xfreerdp_window(&xfreerdp, container);
         watch_clicks(&conn, host).expect("XInput 2 raw events");
         let maintainer = Maintainer {
             gtk_focus: gtk_focus_window(&conn, host),
             conn,
             host,
+            container,
             child: Cell::new(0),
-            shown: Cell::new(false),
+            shown: Cell::new(true),
             pointer_inside: Cell::new(false),
         };
         maintainer.track(child);
@@ -1149,6 +1615,14 @@ pub(in crate::ui) mod gtk_tests {
         take_clicks();
         assert!(area.is_focus());
         assert_eq!(focus(&maintainer), child);
+
+        // xfreerdp ending takes its window along, and X leaves the focus on
+        // the window around it: hiding that must not strand the keyboard.
+        xfreerdp.destroy_window(child).unwrap().check().unwrap();
+        area.set_visible(false);
+        pump();
+        maintainer.sync(&area, area.is_mapped());
+        assert_eq!(focus(&maintainer), maintainer.gtk_focus);
         window.close();
 
         // An attempt holds its page weakly: once the tab is closed, every
@@ -1157,15 +1631,10 @@ pub(in crate::ui) mod gtk_tests {
         let notebook = gtk4::Notebook::new();
         let page: gtk4::Widget = gtk4::Paned::new(gtk4::Orientation::Horizontal).upcast();
         notebook.append_page(&page, None::<&gtk4::Widget>);
-        let attempt = Attempt {
-            notebook: notebook.clone(),
-            page: page.downgrade(),
-            session: Rc::new(SessionConfig::default()),
-            host: "rdp.example.lan".into(),
-            port: DEFAULT_PORT,
-            tab_gen: current_gen(&page),
-            our_gen: bump_rdp_gen(&page),
-        };
+        let session = Rc::new(SessionConfig::default());
+        let (tab_gen, our_gen) = (current_gen(&page), bump_rdp_gen(&page));
+        let host = "rdp.example.lan";
+        let attempt = Attempt::new(&notebook, &page, &session, host, tab_gen, our_gen);
         assert!(attempt.live());
         bump_rdp_gen(&page);
         assert!(!attempt.live(), "a retry supersedes the attempt");

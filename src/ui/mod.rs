@@ -168,7 +168,12 @@ mod gtk_tests {
         super::tabs::vnc::gtk_tests::a_connected_tab_names_the_host_as_dialed();
         super::tabs::rdp::gtk_tests::the_certificate_dialogs_open_with_no_text_selected();
         super::tabs::rdp::gtk_tests::rdp_embed_builds_and_tracks();
+        super::tabs::rdp::gtk_tests::rdp_tabs_track_only_their_own_windows();
+        super::tabs::rdp::gtk_tests::rdp_finds_the_desktop_whenever_it_opens();
+        super::tabs::rdp::gtk_tests::rdp_desktop_covers_the_area_on_a_scaled_display();
         super::tabs::rdp::gtk_tests::rdp_child_follows_the_area_and_dies_with_the_page();
+        super::tabs::rdp::gtk_tests::closing_or_cancelling_an_rdp_tab_cancels_its_attempt();
+        super::tabs::rdp::gtk_tests::a_failed_relaunch_says_why_and_keeps_the_choice();
         super::tabs::key_offer::gtk_tests::the_bar_offers_and_leaves_the_keyboard_alone();
         super::tabs::key_offer::gtk_tests::each_answer_is_kept();
         super::tabs::key_offer::gtk_tests::only_a_newly_opened_tab_offers_and_only_once();
