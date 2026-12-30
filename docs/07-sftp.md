@@ -144,10 +144,10 @@ spawns one SFTP task per sidebar; until then the sidebar is empty with its
 toolbar disabled. The task opens a session channel with the `sftp`
 subsystem and turns it into a `russh_sftp` session on the first command.
 Dropping the last sidebar handle ends the task, once any transfer still
-running has finished (its futures hold the sidebar). Detaching (§Layout)
-shuts it down at once: the command in progress is dropped, queued ones
-are discarded, and running transfers are cancelled. Either way the
-connection stays with the supervisor.
+running or waiting has finished (its futures hold the sidebar). Detaching
+(§Layout) shuts it down at once: the command in progress is dropped,
+queued ones are discarded, and transfers, running or waiting, are
+cancelled. Either way the connection stays with the supervisor.
 
 When it attaches depends on the `sftp_on_connect` setting (on by default,
 doc 13 §Settings rows):
@@ -231,6 +231,14 @@ operation refreshes the listing. Cancel takes effect at whatever step a
 transfer is on, even one waiting on a stalled server. Ending the tab's
 session, or closing the tab, cancels every running transfer, as Cancel
 does (§Layout).
+
+A task runs four transfers at a time (`MAX_TRANSFERS`). Each holds its
+local file open, so a large drop run all at once would use up the
+process's file descriptors. The rest wait for a turn, and a place that
+frees goes to the one asked for last: an opened file's download or save
+(§Opening files) does not wait behind a long queue, and the files of a
+drop go last first. Cancel, and the end of the session, stop a waiting
+transfer as they do a running one.
 
 A request to the server may wait 120 s for its reply (`new_session`).
 Replies come in order, so a request also waits for the data ahead of it —
@@ -355,9 +363,11 @@ system to browse. On their tabs the SFTP panel shows its placeholder and
   are not in it. No dragging files out of the listing.
 - A cancelled transfer leaves its partial file behind, local or remote.
 - A transfer fails when a request waits more than 120 s: below about
-  17 KiB/s for a download and 4 KiB/s for an upload, and sooner when
-  several run at once. A server that stops answering leaves a listing
-  pending that long before it shows as an error.
+  17 KiB/s for a download and 4 KiB/s for an upload, and up to four times
+  those rates while four run at once. A server that stops answering leaves
+  a listing pending that long before it shows as an error.
+- An opened file's download or save still waits for one of four running
+  transfers to end, however large they are.
 - Opened files: a save overwrites the remote file as it is then, without
   checking whether it changed on the server since it was opened, and
   writes it in place, so a failed upload can leave it incomplete until

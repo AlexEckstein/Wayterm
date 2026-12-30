@@ -13,6 +13,9 @@ use tokio_util::sync::CancellationToken;
 use crate::sftp::commands::{Progress, SftpCommand};
 
 const TRANSFER_BUF_SIZE: usize = 32 * 1024;
+/// How many of one task's transfers run at once. Each holds its local file
+/// open, so a large drop would otherwise run out of descriptors.
+const MAX_TRANSFERS: usize = 4;
 /// How a cancelled transfer is answered.
 const CANCELLED: &str = "transfer cancelled";
 
@@ -84,15 +87,19 @@ impl Commands {
     }
 }
 
-/// One task's running transfers, by id. Each runs on its own tokio task,
-/// so `Cancel` and browsing stay responsive. Clones share them.
+/// One task's transfers, by id. Each runs on its own tokio task, so
+/// `Cancel` and browsing stay responsive, [`MAX_TRANSFERS`] of them at once.
+/// Clones share them.
 #[derive(Clone, Default)]
-pub(super) struct Transfers(Arc<Mutex<HashMap<u64, CancellationToken>>>);
+pub(super) struct Transfers {
+    cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    places: Arc<Mutex<Places>>,
+}
 
 impl Transfers {
-    /// Run `op` as transfer `id` and answer `reply` with its result. A
-    /// cancel drops `op` at whatever it awaits: a stalled server must not
-    /// hold a cancelled transfer.
+    /// Run `op` as transfer `id` when it has a place, and answer `reply` with
+    /// its result. A cancel drops `op` at whatever it awaits, its turn too:
+    /// a stalled server must not hold a cancelled transfer.
     pub(super) fn spawn(
         &self,
         id: u64,
@@ -102,11 +109,18 @@ impl Transfers {
         let cancel = CancellationToken::new();
         self.lock().insert(id, cancel.clone());
         let transfers = self.clone();
+        // Asked for here, not in the task, so that places go by the order of
+        // the commands.
+        let place = Place::ask(&self.places);
         tokio::spawn(async move {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => Err(CANCELLED.into()),
-                result = op => result,
+                result = async {
+                    // Held until `op` ends or is dropped.
+                    let _place = place.await.map_err(|_| CANCELLED)?;
+                    op.await
+                } => result,
             };
             transfers.lock().remove(&id);
             let _ = reply.send(result);
@@ -121,7 +135,7 @@ impl Transfers {
     }
 
     /// Run `serve` until it ends or `shutdown` fires, which drops it at
-    /// whatever it awaits; then cancel every transfer still running.
+    /// whatever it awaits; then cancel every transfer, running or waiting.
     pub(super) async fn serve_until(
         &self,
         shutdown: &CancellationToken,
@@ -132,12 +146,73 @@ impl Transfers {
             () = shutdown.cancelled() => {}
             () = serve => {}
         }
+        // Those waiting first, so that none takes the place of one stopped
+        // here. Dropping its turn cancels it.
+        locked(&self.places).waiting.clear();
         self.lock().values().for_each(CancellationToken::cancel);
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<u64, CancellationToken>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        locked(&self.cancels)
     }
+}
+
+/// The places for running transfers, [`MAX_TRANSFERS`] of them, and the
+/// transfers waiting for one.
+#[derive(Default)]
+struct Places {
+    taken: usize,
+    /// The one asked for last is last. A freed place goes to it, so that it
+    /// does not wait behind a long queue: the transfers of an opened file are
+    /// asked for one at a time, whatever was dropped before.
+    waiting: Vec<oneshot::Sender<Place>>,
+}
+
+/// One running transfer's place, passed on when dropped. `None` once there is
+/// nothing to pass on.
+struct Place(Option<Arc<Mutex<Places>>>);
+
+impl Place {
+    /// A place: at once if one is free, else when this one's turn comes.
+    fn ask(places: &Arc<Mutex<Places>>) -> oneshot::Receiver<Self> {
+        let (turn, place) = oneshot::channel();
+        let mut state = locked(places);
+        if state.taken == MAX_TRANSFERS {
+            state.waiting.push(turn);
+        } else {
+            state.taken += 1;
+            drop(state);
+            let _ = turn.send(Self(Some(Arc::clone(places))));
+        }
+        place
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let Some(places) = self.0.take() else {
+            return;
+        };
+        loop {
+            let mut state = locked(&places);
+            let Some(next) = state.waiting.pop() else {
+                state.taken -= 1;
+                return;
+            };
+            // Unlocked first: a place nobody takes is dropped, which comes
+            // back here.
+            drop(state);
+            match next.send(Self(Some(Arc::clone(&places)))) {
+                Ok(()) => return,
+                // That one was cancelled while it waited.
+                Err(mut unwanted) => unwanted.0 = None,
+            }
+        }
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// One transfer's log record (doc 16): its start, and how it ended. A
@@ -466,6 +541,68 @@ mod tests {
         assert!(started < cancelled, "{output}");
         let cancelled = line(&output, "transfer cancelled").unwrap();
         assert!(cancelled.contains("transfer_id=3"), "{cancelled}");
+    }
+
+    /// The id of the next transfer to start.
+    async fn next_start(starts: &mut mpsc::UnboundedReceiver<u64>) -> u64 {
+        let start = timeout(Duration::from_secs(5), starts.recv()).await;
+        start.expect("no start").unwrap()
+    }
+
+    /// Each transfer says when it starts and runs until its `end` is sent.
+    #[tokio::test]
+    async fn a_few_transfers_run_at_once_and_the_newest_goes_next() {
+        let transfers = Transfers::default();
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let mut ends = Vec::new();
+        let mut answers = Vec::new();
+        for id in 0..100 {
+            let (end, ended) = oneshot::channel::<()>();
+            let (reply, answer) = oneshot::channel();
+            let started = started.clone();
+            transfers.spawn(id, reply, async move {
+                started.send(id).unwrap();
+                ended.await.map(|()| id).map_err(text)
+            });
+            ends.push(Some(end));
+            answers.push(Some(answer));
+        }
+        let mut running = Vec::new();
+        for _ in 0..MAX_TRANSFERS {
+            running.push(next_start(&mut starts).await);
+        }
+        tokio::task::yield_now().await;
+        assert!(
+            starts.try_recv().is_err(),
+            "more than {MAX_TRANSFERS} transfers ran at once"
+        );
+        running.sort_unstable();
+        assert_eq!(running, [0, 1, 2, 3]);
+
+        // One that waits is cancelled like any other, and never starts.
+        transfers.cancel(98);
+        let cancelled = result_of(answers[98].take().unwrap()).await;
+        assert_eq!(cancelled, Err("transfer cancelled".into()));
+
+        // Each place that frees goes to the newest still waiting, so what
+        // was asked for last does not wait behind a long queue.
+        for (ending, next) in [(0, 99), (1, 97), (99, 96)] {
+            ends[ending].take().unwrap().send(()).unwrap();
+            let done = result_of(answers[ending].take().unwrap()).await;
+            assert_eq!(done, Ok(ending as u64));
+            assert_eq!(next_start(&mut starts).await, next, "after {ending}");
+        }
+        tokio::task::yield_now().await;
+        assert!(starts.try_recv().is_err(), "more than {MAX_TRANSFERS} ran");
+
+        // The end of serving answers the ones still waiting, too.
+        transfers
+            .serve_until(&CancellationToken::new(), async {})
+            .await;
+        for answer in answers.into_iter().flatten() {
+            assert_eq!(result_of(answer).await, Err("transfer cancelled".into()));
+        }
+        assert!(starts.try_recv().is_err(), "a waiting one started");
     }
 
     #[tokio::test]
