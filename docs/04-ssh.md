@@ -287,7 +287,10 @@ is trusted:
 The stream holds the connection only while its channel opens, so it
 never keeps a released connection alive. Switching tabs, a drop or a
 disconnect drops the receiver; the stream then closes its channel, and
-the server's script ends on its next write. A jumped tab samples the
+the server's script ends on its next write. Only a write tells it, so
+each 2 s tick ends with a `wayterm-tick` line that no parser reads: the
+script ends even with nothing else to report, as when only the bandwidth
+is wanted and there is no default route. A jumped tab samples the
 target.
 
 ## Host key verification

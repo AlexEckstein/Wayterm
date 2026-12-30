@@ -546,3 +546,50 @@ fn a_figure_without_its_files_is_dropped() {
     };
     assert_eq!(fixture.run_wanting(only_cpu, "0", 15, 3), "");
 }
+
+/// The stream's end closes the script's output, which the script only learns
+/// by writing: it does so each tick, also with nothing to report, as here,
+/// where only the bandwidth is wanted and no route is a default.
+#[test]
+fn a_script_with_nothing_to_report_ends_once_its_reader_is_gone() {
+    let fixture = Fixture::new(&[("net/route", ROUTE_HEADER_ONLY), ("net/dev", DEV)]);
+    let proc = format!("{}/", fixture.proc().display());
+    let only_net = Wanted {
+        uptime: false,
+        cpu: false,
+        memory: false,
+        bandwidth: true,
+        disks: false,
+    };
+    // A shell that dies of SIGPIPE, and one that was started ignoring it.
+    for prelude in ["", "trap '' PIPE\n"] {
+        let script = render("0.1", 15, only_net).replace("/proc/", &proc);
+        let mut sh = Command::new("sh")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("sh");
+        sh.stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{prelude}{script}").as_bytes())
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(sh.try_wait().unwrap().is_none(), "it ticks while read");
+        drop(sh.stdout.take());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sh.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > deadline {
+                // SAFETY: plain kill(2); the negative pid names the group we
+                // made.
+                unsafe { libc::kill(-(sh.id() as libc::pid_t), libc::SIGKILL) };
+                let _ = sh.wait();
+                panic!("the script outlived its reader ({prelude:?})");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

@@ -62,7 +62,9 @@ impl Wanted {
 /// (KiB), then the counters of the default route's interface (IPv4's,
 /// else IPv6's), looked up again each tick so a new route is followed and
 /// a host without one is asked again. Kernels before 3.14 have no `MemAvailable`; free plus buffers
-/// plus cache stands in.
+/// plus cache stands in. A tick ends with a `wayterm-tick` line that no
+/// parser reads: the script learns that its stream is gone only by writing,
+/// and may have nothing else to write.
 ///
 /// Every `{disk_ticks}` ticks it prints the mount table and starts two
 /// background `df` jobs, one for the local filesystems and one for the
@@ -178,6 +180,7 @@ while :; do
       printf 'wayterm-net:%s %s %s\n' "$i" "$1" "$9" || exit 0
     fi
   fi
+  printf 'wayterm-tick\n' || exit 0
   sleep {interval}
 done
 "#;
