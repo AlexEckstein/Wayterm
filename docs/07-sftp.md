@@ -374,8 +374,8 @@ system to browse. On their tabs the SFTP panel shows its placeholder and
 ## Limitations
 
 - Jumped sessions have no SFTP task (doc 04 §Jump hosts): the sidebar shows
-  "SFTP is not available for jumped sessions yet", and nothing follows the
-  shell.
+  "SFTP is not available for jumped sessions yet", which a typed path or
+  dropped files do not replace, and nothing follows the shell.
 - The row menu has only Open and Open With…; the toolbar's operations
   are not in it. No dragging files out of the listing.
 - A cancelled transfer leaves its partial file behind, local or remote.

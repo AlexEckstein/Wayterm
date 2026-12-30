@@ -211,6 +211,8 @@ pub struct SftpView {
     pub shown: bool,
     /// Whether a live SFTP client is attached.
     pub connected: bool,
+    /// The tab connects through a jump host, so no client will come.
+    jumped: bool,
     /// Where the first listing starts: [`START_PATH`], or the shell's
     /// directory when it was reported first.
     start: String,
@@ -241,6 +243,7 @@ impl SftpView {
             done_by: None,
             shown: true,
             connected: false,
+            jumped: false,
             start: START_PATH.to_string(),
             following: true,
             shell_dir: None,
@@ -253,6 +256,7 @@ impl SftpView {
 
     /// A client was attached: the toolbar comes alive.
     pub fn attach(&mut self) {
+        self.jumped = false;
         self.connected = true;
         self.error = None;
     }
@@ -261,6 +265,7 @@ impl SftpView {
     /// it — the view keeps the limitation as its inline error and the
     /// toolbar stays disabled.
     pub fn mark_jump_unsupported(&mut self) {
+        self.jumped = true;
         self.connected = false;
         self.error = Some(JUMPED_UNAVAILABLE.to_string());
     }
@@ -327,9 +332,12 @@ impl SftpView {
     }
 
     /// Show an inline error without touching the listing or the path bar
-    /// (a failed `Cd` leaves both where they were).
+    /// (a failed `Cd` leaves both where they were). A jumped session's
+    /// notice stays: it is why anything else would fail there.
     pub fn set_error(&mut self, err: &str) {
-        self.error = Some(err.to_string());
+        if !self.jumped {
+            self.error = Some(err.to_string());
+        }
     }
 
     /// Drop the inline error.

@@ -109,6 +109,7 @@ mod gtk_tests {
         super::panels::sftp_sidebar::gtk_tests::one_transfer_at_a_time_writes_a_file();
         super::panels::sftp_sidebar::gtk_tests::a_listing_leaves_a_typed_path_alone();
         super::panels::sftp_sidebar::gtk_tests::an_unedited_name_is_not_renamed();
+        super::panels::sftp_sidebar::gtk_tests::a_jumped_tab_keeps_its_notice();
         super::panels::sftp_sidebar::gtk_tests::a_dropped_sidebar_is_freed();
         super::status_bar::gtk_tests::segments_follow_the_state_with_tooltips();
         super::status_bar::gtk_tests::hidden_items_are_not_shown();

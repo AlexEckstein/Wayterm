@@ -776,6 +776,41 @@ pub(in crate::ui) fn an_unedited_name_is_not_renamed() {
     settle();
 }
 
+/// Drop `uris` on the listing as text, as some file managers do.
+fn drop_uris(inner: &SidebarInner, uris: &str) -> bool {
+    let controllers = inner.widgets.column_view.observe_controllers();
+    let takes_text = |target: &gtk4::DropTarget| {
+        let formats = target.formats();
+        formats.is_some_and(|formats| formats.contains_type(glib::Type::STRING))
+    };
+    let target = controllers
+        .iter::<glib::Object>()
+        .flatten()
+        .filter_map(|controller| controller.downcast::<gtk4::DropTarget>().ok())
+        .find(takes_text)
+        .expect("a target for text");
+    let value = glib::BoxedValue(uris.to_value());
+    target.emit_by_name("drop", &[&value, &0.0_f64, &0.0_f64])
+}
+
+/// On a jumped tab the panel keeps saying why there is no SFTP, whatever
+/// is typed into its path bar or dropped on it.
+pub(in crate::ui) fn a_jumped_tab_keeps_its_notice() {
+    let sidebar = SftpSidebar::new();
+    let inner = &sidebar.inner;
+    sidebar.show_jump_placeholder();
+    let notice = || inner.widgets.error_label.text().to_string();
+    assert_eq!(notice(), JUMPED_UNAVAILABLE);
+
+    inner.widgets.path_entry.set_text("/srv");
+    inner.widgets.path_entry.emit_by_name::<()>("activate", &[]);
+    assert_eq!(notice(), JUMPED_UNAVAILABLE, "after a path");
+
+    drop_uris(inner, "file:///x/notes.txt\r\n");
+    settle();
+    assert_eq!(notice(), JUMPED_UNAVAILABLE, "after a drop");
+}
+
 /// Dropping the last handle frees the sidebar, and with it the SFTP
 /// task's command sender, so the task ends (doc 07 §Connection model).
 pub(in crate::ui) fn a_dropped_sidebar_is_freed() {
