@@ -141,6 +141,25 @@ fn a_shell_running_tmux_by_hand_is_a_plain_shell() {
     assert_eq!(walk(&[by_hand]), None);
 }
 
+/// A removed directory's link reads as its old name with " (deleted)" added,
+/// which names nothing. A directory really named so is still answered.
+#[test]
+fn a_removed_directory_is_not_answered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("odd (deleted)");
+    std::fs::create_dir(&real).unwrap();
+    let real = real.to_str().unwrap();
+    let removed = tmp.path().join("build (deleted)");
+    let removed = removed.to_str().unwrap();
+    for (cwd, wanted) in [(real, Some(real)), (removed, None)] {
+        let shell = Channel { cwd, ..PLAIN };
+        assert_eq!(walk(&[shell]).as_deref(), wanted, "plain {cwd:?}");
+        let tmux = format!("tmux() {{ printf '%s\\n' '{cwd}'; }}\n");
+        let script = tmux + &probe_script(Some("wayterm-prod"));
+        assert_eq!(answer(&script).as_deref(), wanted, "tmux {cwd:?}");
+    }
+}
+
 #[test]
 fn the_answer_is_the_last_marked_absolute_path() {
     for (output, wanted) in [
@@ -167,7 +186,9 @@ fn a_tmux_tab_asks_tmux_for_its_session_exactly() {
         probe_script(Some("wayterm-prod")),
         "dir=$(tmux -u display-message -p -t '=wayterm-prod:' '#{pane_current_path}' \
          2>/dev/null && echo .) || exit 0\n\
-         printf '\\0wayterm-cwd:%s\\0' \"${dir%??}\"\n"
+         dir=${dir%??}\n\
+         case $dir in *' (deleted)') [ -d \"$dir\" ] || exit 0 ;; esac\n\
+         printf '\\0wayterm-cwd:%s\\0' \"$dir\"\n"
     );
     let script = probe_script(Some("wayterm-it's a.b:c"));
     assert!(

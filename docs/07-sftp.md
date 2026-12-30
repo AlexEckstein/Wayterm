@@ -312,8 +312,12 @@ It learns that two ways:
   foreground process. A tmux tab's terminal is known by its command,
   `tmux new -A -s wayterm-…`. A shell running tmux by hand is a plain
   shell like any other, and gets no answer: tmux's client is not where the
-  pane is. Attaching and ticking the check box probe once too. Probing
-  stops once the shell sends an OSC 7 report.
+  pane is. A removed directory reads, from `/proc` and from tmux alike, as
+  its old name with ` (deleted)` added: that is no answer, while a
+  directory really named so is one. Where only the foreground process's
+  directory is gone, a plain tab answers with the shell's own, as for a
+  process it cannot read. Attaching and ticking the check box probe once
+  too. Probing stops once the shell sends an OSC 7 report.
 
 Rules both sources share:
 
