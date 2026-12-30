@@ -171,6 +171,144 @@ Host !nope
     assert_eq!(report.skipped, 2);
 }
 
+/// Every `Host` block matching an alias applies to it, in file order with
+/// the first value winning, negations excluding; a wildcard pattern's
+/// template has only what its own lines set.
+#[test]
+fn ssh_config_every_matching_block_applies_to_an_alias() {
+    let text = "\
+Host web
+  HostName web.example
+  Port 2201
+Host e?rly
+  User first
+Host early
+  User late
+Host bastion
+  HostName bastion.example
+Host *.lab !db.lab
+  User tester
+  ProxyJump bastion
+Host app.lab db.lab
+  Port 2300
+Host *
+  User deploy
+  Port 22
+  IdentityFile /keys/id_work
+  Compression yes
+  ServerAliveInterval 30
+";
+    let (_, sessions, report) = ssh(text, None);
+    let jump = sessions.iter().position(|s| s.name == "bastion").unwrap() as i64;
+
+    let web = find(&sessions, "web");
+    assert_eq!(web.username.as_deref(), Some("deploy"));
+    assert_eq!(web.key_path.as_deref(), Some("/keys/id_work"));
+    assert_eq!(web.auth_method, Some(AuthMethod::Key));
+    assert_eq!(web.port, Some(2201), "first value wins");
+    assert_eq!(
+        web.ssh_options,
+        Some(SshOptions {
+            compression: true,
+            keepalive_interval: Some(30),
+            ..SshOptions::default()
+        })
+    );
+    assert_eq!(web.jump_session_id, None);
+    assert_eq!(
+        find(&sessions, "early").username.as_deref(),
+        Some("first"),
+        "a wildcard block read first wins"
+    );
+    let app = find(&sessions, "app.lab");
+    assert_eq!(app.username.as_deref(), Some("tester"));
+    assert_eq!(app.port, Some(2300));
+    assert_eq!(app.jump_session_id, Some(jump));
+    let excluded = find(&sessions, "db.lab");
+    assert_eq!(excluded.username.as_deref(), Some("deploy"), "negated");
+    assert_eq!(excluded.jump_session_id, None, "negated");
+
+    let lab = find(&sessions, "*.lab");
+    assert_eq!(lab.username.as_deref(), Some("tester"));
+    assert_eq!((&lab.port, &lab.key_path), (&None, &None));
+    let any = find(&sessions, "*");
+    assert_eq!(any.username.as_deref(), Some("deploy"));
+    assert_eq!(any.host, None);
+    assert_eq!(report.templates, 3);
+    assert_eq!(report.skipped, 1);
+}
+
+/// `IdentitiesOnly no` is a value like any other: a later `yes` comes too
+/// late to set the key method.
+#[test]
+fn ssh_config_identities_only_no_wins_over_a_later_yes() {
+    let text = "\
+Host twice
+  IdentitiesOnly no
+Host twice
+  IdentitiesOnly yes
+Host once
+  IdentitiesOnly no
+Host *
+  IdentitiesOnly yes
+";
+    let (_, sessions, _) = ssh(text, None);
+    assert_eq!(find(&sessions, "twice").auth_method, None);
+    assert_eq!(find(&sessions, "once").auth_method, None);
+    assert_eq!(find(&sessions, "*").auth_method, Some(AuthMethod::Key));
+}
+
+/// A `ProxyJump` from a wildcard block reaches the jump host itself too,
+/// which cannot jump through itself.
+#[test]
+fn ssh_config_proxy_jump_from_a_wildcard_skips_the_jump_host() {
+    let text = "Host app\nHost bastion\nHost *\n  ProxyJump bastion\n";
+    let (_, sessions, report) = ssh(text, None);
+    let jump = sessions.iter().position(|s| s.name == "bastion").unwrap() as i64;
+    assert_eq!(find(&sessions, "app").jump_session_id, Some(jump));
+    assert_eq!(find(&sessions, "bastion").jump_session_id, None);
+    assert!(
+        has_warning(&report, "bastion: ProxyJump bastion is the session itself"),
+        "{:?}",
+        report.warnings
+    );
+}
+
+/// As in ssh, a `Host` line in an included file applies only where the
+/// block holding the `Include` does.
+#[test]
+fn ssh_config_blocks_in_an_include_stay_inside_the_including_block() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("work"),
+        "Host *\n  User worker\nHost work-db home\n  Port 5\nHost lost\n  Port 6\n",
+    )
+    .unwrap();
+    let text = "Host work-*\n  Include work\nHost work-web home\n";
+    let (_, sessions, report) = ssh(text, Some(dir.path()));
+    assert_eq!(
+        find(&sessions, "work-web").username.as_deref(),
+        Some("worker")
+    );
+    let db = find(&sessions, "work-db");
+    assert_eq!(db.username.as_deref(), Some("worker"));
+    assert_eq!(db.port, Some(5));
+    for name in ["home", "lost"] {
+        let s = find(&sessions, name);
+        assert_ne!(s.username.as_deref(), Some("worker"), "{name}");
+        assert_eq!(s.port, None, "{name}");
+    }
+    assert!(
+        has_warning(
+            &report,
+            "lost: ssh never applies the Host block that names it"
+        ),
+        "{:?}",
+        report.warnings
+    );
+    assert!(!has_warning(&report, "home: ssh never"));
+}
+
 #[test]
 fn ssh_config_match_blocks_are_skipped() {
     let text = "\
@@ -257,7 +395,9 @@ fn ssh_config_include_inside_host_applies_to_that_host() {
         Some(7),
         "the including block resumes after the Include"
     );
-    assert_eq!(find(&sessions, "other").username.as_deref(), Some("o"));
+    // The included file's own `Host` line counts only inside `Host a`, so
+    // ssh gives `other` nothing from it.
+    assert_eq!(find(&sessions, "other").username, None);
 }
 
 #[test]

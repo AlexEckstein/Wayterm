@@ -3,8 +3,9 @@
 //!
 //! Each exact alias on a `Host` line is one session; wildcard patterns
 //! become template sessions; negated patterns never do; `Match` blocks are
-//! skipped. Like OpenSSH, the first value obtained for an alias wins, and
-//! an `Include` is read where it appears. Key files are never read.
+//! skipped. Like OpenSSH, an alias takes its options from every `Host`
+//! block that matches it, the first value obtained winning, and an
+//! `Include` is read where it appears. Key files are never read.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,27 +26,68 @@ pub fn parse(text: &str, base_dir: Option<&Path>) -> Parsed {
     scanner.finish()
 }
 
-/// Which sessions the lines being read apply to.
-#[derive(Clone)]
+/// Which block the lines being read belong to.
+#[derive(Clone, Copy)]
 enum Context {
     /// Before any `Host`/`Match` line.
     Global,
-    /// Inside a `Host` block: the sessions of its non-negated patterns.
-    Hosts(Vec<usize>),
+    /// Inside a `Host` block.
+    Host(usize),
     /// Inside a skipped `Match` block.
     Match,
+}
+
+/// One `Host` line.
+struct Block {
+    patterns: Vec<String>,
+    /// The block whose `Include` led to this line: ssh applies this one
+    /// only where that one applies too.
+    within: Option<usize>,
+}
+
+/// The first value of each mapped option.
+#[derive(Default)]
+struct Values {
+    host_name: Option<String>,
+    user: Option<String>,
+    port: Option<u16>,
+    identity_file: Option<String>,
+    identities_only: Option<bool>,
+    keepalive_interval: Option<u32>,
+    compression: Option<bool>,
+    proxy_jump: Option<String>,
+}
+
+impl Values {
+    /// Take from `later` what nothing earlier has set.
+    fn fill(&mut self, later: &Values) {
+        fn keep<T: Clone>(slot: &mut Option<T>, later: &Option<T>) {
+            if slot.is_none() {
+                slot.clone_from(later);
+            }
+        }
+        keep(&mut self.host_name, &later.host_name);
+        keep(&mut self.user, &later.user);
+        keep(&mut self.port, &later.port);
+        keep(&mut self.identity_file, &later.identity_file);
+        keep(&mut self.identities_only, &later.identities_only);
+        keep(&mut self.keepalive_interval, &later.keepalive_interval);
+        keep(&mut self.compression, &later.compression);
+        keep(&mut self.proxy_jump, &later.proxy_jump);
+    }
 }
 
 #[derive(Default)]
 struct Scanner {
     base_dir: Option<PathBuf>,
     home: Option<PathBuf>,
-    sessions: Vec<SessionConfig>,
+    /// Every `Host` line, in the order read.
+    blocks: Vec<Block>,
+    /// The mapped option lines of the blocks, in the order read.
+    options: Vec<(usize, Values)>,
+    /// Each exact alias and wildcard pattern once: one session each.
+    names: Vec<String>,
     by_name: HashMap<String, usize>,
-    /// Raw `ProxyJump` per session, resolved in [`Scanner::finish`].
-    proxy_jump: Vec<Option<String>>,
-    /// Per session, folded into `ssh_options` in [`Scanner::finish`].
-    ssh_keys: Vec<SshKeys>,
     /// Canonical paths of the `Include` chain being read.
     include_stack: Vec<PathBuf>,
     match_blocks: usize,
@@ -54,149 +96,114 @@ struct Scanner {
 }
 
 impl Scanner {
-    /// Scan one file's text starting in `context`; returns the context at
-    /// its end.
-    fn scan(&mut self, text: &str, mut context: Context) -> Context {
+    /// Scan one file's text starting in `context`.
+    fn scan(&mut self, text: &str, mut context: Context) {
+        // An included file's `Host` lines count only within the block that
+        // holds the `Include`.
+        let within = match context {
+            Context::Host(block) => Some(block),
+            _ => None,
+        };
         for line in logical_lines(text) {
             let Some((key, args)) = split_line(&line) else {
                 continue;
             };
             match key.as_str() {
-                "host" => context = self.host_line(&args),
+                "host" => context = Context::Host(self.host_line(args, within)),
                 "match" => {
                     self.match_blocks += 1;
                     context = Context::Match;
                 }
-                _ => match &context {
+                _ => match context {
                     Context::Match => {}
-                    _ if key == "include" => self.include(&args, &context),
+                    _ if key == "include" => self.include(&args, context),
                     Context::Global => {
                         if MAPPED_KEYS.contains(&key.as_str()) {
                             self.global_options += 1;
                         }
                     }
-                    Context::Hosts(targets) => {
-                        for &index in targets {
-                            self.apply(index, &key, &args);
-                        }
-                    }
+                    Context::Host(block) => self.option(block, &key, &args),
                 },
             }
         }
-        context
     }
 
-    fn host_line(&mut self, patterns: &[String]) -> Context {
+    /// Record a `Host` line and the sessions it names; returns its block.
+    fn host_line(&mut self, patterns: Vec<String>, within: Option<usize>) -> usize {
         if patterns.is_empty() {
             self.report.warn("a Host line with no pattern was ignored");
         }
-        let mut targets = Vec::new();
-        for pattern in patterns {
+        for pattern in &patterns {
             if pattern.starts_with('!') {
                 self.report.skipped += 1;
-                continue;
-            }
-            let index = match self.by_name.get(pattern) {
-                Some(&index) => index,
-                None => {
-                    if pattern.contains(['*', '?']) {
-                        self.report.templates += 1;
-                    }
-                    self.sessions.push(SessionConfig {
-                        name: pattern.clone(),
-                        ..SessionConfig::default()
-                    });
-                    self.proxy_jump.push(None);
-                    self.ssh_keys.push(SshKeys::default());
-                    self.by_name
-                        .insert(pattern.clone(), self.sessions.len() - 1);
-                    self.sessions.len() - 1
+            } else if !self.by_name.contains_key(pattern) {
+                if is_wildcard(pattern) {
+                    self.report.templates += 1;
                 }
-            };
-            targets.push(index);
+                self.by_name.insert(pattern.clone(), self.names.len());
+                self.names.push(pattern.clone());
+            }
         }
-        Context::Hosts(targets)
+        self.blocks.push(Block { patterns, within });
+        self.blocks.len() - 1
     }
 
-    /// Set one option on a session unless an earlier value is in place.
-    fn apply(&mut self, index: usize, key: &str, args: &[String]) {
+    /// Record one option line of `block`.
+    fn option(&mut self, block: usize, key: &str, args: &[String]) {
         let Some(value) = args.first() else {
             return;
         };
-        let home = self.home.clone();
-        let session = &mut self.sessions[index];
+        let mut values = Values::default();
         match key {
-            "hostname" => {
-                // A template's HostName usually holds %h tokens: no host.
-                if session.host.is_none() && !session.name.contains(['*', '?']) {
-                    session.host = Some(value.clone());
-                }
-            }
-            "user" => {
-                session.username.get_or_insert_with(|| value.clone());
-            }
-            "port" => {
-                if session.port.is_none() {
-                    match value.parse::<u16>() {
-                        Ok(port) => session.port = Some(port),
-                        Err(_) => self.report.warn(format!(
-                            "{}: Port \"{value}\" is not a port number, ignored",
-                            session.name
-                        )),
-                    }
-                }
-            }
-            "identityfile" => {
-                if session.key_path.is_none() && !value.eq_ignore_ascii_case("none") {
-                    session.key_path = Some(expand_tilde(value, home.as_deref()));
-                }
+            "hostname" => values.host_name = Some(value.clone()),
+            "user" => values.user = Some(value.clone()),
+            "port" => match value.parse::<u16>() {
+                Ok(port) => values.port = Some(port),
+                Err(_) => self.ignored(block, format!("Port \"{value}\" is not a port number")),
+            },
+            "identityfile" if !value.eq_ignore_ascii_case("none") => {
+                values.identity_file = Some(expand_tilde(value, self.home.as_deref()));
             }
             "identitiesonly" => {
-                if session.auth_method.is_none() && value.eq_ignore_ascii_case("yes") {
-                    session.auth_method = Some(AuthMethod::Key);
-                }
+                values.identities_only = match value.to_ascii_lowercase().as_str() {
+                    "yes" => Some(true),
+                    "no" => Some(false),
+                    _ => None,
+                };
             }
-            "serveraliveinterval" => {
-                let keys = &mut self.ssh_keys[index];
-                if keys.keepalive_interval.is_none() {
-                    match value.parse::<u32>() {
-                        Ok(interval) => keys.keepalive_interval = Some(interval),
-                        Err(_) => self.report.warn(format!(
-                            "{}: ServerAliveInterval \"{value}\" is not a number, ignored",
-                            session.name
-                        )),
-                    }
-                }
-            }
-            "compression" => {
-                let keys = &mut self.ssh_keys[index];
-                if keys.compression.is_none() {
-                    match value.to_ascii_lowercase().as_str() {
-                        "yes" => keys.compression = Some(true),
-                        "no" => keys.compression = Some(false),
-                        _ => self.report.warn(format!(
-                            "{}: Compression \"{value}\" is not yes or no, ignored",
-                            session.name
-                        )),
-                    }
-                }
-            }
-            "proxyjump" => {
-                self.proxy_jump[index].get_or_insert_with(|| value.clone());
-            }
-            _ => {}
+            "serveraliveinterval" => match value.parse::<u32>() {
+                Ok(interval) => values.keepalive_interval = Some(interval),
+                Err(_) => self.ignored(
+                    block,
+                    format!("ServerAliveInterval \"{value}\" is not a number"),
+                ),
+            },
+            "compression" => match value.to_ascii_lowercase().as_str() {
+                "yes" => values.compression = Some(true),
+                "no" => values.compression = Some(false),
+                _ => self.ignored(block, format!("Compression \"{value}\" is not yes or no")),
+            },
+            "proxyjump" => values.proxy_jump = Some(value.clone()),
+            _ => return,
         }
+        self.options.push((block, values));
+    }
+
+    /// Warn once about an option line of `block` that was not taken.
+    fn ignored(&mut self, block: usize, what: String) {
+        let hosts = self.blocks[block].patterns.join(" ");
+        self.report.warn(format!("{hosts}: {what}, ignored"));
     }
 
     /// Follow an `Include` line: each argument is a path or a file-name
     /// glob, read in place with the including block's context.
-    fn include(&mut self, args: &[String], context: &Context) {
+    fn include(&mut self, args: &[String], context: Context) {
         for arg in args {
             let Some(path) = self.resolve_include(arg) else {
                 continue;
             };
             for file in self.expand_glob(&path) {
-                self.include_file(&file, context.clone());
+                self.include_file(&file, context);
             }
         }
     }
@@ -294,27 +301,78 @@ impl Scanner {
         self.include_stack.pop();
     }
 
-    fn finish(mut self) -> Parsed {
-        for (session, keys) in self.sessions.iter_mut().zip(&self.ssh_keys) {
-            if !session.key_path.as_deref().is_some_and(unexpanded) {
-                super::key_method_from_path(session);
-            }
-            if keys.compression == Some(true) || keys.keepalive_interval.is_some() {
-                session.ssh_options = Some(SshOptions {
-                    compression: keys.compression.unwrap_or(false),
-                    keepalive_interval: keys.keepalive_interval,
-                    ..SshOptions::default()
-                });
+    /// Which blocks give `name` its options: for an alias those that match
+    /// it, for a wildcard pattern's template those whose line names it.
+    fn blocks_for(&self, name: &str) -> Vec<bool> {
+        let template = is_wildcard(name);
+        let mut applies: Vec<bool> = Vec::with_capacity(self.blocks.len());
+        for block in &self.blocks {
+            applies.push(if template {
+                block.patterns.iter().any(|pattern| pattern == name)
+            } else {
+                // `within` is an earlier block, so it is decided already.
+                block.within.is_none_or(|outer| applies[outer])
+                    && host_matches(&block.patterns, name)
+            });
+        }
+        applies
+    }
+
+    /// The session for one alias or wildcard pattern, and its `ProxyJump`.
+    fn session(&mut self, name: &str) -> (SessionConfig, Option<String>) {
+        let template = is_wildcard(name);
+        let applies = self.blocks_for(name);
+        let own_block_applies = self.blocks.iter().zip(&applies).any(|(block, &applies)| {
+            applies && block.patterns.iter().any(|pattern| pattern == name)
+        });
+        if !own_block_applies {
+            self.report.warn(format!(
+                "{name}: ssh never applies the Host block that names it, so that block's \
+                 options are not imported"
+            ));
+        }
+        let mut values = Values::default();
+        for (block, line) in &self.options {
+            if applies[*block] {
+                values.fill(line);
             }
         }
-        for index in 0..self.sessions.len() {
-            let Some(target) = self.proxy_jump[index].take() else {
+
+        let mut session = SessionConfig {
+            name: name.to_string(),
+            // A template's HostName usually holds %h tokens: no host.
+            host: values.host_name.filter(|_| !template),
+            username: values.user,
+            port: values.port,
+            key_path: values.identity_file,
+            auth_method: (values.identities_only == Some(true)).then_some(AuthMethod::Key),
+            ..SessionConfig::default()
+        };
+        if !session.key_path.as_deref().is_some_and(unexpanded) {
+            super::key_method_from_path(&mut session);
+        }
+        if values.compression == Some(true) || values.keepalive_interval.is_some() {
+            session.ssh_options = Some(SshOptions {
+                compression: values.compression.unwrap_or(false),
+                keepalive_interval: values.keepalive_interval,
+                ..SshOptions::default()
+            });
+        }
+        (session, values.proxy_jump)
+    }
+
+    fn finish(mut self) -> Parsed {
+        let names = std::mem::take(&mut self.names);
+        let (mut sessions, jumps): (Vec<_>, Vec<_>) =
+            names.iter().map(|name| self.session(name)).unzip();
+        for (index, target) in jumps.into_iter().enumerate() {
+            let Some(target) = target else {
                 continue;
             };
             if target.eq_ignore_ascii_case("none") {
                 continue;
             }
-            let name = &self.sessions[index].name;
+            let name = &sessions[index].name;
             if target.contains(',') {
                 self.report.warn(format!(
                     "{name}: ProxyJump {target} has several hops (one is supported), dropped"
@@ -322,8 +380,11 @@ impl Scanner {
                 continue;
             }
             match self.by_name.get(&target) {
-                Some(&peer) if peer != index && !target.contains(['*', '?']) => {
-                    self.sessions[index].jump_session_id = Some(peer as i64);
+                Some(&peer) if peer == index => self.report.warn(format!(
+                    "{name}: ProxyJump {target} is the session itself, dropped"
+                )),
+                Some(&peer) if !is_wildcard(&target) => {
+                    sessions[index].jump_session_id = Some(peer as i64);
                 }
                 _ => self.report.warn(format!(
                     "{name}: ProxyJump {target} is not a Host in this import, dropped"
@@ -340,11 +401,11 @@ impl Scanner {
                 self.global_options
             ));
         }
-        (Vec::new(), self.sessions, self.report)
+        (Vec::new(), sessions, self.report)
     }
 }
 
-/// The keywords [`Scanner::apply`] maps.
+/// The keywords [`Scanner::option`] maps.
 const MAPPED_KEYS: [&str; 8] = [
     "hostname",
     "user",
@@ -355,13 +416,6 @@ const MAPPED_KEYS: [&str; 8] = [
     "compression",
     "proxyjump",
 ];
-
-/// The first `Compression` and `ServerAliveInterval` of one session.
-#[derive(Default)]
-struct SshKeys {
-    compression: Option<bool>,
-    keepalive_interval: Option<u32>,
-}
 
 /// Physical lines with backslash continuations joined.
 fn logical_lines(text: &str) -> Vec<String> {
@@ -442,8 +496,30 @@ fn unexpanded(path: &str) -> bool {
     path.contains('%') || path.contains("${")
 }
 
+/// Whether ssh applies a `Host` line with these patterns to `name`: one of
+/// them matches it and no negated one does.
+fn host_matches(patterns: &[String], name: &str) -> bool {
+    let mut matched = false;
+    for pattern in patterns {
+        match pattern.strip_prefix('!') {
+            Some(negated) if wildcard_match(negated, name) => return false,
+            Some(_) => {}
+            None => matched |= wildcard_match(pattern, name),
+        }
+    }
+    matched
+}
+
+/// Whether a `Host` pattern or file name is a glob.
+fn is_wildcard(pattern: &str) -> bool {
+    pattern.contains(['*', '?'])
+}
+
 /// Glob match of `*` and `?` against a whole name.
 fn wildcard_match(pattern: &str, name: &str) -> bool {
+    if !is_wildcard(pattern) {
+        return pattern == name;
+    }
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
     let (mut pi, mut ni) = (0, 0);

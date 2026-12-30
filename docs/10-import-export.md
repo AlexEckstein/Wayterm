@@ -91,13 +91,18 @@ source, though only the JSON reader sets more than a key path:
 
 - each exact alias on a `Host` line is one session; wildcard patterns
   become template sessions; negated patterns never do;
+- an alias takes its options from every `Host` block that matches it,
+  wildcard patterns and negations included, as `ssh` does; a template
+  takes them only from the `Host` lines that name its pattern;
 - `Match` blocks and options outside any `Host` are skipped and counted
   in the report;
 - like OpenSSH, the first value obtained for an alias wins;
 - `Include` is followed where it appears: relative paths resolve against
   the chosen file's directory (else `~/.ssh`), `~/` is expanded, globs
   match files, at most 5 levels deep and cycle-safe; non-regular files
-  are skipped with a warning;
+  are skipped with a warning; an included file's `Host` lines count only
+  where the block holding the `Include` applies, and an alias `ssh` would
+  never apply its own block to is a warning;
 - mapped: `HostName`, `Port`, `User`, `IdentityFile` (the key path, and
   with it the key method unless the path holds a `%` token or a `${…}`
   variable, §Limitations; `none` ignored), `IdentitiesOnly yes` (the key
@@ -187,6 +192,9 @@ The JSON import is also how fields the session dialog does not edit
   path is stored as written and cannot be loaded, so it brings no key
   method. `IdentitiesOnly yes` still sets one, and that session cannot
   authenticate.
+- Options before the first `Host` and in `Match` blocks are not applied,
+  so where `ssh` would take a value from one of them, a later one is
+  imported instead.
 - A document's `host_keys` are trusted as imported: whoever wrote it
   vouches for those keys, as for the host names. The warning counts them
   but does not show their fingerprints.
