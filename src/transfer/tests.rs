@@ -194,9 +194,40 @@ Host !nope
     assert_eq!(template.username.as_deref(), Some("ops"));
     assert_eq!(find(&sessions, "?b").port, Some(23));
     let exact = find(&sessions, "exact");
-    assert_eq!(exact.host.as_deref(), Some("%h.internal"));
+    assert_eq!(exact.host.as_deref(), Some("exact.internal"));
     assert_eq!(report.templates, 2);
     assert_eq!(report.skipped, 2);
+}
+
+/// `%h` in a `HostName` is the alias and `%%` a percent sign. ssh refuses
+/// any other token, so such a value is kept as written, with a warning.
+#[test]
+fn ssh_config_host_name_tokens() {
+    let text = "\
+Host web1 db1
+  HostName %h.corp.example.com
+Host app.lab
+Host *.lab
+  HostName %h.internal
+Host literal
+  HostName %%h.%h
+Host other
+  HostName %p.example
+Host dangling
+  HostName odd%
+";
+    let (_, sessions, report) = ssh(text, None);
+    let host = |name| find(&sessions, name).host.as_deref();
+    assert_eq!(host("web1"), Some("web1.corp.example.com"));
+    assert_eq!(host("db1"), Some("db1.corp.example.com"));
+    assert_eq!(host("app.lab"), Some("app.lab.internal"));
+    assert_eq!(host("literal"), Some("%h.literal"));
+    assert_eq!(host("other"), Some("%p.example"));
+    assert_eq!(host("dangling"), Some("odd%"));
+    let warned: Vec<_> = report.of_kind(WarningKind::Other).collect();
+    assert_eq!(warned.len(), 2, "{warned:?}");
+    assert!(has_warning(&report, "other: HostName \"%p.example\""));
+    assert!(has_warning(&report, "dangling: HostName \"odd%\""));
 }
 
 /// Every `Host` block matching an alias applies to it, in file order with

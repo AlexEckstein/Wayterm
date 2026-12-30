@@ -106,14 +106,14 @@ source, though only the JSON reader sets more than a key path:
   are skipped with a warning; an included file's `Host` lines count only
   where the block holding the `Include` applies, and an alias `ssh` would
   never apply its own block to is a warning;
-- mapped: `HostName`, `Port`, `User`, `IdentityFile` (the key path, and
-  with it the key method unless the path holds a `%` token or a `${…}`
-  variable, §Limitations; `none` ignored), `IdentitiesOnly yes` (the key
-  method),
-  `ServerAliveInterval` (the stored keepalive interval), `Compression yes`
-  (doc 04 §Compression; a value other than `yes` or `no` is a warning)
-  and `ProxyJump` (the jump host, resolved to another imported alias).
-  Key files are never read.
+- mapped: `HostName` (`%h` and `%%` expanded; a value with any other
+  token is a warning and kept as written), `Port`, `User`, `IdentityFile`
+  (the key path, and with it the key method unless the path holds a `%`
+  token or a `${…}` variable, §Limitations; `none` ignored),
+  `IdentitiesOnly yes` (the key method), `ServerAliveInterval` (the stored
+  keepalive interval), `Compression yes` (doc 04 §Compression; a value
+  other than `yes` or `no` is a warning) and `ProxyJump` (the jump host,
+  resolved to another imported alias). Key files are never read.
 
 ### Remmina
 

@@ -384,10 +384,17 @@ impl Scanner {
         let (host, username) = if template {
             (None, values.user)
         } else {
-            (
-                Some(values.host_name.unwrap_or_else(|| name.to_string())),
-                values.user.or_else(|| self.local_user.clone()),
-            )
+            let host = match values.host_name {
+                Some(value) => expand_host_name(&value, name).unwrap_or_else(|| {
+                    self.report.warn(format!(
+                        "{name}: HostName \"{value}\" holds a token other than %h and %%, \
+                         kept as written"
+                    ));
+                    value
+                }),
+                None => name.to_string(),
+            };
+            (Some(host), values.user.or_else(|| self.local_user.clone()))
         };
         let mut session = SessionConfig {
             name: name.to_string(),
@@ -538,6 +545,25 @@ fn split_args(text: &str) -> Vec<String> {
         args.push(current);
     }
     args
+}
+
+/// A `HostName` with `%h` as `alias` and `%%` as `%`, or `None` if it holds
+/// any other token, which ssh refuses.
+fn expand_host_name(value: &str, alias: &str) -> Option<String> {
+    let mut host = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            host.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'h' => host.push_str(alias),
+            '%' => host.push('%'),
+            _ => return None,
+        }
+    }
+    Some(host)
 }
 
 /// Whether an `IdentityFile` path holds an OpenSSH `%` token or `${…}`
