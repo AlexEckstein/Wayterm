@@ -549,6 +549,46 @@ async fn a_burst_larger_than_the_queue_loses_no_key_event() {
     engine.shutdown().await;
 }
 
+// ---- the crate's size limits -----------------------------------------------
+
+#[tokio::test]
+async fn a_desktop_over_the_library_limit_is_refused_by_name() {
+    for (width, height) in [(5120, 2880), (8193, 100)] {
+        let config = MockConfig {
+            width,
+            height,
+            ..MockConfig::default()
+        };
+        let server = MockServer::start(config).await;
+        let error = connect(&server, None).await.err().expect("refused");
+        let error = error.to_string();
+        assert!(error.contains(&format!("{width}x{height}")), "{error}");
+        assert!(error.contains("8294400"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn data_over_the_library_limits_ends_the_session_naming_them() {
+    for (bytes, limit) in [
+        (Update::new().desktop_size(5120, 2880).build(), "8294400"),
+        // ServerCutText announcing one byte more than 1 MiB.
+        (vec![3, 0, 0, 0, 0, 0x10, 0, 1], "1 MiB"),
+    ] {
+        let (server, mut engine) = engine(MockConfig::default(), None).await;
+        wait_event(&mut engine.events, |e| {
+            matches!(e, VncUiEvent::Resolved(..))
+        })
+        .await;
+        server.send(bytes);
+        let ended = wait_event(&mut engine.events, |e| matches!(e, VncUiEvent::Ended(_))).await;
+        assert!(
+            matches!(&ended, VncUiEvent::Ended(reason) if reason.contains(limit)),
+            "{ended:?}"
+        );
+        engine.shutdown().await;
+    }
+}
+
 // ---- failure after the handshake -------------------------------------------
 
 #[tokio::test]

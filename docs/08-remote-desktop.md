@@ -287,6 +287,11 @@ re-verify before a version bump):
   Clipboard is receive-only (server → Wayterm). The remote cursor shape is
   not drawn. Bell only rings GTK's error bell. Non-ASCII passwords do not
   authenticate (the crate uses the first 8 UTF-8 bytes as the DES key).
+  vnc-rs builds in size limits with no setting for them: a desktop over
+  8192 pixels a side or 8,294,400 in all (3840×2160) cannot be shown, so
+  the connect fails naming the desktop's size, and a session whose desktop
+  grows past the limit ends naming the limit. A server clipboard over
+  1 MiB ends the session too.
 - Neither protocol has a save-to-keyring control (doc 05 §Limitations), a
   macro tap, or automatic reconnect. Their tabs are not registered as
   live (doc 03 §Lifecycle), so closing one never asks first and the

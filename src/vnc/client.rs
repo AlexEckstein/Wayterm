@@ -63,6 +63,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::framebuffer::{PixelRect, VncPixels};
+use super::limits::{self, Reply, Tap};
 
 /// TCP connect plus the RFB handshake and authentication.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -159,7 +160,8 @@ impl VncSession {
         port: u16,
         password: Option<Zeroizing<Vec<u8>>>,
     ) -> Result<Self, VncError> {
-        let stream = TcpStream::connect((host, port)).await?;
+        let reply = Reply::default();
+        let stream = Tap::new(TcpStream::connect((host, port)).await?, reply.clone());
         let attempted = Arc::new(AtomicBool::new(false));
         let mut connector = VncConnector::<_, AuthFuture>::new(stream);
         if let Some(password) = password {
@@ -179,7 +181,10 @@ impl VncSession {
             .map_err(|e| map_connect_error(e, false))?
             .try_start()
             .await
-            .map_err(|e| map_connect_error(e, attempted.load(Ordering::SeqCst)))?
+            .map_err(|e| match reply.oversized_desktop(&e) {
+                Some(why) => VncError::Handshake(why),
+                None => map_connect_error(e, attempted.load(Ordering::SeqCst)),
+            })?
             .finish()
             .map_err(|e| map_connect_error(e, false))?;
         Ok(Self { client })
@@ -394,7 +399,7 @@ fn apply_event(pixels: &mut VncPixels, event: VncEvent) -> Applied {
         VncEvent::Bell => Applied::Ui(VncUiEvent::Bell),
         // An empty one would only erase the local clipboard.
         VncEvent::Text(text) if !text.is_empty() => Applied::Ui(VncUiEvent::Clipboard(text)),
-        VncEvent::Error(reason) => Applied::Fatal(reason),
+        VncEvent::Error(reason) => Applied::Fatal(limits::explain(reason)),
         // JpegImage, SetCursor, SetPixelFormat and future variants
         // (`VncEvent` is non_exhaustive): see the module notes.
         _ => Applied::Ignored,
