@@ -16,8 +16,8 @@ use crate::store::model::SessionConfig;
 use crate::ui::dialogs::auth::top_level_parent;
 use crate::ui::widgets::{Modal, button_row, focus_unselected, set_margins, wrapped_label};
 
-/// `RdpSpec` for the session row with `cert_arg` attached (the resolved
-/// `/cert:fingerprint:…` token, if any).
+/// `RdpSpec` for the session row, with no certificate pin yet: the dial sets
+/// it once trust is settled.
 ///
 /// Username and host are trimmed; an empty username maps to `""` — the
 /// caller (`start`) rejects it with an error view first, like the SSH
@@ -26,7 +26,7 @@ use crate::ui::widgets::{Modal, button_row, focus_unselected, set_margins, wrapp
 /// defaults when absent: audio off, clipboard/fonts/printer
 /// on, compression on (the row bool carries compression when options are
 /// present; dialog-created RDP rows default it on).
-pub fn spec_from_session(session: &SessionConfig, cert_arg: Option<String>) -> RdpSpec {
+pub fn spec_from_session(session: &SessionConfig) -> RdpSpec {
     let (audio, clipboard, fonts, printer) = match &session.rdp_options {
         Some(options) => (
             options.audio,
@@ -50,7 +50,7 @@ pub fn spec_from_session(session: &SessionConfig, cert_arg: Option<String>) -> R
         fonts,
         printer,
         compression: session.rdp_options.is_none() || session.rdp_compression,
-        cert_arg,
+        pin: None,
     }
 }
 

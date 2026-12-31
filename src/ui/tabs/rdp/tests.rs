@@ -24,7 +24,7 @@ fn session() -> SessionConfig {
 #[test]
 fn spec_maps_the_row_with_plan_defaults() {
     assert_eq!(DEFAULT_PORT, 3389);
-    let spec = spec_from_session(&session(), None);
+    let spec = spec_from_session(&session());
     assert_eq!(spec.host, "rdp.example.lan");
     assert_eq!(spec.port, 3389);
     assert_eq!(spec.username, "ada");
@@ -33,10 +33,10 @@ fn spec_maps_the_row_with_plan_defaults() {
     assert_eq!(spec.depth, Some(16));
     assert!(!spec.audio);
     assert!(spec.clipboard && spec.fonts && spec.printer && spec.compression);
-    assert_eq!(spec.cert_arg, None);
+    assert_eq!(spec.pin, None);
     // Nothing optional in the row: no domain or depth, and without options
     // compression is on whatever the row's own flag says.
-    let bare = spec_from_session(&SessionConfig::default(), None);
+    let bare = spec_from_session(&SessionConfig::default());
     assert_eq!((bare.domain, bare.depth), (None, None));
     assert!(bare.compression);
 }
@@ -55,19 +55,18 @@ fn spec_honors_explicit_options_and_geometry() {
         fonts: false,
         printer: false,
     });
-    let spec = spec_from_session(&session, Some("token".to_string()));
+    let spec = spec_from_session(&session);
     assert_eq!((spec.port, spec.width, spec.height), (3390, 1920, 1080));
     assert_eq!(spec.depth, None);
     assert!(spec.audio);
     assert!(!spec.clipboard && !spec.fonts && !spec.printer && !spec.compression);
-    assert_eq!(spec.cert_arg.as_deref(), Some("token"));
     session.rdp_options = Some(RdpOptions {
         audio: false,
         clipboard: false,
         fonts: false,
         printer: true,
     });
-    assert!(spec_from_session(&session, None).printer);
+    assert!(spec_from_session(&session).printer);
 }
 
 #[test]
@@ -218,7 +217,7 @@ fn dial_closed(closed: Closed, saved: bool) -> (bool, String, usize) {
         std::fs::write(&answer, "").expect("answer");
     }
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
-    let base = spec_from_session(&session(), None);
+    let base = spec_from_session(&session());
     let token = cancel.clone();
     let dialing = runtime.spawn_blocking(move || dial(&env, base, None, &creds, &token));
     if closed == Closed::DuringTheProbe {

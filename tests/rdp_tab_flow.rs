@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use wayterm::rdp::{CERT_ARG_PREFIX, build_args};
+use wayterm::rdp::{RdpSpec, build_args};
 use wayterm::store::model::{RdpOptions, SessionConfig, SessionType};
 use wayterm::ui::tabs::rdp::{freerdp_too_old_text, spec_from_session};
 
@@ -47,7 +47,7 @@ fn freerdp_2_is_refused_with_what_to_install() {
 fn spec_ties_into_the_argv_contract() {
     // The mapping end to `build_args`' pinned argv: flag names and order come from
     // there (notably `/parent-window:`, never `-id` suffixed).
-    let spec = spec_from_session(&session(), None);
+    let spec = spec_from_session(&session());
     let args = build_args(&spec, Some(0x200004));
     assert_eq!(
         args,
@@ -67,15 +67,12 @@ fn spec_ties_into_the_argv_contract() {
         ]
     );
     // Defaults row, top-level window: no bpp, no domain, no parent flag.
-    let plain = spec_from_session(
-        &SessionConfig {
-            session_type: SessionType::RDP,
-            host: Some("h".to_string()),
-            username: Some("u".to_string()),
-            ..Default::default()
-        },
-        None,
-    );
+    let plain = spec_from_session(&SessionConfig {
+        session_type: SessionType::RDP,
+        host: Some("h".to_string()),
+        username: Some("u".to_string()),
+        ..Default::default()
+    });
     let args = build_args(&plain, None);
     assert!(args.iter().all(|a| !a.starts_with("/bpp:")));
     assert!(args.iter().all(|a| !a.starts_with("/parent-window")));
@@ -90,7 +87,7 @@ fn spec_ties_into_the_argv_contract() {
 #[tokio::test]
 #[ignore = "needs the RDP rig; set RDP_TEST_* to run it"]
 async fn rdp_view_live_against_rig() {
-    use wayterm::rdp::{CertDecision, RdpProcess, RdpProcessEvent, decide};
+    use wayterm::rdp::{RdpProcess, RdpProcessEvent};
     use zeroize::Zeroizing;
 
     let read = |name: &str| std::env::var(name).ok();
@@ -115,17 +112,14 @@ async fn rdp_view_live_against_rig() {
         username: Some(user),
         ..Default::default()
     };
-    // The rig fingerprint must be pinned before spawn (TOFU pass-through).
-    let token = match decide(None, Some(&fingerprint)) {
-        CertDecision::AcceptAndRecord { fingerprint } => {
-            format!("{CERT_ARG_PREFIX}{fingerprint}")
-        }
-        unexpected => panic!("TOFU decision for the rig fingerprint: {unexpected:?}"),
-    };
     let (binary, version) =
         wayterm::rdp::probe_binary().expect("xfreerdp on PATH for the live test");
     println!("live against {binary} {version}");
-    let spec = spec_from_session(&session, Some(token));
+    // The rig fingerprint is pinned before spawn (TOFU pass-through).
+    let spec = RdpSpec {
+        pin: Some(fingerprint),
+        ..spec_from_session(&session)
+    };
     let proc = std::sync::Arc::new(tokio::sync::Mutex::new(RdpProcess::new(
         binary, &spec, None,
     )));

@@ -43,9 +43,7 @@ use zeroize::Zeroizing;
 
 use crate::app::{default_db_path, start_successor};
 use crate::rdp::cert::{PROBE_FINGERPRINT, parse_seen_fingerprint};
-use crate::rdp::{
-    CERT_ARG_PREFIX, CertDecision, RdpProcess, RdpProcessEvent, RdpSpec, cert_arg, decide,
-};
+use crate::rdp::{RdpProcess, RdpProcessEvent, RdpSpec, changed_fingerprint};
 use crate::store::model::SessionConfig;
 use crate::transport::credentials::CredentialManager;
 use crate::transport::types::TransportState;
@@ -289,7 +287,7 @@ fn ask_unknown_cert(
 
 /// Resolve the password, then the certificate, then spawn. Blocks on the
 /// prompts and the probe, so it runs on the blocking pool. `base` is the
-/// session's spec without a certificate token. Once `cancel` fires, nothing
+/// session's spec without a certificate pin. Once `cancel` fires, nothing
 /// more is asked or started.
 fn dial(
     env: &DialEnv,
@@ -327,9 +325,7 @@ fn dial(
         },
     };
     let spec = RdpSpec {
-        cert_arg: cert_arg(&CertDecision::PassStored {
-            fingerprint: pinned.clone(),
-        }),
+        pin: Some(pinned.clone()),
         ..base
     };
     if cancel.is_cancelled() {
@@ -354,7 +350,7 @@ fn first_contact(
 ) -> Result<String, Dial> {
     let (host, port) = (base.host.as_str(), base.port);
     let probe_spec = RdpSpec {
-        cert_arg: Some(format!("{CERT_ARG_PREFIX}{PROBE_FINGERPRINT}")),
+        pin: Some(PROBE_FINGERPRINT.to_string()),
         ..base.clone()
     };
     if cancel.is_cancelled() {
@@ -604,7 +600,7 @@ fn wait_for_xid(
 fn launch_dial(attempt: &Attempt, parent_xid: Option<u32>, embed: Option<Embed>) {
     let store = attempt.page().as_ref().and_then(page_store);
     let creds = credential_manager(attempt.session.id, &attempt.session.name, store.as_deref());
-    let base = spec_from_session(&attempt.session, None);
+    let base = spec_from_session(&attempt.session);
     let (env, cancel) = (DialEnv::new(), attempt.cancel.clone());
     let task = tokio::task::spawn_blocking(move || dial(&env, base, parent_xid, &creds, &cancel));
     let attempt = attempt.clone();
@@ -684,15 +680,12 @@ fn attach(attempt: &Attempt, page: &gtk4::Widget, ready: ReadyDial, embed: Optio
                     // A pre-connect failure may be a certificate change:
                     // xfreerdp enforces the pin and prints the seen
                     // fingerprint on stderr.
-                    let seen = (!connected)
-                        .then(|| parse_seen_fingerprint(&digest))
+                    let changed = (!connected)
+                        .then(|| changed_fingerprint(&pinned, &digest))
                         .flatten();
-                    if let Some(CertDecision::ChangedCert { stored, seen }) =
-                        seen.map(|seen| decide(Some(pinned.as_str()), Some(seen.as_str())))
-                    {
-                        changed_cert(&attempt, &stored, &seen);
-                    } else {
-                        attempt.fail(&page, ended_message(code, signal, &digest));
+                    match changed {
+                        Some(seen) => changed_cert(&attempt, &pinned, &seen),
+                        None => attempt.fail(&page, ended_message(code, signal, &digest)),
                     }
                     return;
                 }
