@@ -143,7 +143,7 @@ fn fire(window: &gtk4::Widget, id: &str) -> bool {
 }
 
 /// Applies one action's current state to whatever is installed.
-trait Binder: fmt::Debug {
+pub(super) trait Binder: fmt::Debug {
     fn bind(&self, action: &Action);
 
     /// Detach whatever [`HotkeyEngine::install`] attached.
@@ -251,8 +251,8 @@ impl HotkeyEngine {
         window: &gtk4::ApplicationWindow,
         hosts: Vec<ContextHost>,
     ) -> Vec<String> {
-        self.install_binder(Rc::new(GtkBinder::new(window, &self.registry, hosts)));
-        self.registry
+        self.install_binder(Rc::new(GtkBinder::new(window, self.registry(), hosts)));
+        self.registry()
             .ordered_actions()
             .into_iter()
             .filter(|action| !window.has_action(&action.id))
@@ -260,7 +260,7 @@ impl HotkeyEngine {
             .collect()
     }
 
-    fn install_binder(&mut self, binder: Rc<dyn Binder>) {
+    pub(super) fn install_binder(&mut self, binder: Rc<dyn Binder>) {
         if let Some(previous) = self.binder.take() {
             previous.uninstall();
         }
