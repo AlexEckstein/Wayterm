@@ -296,9 +296,10 @@ It learns that two ways:
   percent-encoded) makes VTE emit `current-directory-uri-changed`, or the
   Ghostty view call its directory hook (doc 02 §GhosttyBackend); the tab
   hands the URI to a `DirectoryFollower`. The tab connects to the
-  terminal widget directly, to VTE's signals or the Ghostty view's
-  matching hooks, so `TerminalBackend` and `TerminalEvent` are unchanged.
-  The first report pins the host:
+  terminal widget, not the trait: `src/terminal/widget.rs` picks VTE's
+  signals or the Ghostty view's matching hooks, for this and for the input
+  and output that probing waits on, so `TerminalBackend` and
+  `TerminalEvent` are unchanged. The first report pins the host:
   reports naming another host come from a nested `ssh` inside the
   session, whose paths are not on this connection. This is a heuristic:
   if the session's own shell never reports, the first nested host that

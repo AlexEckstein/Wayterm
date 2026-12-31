@@ -14,7 +14,6 @@ use gtk4::prelude::*;
 use tokio::sync::mpsc::{self, Receiver, UnboundedReceiver, UnboundedSender, WeakUnboundedSender};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-use vte4::prelude::*;
 
 use super::views::{set_terminal_area, show_error_view};
 use super::{
@@ -24,9 +23,9 @@ use super::{
 };
 use crate::macros::InputTap;
 use crate::store::model::SessionConfig;
-#[cfg(feature = "backend-ghostty")]
-use crate::terminal::ghostty::view::GhosttyView;
-use crate::terminal::{BackendKind, TerminalBackend, backend_preference, create_terminal_for};
+use crate::terminal::{
+    BackendKind, TerminalBackend, backend_preference, create_terminal_for, widget,
+};
 use crate::transport::connection::SshConnection;
 use crate::transport::factory::create_transport;
 use crate::transport::reconnect::{ConnectFn, ConnectFuture};
@@ -151,18 +150,7 @@ pub(super) async fn finish_connect(
         }
         glib::timeout_future(Duration::from_millis(16)).await;
     }
-    let (rows, cols) = match widget.downcast_ref::<vte4::Terminal>() {
-        Some(vte) => (
-            vte.row_count().max(1) as u32,
-            vte.column_count().max(1) as u32,
-        ),
-        #[cfg(feature = "backend-ghostty")]
-        None => widget
-            .downcast_ref::<GhosttyView>()
-            .map_or((24, 80), GhosttyView::grid),
-        #[cfg(not(feature = "backend-ghostty"))]
-        None => (24, 80),
-    };
+    let (rows, cols) = widget::measured_grid(&widget).unwrap_or((24, 80));
     // The wait yields: a cancel, a retry or a close may have overtaken us.
     if current_gen(page) != generation || notebook.page_num(page).is_none() {
         return;
@@ -550,22 +538,11 @@ pub(super) fn keep_shell_directory(page: &gtk4::Widget, terminal: &gtk4::Widget)
     let shell = Rc::new(ShellDirectory::default());
     let watch = Rc::downgrade(&shell);
     terminal_state(page).shell_directory.replace(shell);
-    if let Some(vte) = terminal.downcast_ref::<vte4::Terminal>() {
-        let watch = watch.clone();
-        vte.connect_current_directory_uri_changed(move |term| {
-            if let (Some(shell), Some(uri)) = (watch.upgrade(), term.current_directory_uri()) {
-                shell.reported(&uri);
-            }
-        });
-    }
-    #[cfg(feature = "backend-ghostty")]
-    if let Some(view) = terminal.downcast_ref::<GhosttyView>() {
-        view.connect_directory(move |uri| {
-            if let Some(shell) = watch.upgrade() {
-                shell.reported(uri);
-            }
-        });
-    }
+    widget::connect_directory(terminal, move |uri| {
+        if let Some(shell) = watch.upgrade() {
+            shell.reported(uri);
+        }
+    });
 }
 
 /// The shell exited on its own: stop the forwards and the sidebar's SFTP

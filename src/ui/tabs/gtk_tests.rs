@@ -23,7 +23,7 @@ use crate::sftp::SftpClient;
 use crate::store::model::{AuthMethod, HostKeyPolicy};
 use crate::terminal::color_scheme::{Brightness, DARK, LIGHT, Rgb};
 use crate::terminal::options::{DefaultColors, SelectionColors, VteBlink, VteCursor, VteOptions};
-use crate::terminal::{TerminalDefaults, create_terminal};
+use crate::terminal::{TerminalDefaults, create_terminal, widget};
 use crate::transport::reconnect::{ConnectFn, ConnectFuture};
 use crate::transport::supervisor::ConnectionSupervisor;
 use crate::transport::types::TransportEvent;
@@ -373,18 +373,18 @@ fn sidebar_follows_the_shell_directory(backend_name: &str) {
 
     // The sidebar probes for a shell that reports nothing: after input, as
     // if typed, and the output that follows it.
-    if let Some(vte) = terminal.downcast_ref::<vte4::Terminal>() {
-        let typed = Rc::new(RefCell::new(Vec::new()));
-        let outputs = Rc::new(Cell::new(0));
-        let (heard, seen) = (typed.clone(), outputs.clone());
-        vte.connect_commit(move |_, text, _| heard.borrow_mut().extend_from_slice(text.as_bytes()));
-        vte.connect_contents_changed(move |_| seen.set(seen.get() + 1));
-        backend.send_input(b"ls\r");
-        backend.write(b"done\r\n");
-        pump();
-        assert_eq!(*typed.borrow(), b"ls\r");
-        assert!(outputs.get() > 0, "output went unheard");
-    }
+    let typed = Rc::new(RefCell::new(Vec::new()));
+    let outputs = Rc::new(Cell::new(0));
+    let (heard, seen) = (typed.clone(), outputs.clone());
+    widget::connect_input(&terminal, move |data| {
+        heard.borrow_mut().extend_from_slice(data)
+    });
+    widget::connect_output(&terminal, move || seen.set(seen.get() + 1));
+    backend.send_input(b"ls\r");
+    backend.write(b"done\r\n");
+    pump();
+    assert_eq!(*typed.borrow(), b"ls\r");
+    assert!(outputs.get() > 0, "output went unheard");
 }
 
 /// A connected tab keeps the directory its shell reports, decoded, through

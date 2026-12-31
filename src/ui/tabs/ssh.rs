@@ -13,7 +13,6 @@ use std::time::Duration;
 use gtk4::glib;
 use gtk4::prelude::*;
 use tokio::sync::mpsc;
-use vte4::prelude::*;
 
 use super::dial::{Dial, save_accepted_keys, spawn_dial};
 use super::terminal::finish_connect;
@@ -24,8 +23,7 @@ use super::{
 };
 use crate::sftp::ShellCwdProbe;
 use crate::store::model::{ForwardRule, SessionConfig};
-#[cfg(feature = "backend-ghostty")]
-use crate::terminal::ghostty::view::GhosttyView;
+use crate::terminal::widget;
 use crate::transport::connection::SshConnection;
 use crate::transport::forward::{ForwardEngine, ForwardEvent};
 use crate::transport::supervisor::ConnectionSupervisor;
@@ -317,9 +315,9 @@ pub(super) fn arm_fake_forwards(page: &gtk4::Widget) {
 /// Keep the page's SFTP sidebar on the shell's working directory (doc 07
 /// §Following the shell): the terminal's OSC 7 reports, and after each
 /// command — Enter, then [`PROBE_QUIET`] without output — a probe. The tab
-/// connects to the widget directly: VTE's signals, or the Ghostty view's
-/// matching hooks. The sidebar is looked up each time, since a redial
-/// replaces it. A local page takes reports from this machine only.
+/// connects to the widget, past the backend trait ([`widget`]). The sidebar
+/// is looked up each time, since a redial replaces it. A local page takes
+/// reports from this machine only.
 pub(super) fn follow_terminal_directory(page: &gtk4::Widget, terminal: &gtk4::Widget) {
     let (for_report, for_command) = (page.downgrade(), page.downgrade());
     let follower = if sidebar_of(page).is_some_and(|sidebar| sidebar.is_local()) {
@@ -341,23 +339,10 @@ pub(super) fn follow_terminal_directory(page: &gtk4::Widget, terminal: &gtk4::Wi
             }
         },
     ));
-    if let Some(vte) = terminal.downcast_ref::<vte4::Terminal>() {
-        let (reports, inputs, outputs) = (shell.clone(), shell.clone(), shell.clone());
-        vte.connect_current_directory_uri_changed(move |term| {
-            if let Some(uri) = term.current_directory_uri() {
-                reports.reported(&uri);
-            }
-        });
-        vte.connect_commit(move |_, text, _| inputs.input(text.as_bytes()));
-        vte.connect_contents_changed(move |_| outputs.output());
-    }
-    #[cfg(feature = "backend-ghostty")]
-    if let Some(view) = terminal.downcast_ref::<GhosttyView>() {
-        let (reports, inputs, outputs) = (shell.clone(), shell.clone(), shell.clone());
-        view.connect_directory(move |uri| reports.reported(uri));
-        view.connect_input(move |data| inputs.input(data));
-        view.connect_output(move || outputs.output());
-    }
+    let (reports, inputs, outputs) = (shell.clone(), shell.clone(), shell.clone());
+    widget::connect_directory(terminal, move |uri| reports.reported(uri));
+    widget::connect_input(terminal, move |data| inputs.input(data));
+    widget::connect_output(terminal, move || outputs.output());
 }
 
 /// One terminal's shell, watched for the sidebar: reports go through a

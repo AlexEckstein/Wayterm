@@ -329,9 +329,10 @@ To add a setting:
 A shell may report its directory at each prompt with OSC 7
 (`file://host/path`, percent-encoded). Every terminal tab, SSH, local or
 serial and on either backend, keeps the last report on its page:
-`finish_connect` (`src/ui/tabs/terminal.rs`) connects to VTE's
+`finish_connect` (`src/ui/tabs/terminal.rs`) connects the widget with
+`widget::connect_directory` (`src/terminal/widget.rs`), which hooks VTE's
 `current-directory-uri-changed` signal or the Ghostty view's
-`connect_directory` hook, so `TerminalBackend` and `TerminalEvent` are
+`connect_directory`, so `TerminalBackend` and `TerminalEvent` are
 unchanged. `SessionTab::shell_directory_for_page` returns it.
 
 - **Decoded.** Both backends pass the raw URI on; the tab keeps the
@@ -432,7 +433,7 @@ says so (§Backend selection).
   and sends the in-band size report to a program that asked for it (mode
   2048). A connect requests its PTY with the grid of the view's first
   allocation (`GhosttyView::grid`), as it reads VTE's row and column
-  counts.
+  counts, both through `widget::measured_grid`.
 - **Cursor.** It takes the shape the terminal asks for: block, underline
   or bar, per DECSCUSR, starting from the configured default (§View
   options). The block swaps its cell's colors. The others are
@@ -663,7 +664,8 @@ says so (§Backend selection).
   in for VTE's `commit`, `contents-changed` and
   `current-directory-uri-changed` signals, which the SFTP sidebar
   follows the shell by (doc 07 §Following the shell); the directory
-  hook also feeds the tab's kept directory (§Reported directory).
+  hook also feeds the tab's kept directory (§Reported directory). The
+  tab reaches either backend's through `src/terminal/widget.rs`.
 - **Color schemes.** `set_color_scheme` looks the name up as VTE does
   (§Color schemes) and makes the palette's foreground, background, cursor
   and 16 ANSI colors libghostty-vt's default colors, with the custom colors

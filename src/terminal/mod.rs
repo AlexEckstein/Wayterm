@@ -10,6 +10,7 @@ pub mod fake;
 pub mod ghostty;
 pub mod options;
 pub mod vte;
+pub mod widget;
 
 pub use backend::{
     TRANSLUCENT_CLASS, TerminalBackend, TerminalEvent, TerminalFeatures, TerminalHandle,

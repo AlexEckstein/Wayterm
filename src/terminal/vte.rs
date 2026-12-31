@@ -132,7 +132,7 @@ fn clear_css_background_when_translucent() {
 pub(super) const MAX_WAITING_EVENTS: usize = 4_096;
 
 /// VTE reports signed cell counts; never emit a zero or negative grid.
-fn grid_from_counts(rows: i64, cols: i64) -> (u32, u32) {
+pub(super) fn grid_from_counts(rows: i64, cols: i64) -> (u32, u32) {
     (
         rows.clamp(1, u32::MAX.into()) as u32,
         cols.clamp(1, u32::MAX.into()) as u32,
