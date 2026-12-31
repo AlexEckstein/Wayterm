@@ -10,7 +10,7 @@ use std::sync::Arc;
 use gtk4::gio;
 use gtk4::prelude::*;
 
-use crate::hotkeys::engine::{ContextHost, focus_owns_keys};
+use crate::hotkeys::dispatch::{ContextHost, focus_owns_keys};
 use crate::hotkeys::{ActionContext, HotkeyEngine};
 use crate::store::SessionStore;
 use crate::transport::connection::SshConnection;
@@ -735,7 +735,7 @@ pub(super) mod gtk_tests {
         let dispatcher = (0..window.observe_controllers().n_items())
             .filter_map(|i| window.observe_controllers().item(i))
             .filter_map(|c| c.downcast::<gtk4::ShortcutController>().ok())
-            .find(|c| c.name().as_deref() == Some(crate::hotkeys::engine::DISPATCHER_NAME))
+            .find(|c| c.name().as_deref() == Some(crate::hotkeys::dispatch::DISPATCHER_NAME))
             .expect("the dispatcher");
         assert_eq!(dispatcher.n_items() as usize, DEFAULT_ACTIONS.len());
         let shortcut_for = |accel: &str| {

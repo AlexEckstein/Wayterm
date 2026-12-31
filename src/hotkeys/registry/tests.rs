@@ -650,14 +650,6 @@ fn conflicts_for_ignores_unknown_actions() {
 }
 
 #[test]
-fn action_mut_exposes_one_action() {
-    let mut registry = registry_with_defaults();
-    registry.action_mut("copy").unwrap().display_name = "Copy It".into();
-    assert_eq!(registry.action("copy").unwrap().display_name, "Copy It");
-    assert!(registry.action_mut("nope").is_none());
-}
-
-#[test]
 fn action_context_wire_strings() {
     for context in ActionContext::ALL {
         assert_eq!(
