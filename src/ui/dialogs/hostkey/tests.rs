@@ -184,8 +184,10 @@ fn host_key_prompt_forwards_the_question_and_facts_and_maps_decision() {
 #[test]
 fn host_key_prompt_never_returns_bare_accept() {
     let _ctx = acquire_default_ctx();
-    // Bare Accept would skip learn_known_hosts_path and re-prompt on every
-    // connect, so the accept path must always be AcceptAndSave.
+    // The verifier refuses a bare Accept to either question: an unknown
+    // host's key is written (`known_hosts::append`) only on AcceptAndSave, and
+    // a changed key is trusted only on AcceptAndSaveSession. A dialog that
+    // answered Accept would refuse the connect the user had just allowed.
     let closure = host_key_prompt_with(|question, _| decision_for(question, Some(true)));
     assert_ne!(
         closure(HostKeyQuestion::Unknown, &facts()),

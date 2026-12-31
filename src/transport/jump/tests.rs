@@ -1,3 +1,5 @@
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
 use super::*;
 use crate::store::model::HostKeyPolicy;
 use crate::transport::credentials::CredentialManager;
@@ -260,4 +262,25 @@ async fn ssh_w_spawn_path_against_a_closed_port() {
         Ok(Err(_)) => {}
         Ok(Ok(_)) => panic!("a closed port must not authenticate"),
     }
+}
+
+/// What a waiting write reads ahead still reaches the reader, ahead of the end.
+#[tokio::test]
+async fn a_write_that_waits_keeps_what_it_reads_and_fails_at_the_end() {
+    let (mut target, from_target) = tokio::io::duplex(64);
+    let (to_target, _unread) = tokio::io::duplex(16);
+    let mut stream = FailOnClose::new(tokio::io::join(from_target, to_target));
+    target.write_all(b"last words").await.unwrap();
+    target.shutdown().await.unwrap();
+
+    // More than the other end takes, and it takes no more.
+    let limit = std::time::Duration::from_secs(5);
+    let written = tokio::time::timeout(limit, stream.write_all(&[0; 64]))
+        .await
+        .expect("the write still waits");
+    assert_eq!(written.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+
+    let mut rest = Vec::new();
+    stream.read_to_end(&mut rest).await.unwrap();
+    assert_eq!(rest, b"last words");
 }

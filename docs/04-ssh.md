@@ -32,7 +32,10 @@ direct-tcpip channels for jump hosts and local forwards. It is a module
 boundary (AGENTS.md). Channels open independently of one another: one the
 server is slow to answer (a forward to a target that drops packets is
 answered only when the server gives up on it) holds up no other use of the
-connection.
+connection. Whoever asked may give up first (a stopped forward, a cancelled
+or timed-out dial), so each open runs in a task of its own, which closes a
+channel the server confirms after that. The task holds the russh handle,
+not the `SshConnection`, and ends when the connection is let go.
 
 `ConnectionSupervisor` (one per window) shares one connection per
 (host, port, username), kept apart by whether its host key was checked,
@@ -103,10 +106,13 @@ the login shell or tmux (§Tmux session persistence), and splits the
 channel: the reader task owns the read half, `write`/`resize` use the write
 half. stderr is shown inline with stdout.
 
-The PTY request asks for a reply, which `connect` does not wait for, so a
-server that never sends one holds nothing up. A refusal (a `no-pty` key,
-say) is noted in the terminal as it arrives, and the session goes on
-without a PTY, as OpenSSH's does.
+The PTY request and the one that starts the shell or tmux each ask for a
+reply, which `connect` does not wait for, so a server that never sends one
+holds nothing up. Replies come in the order of the requests, which is how
+the two are told apart. A refused PTY (a `no-pty` key, say) is noted in
+the terminal as it arrives, and the session goes on without one, as
+OpenSSH's does. Without its shell, or tmux, there is no session: the
+refusal ends the tab with an `Error` that says so, and nothing redials it.
 
 The `sftp` subsystem (doc 07) is asked for before its channel is handed
 out: a refusal is an error at once and closes the channel. A server that
@@ -762,14 +768,19 @@ and run the target's SSH session over that stream.
   both hops, and a changed key accepted on either is saved to that hop's
   session.
 - Depth > 1 and self-jump are connect errors
-  (`transport::jump::check_jump_chain`), also refused in the session
-  dialog.
+  (`transport::jump::check_jump_chain`), and so is a jump host that is not
+  an SSH session. The session dialog refuses all three.
 - The jump hop comes from the supervisor like any connection. The target
   connection is never pooled — the pool key describes a TCP endpoint, not
   a connection backed by a jump channel — and the tab holds only the
   target. The target holds the jump hop's `Arc` for its whole life, so the
   supervisor's monitor releases the bastion only after the last target
   over it is dropped.
+- A jump host that closes the channel ends the target's session, also while
+  the session waits for window to send more. russh tells a waiting writer
+  nothing about a close, and the session's keepalives do not run while it
+  waits, so the stream over the channel watches for the end itself
+  (`transport::jump`).
 - Each hop has its own connect timeout (§Connect timeout).
 - No SFTP task runs over a jumped connection; the sidebar says so instead
   of attaching.

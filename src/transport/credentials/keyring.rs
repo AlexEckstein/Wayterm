@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use zeroize::Zeroizing;
@@ -80,6 +81,9 @@ pub(super) trait KeyringBackend: Send + Sync {
     fn exists(&self, attributes: &Attributes, session_id: &str) -> Result<bool, String>;
     /// The attributes of every matching item; no secret is read.
     fn list(&self, attributes: &Attributes) -> Result<Vec<Attributes>, String>;
+    /// Whether the collection is locked: a search of it may then find
+    /// nothing, without an error.
+    fn is_locked(&self) -> Result<bool, String>;
     /// Unlock the keyring, which may ask the user for its password. `Err`
     /// when they refuse.
     fn unlock(&self) -> Result<(), String>;
@@ -169,6 +173,10 @@ impl KeyringBackend for Oo7Backend {
         })
     }
 
+    fn is_locked(&self) -> Result<bool, String> {
+        Self::run(|keyring| async move { keyring.is_locked().await })
+    }
+
     fn unlock(&self) -> Result<(), String> {
         Self::run(|keyring| async move { keyring.unlock().await })
     }
@@ -241,15 +249,39 @@ pub(super) fn lock_writes() -> MutexGuard<'static, ()> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Why the keyring cannot answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyringTrouble {
+    Unreachable,
+    Locked,
+}
+
+/// One connect's request to unlock the keyring. The keyring sources of the
+/// connect share it, a jump host's among them, so the user is asked at most
+/// once.
+#[derive(Clone, Debug, Default)]
+pub struct UnlockOnce(Arc<AtomicBool>);
+
+impl UnlockOnce {
+    /// Whether this is the first time, which it is for one caller only.
+    fn first(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+}
+
 /// The OS keyring (libsecret schema `com.alex-eckstein.wayterm.Session`,
 /// doc 05) for one saved session. Lookups key on the session id, then fall
 /// back to the session name (items made by other tools), never to an item
 /// stored under another session's id; an unreachable keyring is a miss, so
-/// the prompt source answers.
+/// the prompt source answers, and for a connect ([`Self::unlocking`]) so is
+/// one that stays locked.
+#[derive(Clone)]
 pub struct KeyringSource {
     session_id: String,
     session_name: String,
     backend: Arc<dyn KeyringBackend>,
+    /// Set for a connect, whose lookups unlock a locked keyring.
+    unlock: Option<UnlockOnce>,
 }
 
 impl KeyringSource {
@@ -266,6 +298,50 @@ impl KeyringSource {
             session_id: session_id.to_string(),
             session_name: session_name.to_string(),
             backend,
+            unlock: None,
+        }
+    }
+
+    /// Have a lookup ask the user to unlock a locked keyring, unless `once`
+    /// has asked already. For a connect the user started.
+    pub fn unlocking(mut self, once: UnlockOnce) -> Self {
+        self.unlock = Some(once);
+        self
+    }
+
+    /// Why the keyring cannot answer, for the prompt's wording. Waits for
+    /// the keyring, so not for the UI thread.
+    pub fn trouble(&self) -> Option<KeyringTrouble> {
+        match self.backend.is_locked() {
+            Ok(locked) => locked.then_some(KeyringTrouble::Locked),
+            Err(_) => Some(KeyringTrouble::Unreachable),
+        }
+    }
+
+    /// Whether a lookup should search. A connect's asks the user to unlock a
+    /// locked keyring first, and does not search one that stays locked.
+    fn may_search(&self) -> bool {
+        let Some(once) = &self.unlock else {
+            return true;
+        };
+        // An unreachable one is left to the search, which logs why.
+        if !matches!(self.backend.is_locked(), Ok(true)) {
+            return true;
+        }
+        if !once.first() {
+            return false;
+        }
+        match self.backend.unlock() {
+            Ok(()) => true,
+            Err(reason) => {
+                tracing::warn!(
+                    provider = "keyring",
+                    session = %self.session_id,
+                    error = %reason,
+                    "the keyring stays locked; the next source answers"
+                );
+                false
+            }
         }
     }
 
@@ -393,7 +469,7 @@ impl fmt::Debug for KeyringSource {
 
 impl CredentialSource for KeyringSource {
     fn lookup(&self, session_id: &str, secret_type: &str) -> Option<Zeroizing<Vec<u8>>> {
-        if session_id == LIVE_CONNECT_SESSION_ID {
+        if session_id == LIVE_CONNECT_SESSION_ID || !self.may_search() {
             return None;
         }
         let name = self.name_fallback(session_id).map(KeyedBy::Name);

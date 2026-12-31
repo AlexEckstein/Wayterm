@@ -11,6 +11,7 @@ use russh::client::{self, Handle, Msg};
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
 use russh::{Channel, ChannelId, ChannelMsg, Disconnect};
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::transport::auth::{AuthConfig, AuthOutcome, ChallengeResponder, authenticate_chain};
@@ -49,8 +50,9 @@ pub enum AuthMethod {
 pub struct SshConnection {
     /// Written only to authenticate, which needs it exclusively. Everything
     /// else reads: a channel open waits for the server's answer, and must
-    /// not make the other consumers wait with it.
-    handle: RwLock<Handle<AppClientHandler>>,
+    /// not make the other consumers wait with it. Shared with the task of
+    /// each open.
+    handle: Arc<RwLock<Handle<AppClientHandler>>>,
     host: String,
     port: u16,
     username: String,
@@ -58,6 +60,42 @@ pub struct SshConnection {
     /// `handle` so the session closes before its bastion is let go.
     jump: Option<Arc<SshConnection>>,
     traffic: Arc<Traffic>,
+    /// Cancelled when the connection is let go, which ends the channel opens
+    /// that are still waiting for an answer.
+    released: CancellationToken,
+}
+
+impl Drop for SshConnection {
+    fn drop(&mut self) {
+        self.released.cancel();
+    }
+}
+
+/// What a channel open asks the server for.
+enum Open {
+    Session,
+    DirectTcpip { host: String, port: u16 },
+}
+
+/// A channel on its way to the caller of an open, closed if it never gets
+/// there: one dropped without a close stays open on the server.
+struct Unclaimed(Option<Channel<Msg>>);
+
+impl Unclaimed {
+    fn claim(mut self) -> Option<Channel<Msg>> {
+        self.0.take()
+    }
+}
+
+impl Drop for Unclaimed {
+    fn drop(&mut self) {
+        let channel = self.0.take();
+        if let (Some(channel), Ok(runtime)) = (channel, tokio::runtime::Handle::try_current()) {
+            runtime.spawn(async move {
+                let _ = channel.close().await;
+            });
+        }
+    }
 }
 
 impl SshConnection {
@@ -68,12 +106,13 @@ impl SshConnection {
         username: String,
     ) -> Self {
         Self {
-            handle: RwLock::new(handle),
+            handle: Arc::new(RwLock::new(handle)),
             host,
             port,
             username,
             jump: None,
             traffic: Traffic::new(false),
+            released: CancellationToken::new(),
         }
     }
 
@@ -108,12 +147,7 @@ impl SshConnection {
     /// Shell/exec/PTY channels (`SSHTransport`, the SFTP sidebar's shell
     /// probes).
     pub async fn open_session_channel(&self) -> Result<Channel<Msg>, TransportError> {
-        self.handle
-            .read()
-            .await
-            .channel_open_session()
-            .await
-            .map_err(TransportError::from_russh)
+        self.open(Open::Session).await
     }
 
     /// direct-tcpip channels for local forwards and jump hosts (doc 04
@@ -125,12 +159,45 @@ impl SshConnection {
         host: &str,
         port: u16,
     ) -> Result<Channel<Msg>, TransportError> {
-        self.handle
-            .read()
-            .await
-            .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
-            .await
-            .map_err(TransportError::from_russh)
+        let host = host.to_string();
+        self.open(Open::DirectTcpip { host, port }).await
+    }
+
+    /// Open a channel in a task of its own. A caller may give up while the
+    /// server still has to answer (a stopped forward, a cancelled or timed
+    /// out dial), and russh leaves a channel that is confirmed after that
+    /// open on the server. The task sees the open through and closes such a
+    /// channel. It holds the russh handle but not this connection, and ends
+    /// when the connection is let go.
+    async fn open(&self, request: Open) -> Result<Channel<Msg>, TransportError> {
+        let handle = Arc::clone(&self.handle);
+        let released = self.released.clone();
+        let opening = tokio::spawn(async move {
+            let open = async {
+                let handle = handle.read().await;
+                let opened = match request {
+                    Open::Session => handle.channel_open_session().await,
+                    Open::DirectTcpip { host, port } => {
+                        handle
+                            .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+                            .await
+                    }
+                };
+                opened.map(|channel| Unclaimed(Some(channel)))
+            };
+            released.run_until_cancelled(open).await
+        });
+        // `None` once released, which no caller lives to see: each one holds
+        // the connection.
+        let gone = || TransportError::from_russh(russh::Error::Disconnect);
+        match opening.await {
+            Ok(Some(opened)) => opened
+                .map_err(TransportError::from_russh)?
+                .claim()
+                .ok_or_else(gone),
+            Ok(None) => Err(gone()),
+            Err(failed) => Err(TransportError::ChannelError(failed.to_string())),
+        }
     }
 
     /// A session channel with the `sftp` subsystem requested; the SFTP task

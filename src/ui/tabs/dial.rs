@@ -16,6 +16,7 @@ use super::credentials::credential_manager_with;
 use crate::store::SessionStore;
 use crate::store::model::{HostKeyPolicy, SessionConfig, SessionHostKey};
 use crate::transport::connection::SshConnection;
+use crate::transport::credentials::UnlockOnce;
 use crate::transport::hostkey::{HostKeyVerifier, SessionKeySet};
 use crate::transport::jump;
 use crate::transport::supervisor::{ConnectionSupervisor, HopAuth, Keepalive};
@@ -31,11 +32,14 @@ pub(crate) struct Hop {
     /// joins.
     pub(crate) keys: SessionKeySet,
     credentials: CredentialSettings,
+    /// The dial's one request to unlock the keyring, the same for each hop.
+    unlock: UnlockOnce,
 }
 
 impl Hop {
-    fn new(session: &SessionConfig, store: Option<&SessionStore>) -> Self {
+    fn new(session: &SessionConfig, store: Option<&SessionStore>, unlock: UnlockOnce) -> Self {
         Self {
+            unlock,
             policy: session.host_key_policy.clone().unwrap_or_else(|| {
                 store.map_or(HostKeyPolicy::Strict, SessionStore::host_key_policy)
             }),
@@ -49,8 +53,7 @@ impl Hop {
     /// credential chain, a prompt-backed host-key check under its own
     /// policy — else the global one, or strict when there is no store to
     /// read that from — trusting its own host keys, the challenge dialog,
-    /// and its stored keepalives and compression choice. Asks the keyring
-    /// whether it is there.
+    /// and its stored keepalives and compression choice.
     pub(crate) fn auth(&self) -> HopAuth {
         let session = &self.session;
         let verifier =
@@ -58,7 +61,12 @@ impl Hop {
                 .with_session_keys(self.keys.clone());
         HopAuth {
             method: jump::hop_auth_method(session),
-            creds: credential_manager_with(session.id, &session.name, &self.credentials),
+            creds: credential_manager_with(
+                session.id,
+                &session.name,
+                &self.credentials,
+                &self.unlock,
+            ),
             verifier,
             responder: Some(auth::challenge_responder(
                 session.name.clone(),
@@ -89,15 +97,17 @@ impl Dial {
         session: &SessionConfig,
         store: Option<&SessionStore>,
     ) -> Result<Self, String> {
+        let unlock = UnlockOnce::default();
         let jump = match jump_id(session) {
             None => None,
             Some(id) => {
                 let store = store.ok_or("Jump session lookup unavailable.")?;
-                Some(Hop::new(&resolve_jump_session(store, id)?, Some(store)))
+                let hop = resolve_jump_session(store, id)?;
+                Some(Hop::new(&hop, Some(store), unlock.clone()))
             }
         };
         Ok(Self {
-            target: Hop::new(session, store),
+            target: Hop::new(session, store, unlock),
             jump,
         })
     }
@@ -219,12 +229,20 @@ pub(crate) fn save_accepted_keys(store: Option<&SessionStore>, trusted: &[(i64, 
     }
 }
 
-/// Look one jump host up by id. `Err` names a deleted host; the store's
-/// own `QueryReturnedNoRows` never reaches the UI.
+/// Look one jump host up by id. `Err` names a deleted host, or one that is
+/// not an SSH session; the store's own `QueryReturnedNoRows` never reaches
+/// the UI.
 fn resolve_jump_session(store: &SessionStore, jump_id: i64) -> Result<SessionConfig, String> {
-    store
+    let jump = store
         .get_session(jump_id)
-        .map_err(|_| format!("Jump session no longer exists (id {jump_id})."))
+        .map_err(|_| format!("Jump session no longer exists (id {jump_id})."))?;
+    if !jump.session_type.can_be_jump_host() {
+        return Err(format!(
+            "Jump session “{}” is not an SSH session.",
+            jump.name
+        ));
+    }
+    Ok(jump)
 }
 
 #[cfg(test)]
@@ -264,6 +282,27 @@ mod tests {
             assert_eq!(jump(&session(other, Some(bastion))), None);
         }
         assert!(Dial::new(&jumped, None).is_err(), "nowhere to look it up");
+    }
+
+    /// The session dialog refuses to pick one; a stored row may still name it.
+    #[test]
+    fn a_jump_host_must_be_an_ssh_session() {
+        let store = SessionStore::in_memory().expect("in-memory store");
+        let screen = store
+            .insert_session(&SessionConfig {
+                name: "screen".into(),
+                session_type: SessionType::VNC,
+                ..Default::default()
+            })
+            .expect("insert");
+        let session = SessionConfig {
+            jump_session_id: Some(screen),
+            ..Default::default()
+        };
+        let Err(why) = Dial::new(&session, Some(&store)) else {
+            panic!("dialed through a VNC session");
+        };
+        assert_eq!(why, "Jump session “screen” is not an SSH session.");
     }
 
     #[tokio::test]
