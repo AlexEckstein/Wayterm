@@ -1236,12 +1236,35 @@ fn remmina_rdp_size_and_depth() {
         let s = &sessions[0];
         ((s.rdp_width, s.rdp_height, s.rdp_color_depth), report)
     };
+    // 99 is Remmina's "Automatic", the default of a new install.
     let (kept, report) = import("0", "0", "99");
     assert_eq!(kept, (None, None, None));
-    assert!(has_warning(&report, "colordepth 99"));
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     let (kept, report) = import("1920", "1080", "32");
     assert_eq!(kept, (Some(1920), Some(1080), Some(32)));
     assert!(report.warnings.is_empty());
+    // Its other 32-bit modes are 32.
+    for (depth, want) in [
+        ("16", 16),
+        ("24", 24),
+        ("0", 32),
+        ("63", 32),
+        ("64", 32),
+        ("65", 32),
+        ("66", 32),
+    ] {
+        let (kept, report) = import("0", "0", depth);
+        assert_eq!(kept.2, Some(want), "{depth}");
+        assert!(report.warnings.is_empty(), "{depth}: {:?}", report.warnings);
+    }
+    for depth in ["15", "8", "62", "67", "auto"] {
+        let (kept, report) = import("0", "0", depth);
+        assert_eq!(kept.2, None, "{depth}");
+        assert!(
+            has_warning(&report, &format!("colordepth {depth}")),
+            "{depth}"
+        );
+    }
 }
 
 /// Values are read as GLib writes them into a key file; a backslash that

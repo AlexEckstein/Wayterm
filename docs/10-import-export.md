@@ -131,8 +131,10 @@ any other backslash is kept. `group=` (`/`-nested) is the folder;
 a host is skipped with a warning. Password and passphrase lines are
 never copied: each is a "secret skipped" warning. An RDP profile's
 `resolution_width` and `resolution_height` are taken when above 0, and its
-`colordepth` when it is 16, 24 or 32 (doc 08); any other depth is ignored
-with a warning.
+`colordepth` when it is 16, 24 or 32 (doc 08). Remmina's other kinds of
+32-bit color (`0`, `63` to `66`) are taken as 32, and `99`, its Automatic
+and the default of a new install, sets no depth; any other, 15 and 8 among
+them, is ignored with a warning.
 
 ### MobaXterm
 
