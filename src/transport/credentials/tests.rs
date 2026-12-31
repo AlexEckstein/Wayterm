@@ -321,6 +321,10 @@ impl KeyringBackend for FakeKeyring {
         doomed: &dyn Fn(&Attributes) -> bool,
     ) -> Result<usize, String> {
         self.check_write()?;
+        // A search of a locked collection finds nothing to delete.
+        if self.shut() {
+            return Ok(0);
+        }
         if let Some(reason) = self.undeletable {
             return Err(reason.to_string());
         }
