@@ -263,12 +263,19 @@ impl SftpSidebar {
         self.inner.render();
     }
 
-    /// Take over the files `old` has open in editors, before it detaches:
-    /// the tab let go of its connection, and this sidebar replaces `old`.
-    /// Their copies stay watched, and a version saved while there is no
-    /// session is uploaded once this sidebar attaches.
-    pub fn adopt_open_files(&self, old: &SftpSidebar) {
-        self.inner.adopt_open_files(&old.inner);
+    /// A fresh sidebar to take this one's place when the tab lets go of
+    /// its connection or shell: of the same kind (local or not), as shown
+    /// and following, with this one's opened files taken over before it
+    /// detaches so their copies stay watched, and uploaded once the new
+    /// sidebar attaches (doc 07 §Layout, §Opening files). Leaves `self`
+    /// detached: it no longer browses, even though this borrows it only as
+    /// `&self`.
+    pub fn hand_over(&self) -> SftpSidebar {
+        let next = Self::build(self.inner.local, self.is_shown());
+        next.inner.adopt_open_files(&self.inner);
+        self.detach();
+        next.set_following(self.is_following());
+        next
     }
 
     /// The tab connected: follow its new shell, asking the remote through

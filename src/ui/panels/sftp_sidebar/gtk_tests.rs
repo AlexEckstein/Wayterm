@@ -285,11 +285,11 @@ pub(in crate::ui) fn opened_files_survive_a_reconnect() {
     let (old, mut rx) = editing_sidebar(tmp.path());
     let local = open_notes(&old, &mut rx, b"from the server");
 
-    let next = SftpSidebar::new();
-    next.adopt_open_files(&old);
-    old.detach();
+    let next = old.hand_over();
     drop(old);
     assert!(local.exists(), "the copy went with the old session");
+    assert!(next.is_shown(), "a shown sidebar's replacement is shown");
+    assert!(next.is_following(), "following did not carry over");
 
     std::fs::write(&local, b"saved while disconnected").unwrap();
     spin(|| next.inner.state.borrow().error.is_some());
@@ -911,9 +911,7 @@ fn jumped_placeholder_keeps_only_unsent_copies() {
     old.inner.attached.take();
     std::fs::write(&kept, b"saved with no session").unwrap();
 
-    let next = SftpSidebar::new();
-    next.adopt_open_files(&old);
-    old.detach();
+    let next = old.hand_over();
     drop(old);
     next.show_jump_placeholder();
     settle();
@@ -1036,7 +1034,7 @@ pub(in crate::ui) fn a_copy_that_cannot_be_watched_is_kept() {
     let takes_over = |old: &SftpSidebar| {
         let next = SftpSidebar::new();
         next.inner.open_files.unwatchable.set(true);
-        next.adopt_open_files(old);
+        next.inner.adopt_open_files(&old.inner);
         old.detach();
         assert!(local.exists(), "the copy was removed");
         next

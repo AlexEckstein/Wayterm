@@ -324,7 +324,7 @@ impl SidebarInner {
     }
 
     /// Take over the files `old` has open (see
-    /// [`SftpSidebar::adopt_open_files`](super::SftpSidebar::adopt_open_files)).
+    /// [`SftpSidebar::hand_over`](super::SftpSidebar::hand_over)).
     /// One whose first download had not ended has nothing to keep.
     pub(super) fn adopt_open_files(self: &Rc<Self>, old: &SidebarInner) {
         let mut files = old.open_files.files.take();

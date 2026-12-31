@@ -79,16 +79,7 @@ pub(super) fn release_sidebar(notebook: &gtk4::Notebook, page: &gtk4::Widget) {
     let Some(old) = sidebar_of(page) else {
         return;
     };
-    let sidebar = if old.is_local() {
-        SftpSidebar::local(old.is_shown())
-    } else if old.is_shown() {
-        SftpSidebar::new()
-    } else {
-        SftpSidebar::hidden()
-    };
-    sidebar.adopt_open_files(&old);
-    old.detach();
-    sidebar.set_following(old.is_following());
+    let sidebar = old.hand_over();
     SessionTab::set_sidebar_for_page(page, sidebar);
     side_dock::sidebar_replaced(notebook);
 }
