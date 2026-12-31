@@ -13,8 +13,8 @@ use gtk4::{gio, glib};
 
 use super::transfers::Transfer;
 use super::{
-    EditSync, FileStamp, Reopen, SidebarInner, create_edit_dir, edit_root, file_key, file_name,
-    is_plain_file_name, place_download,
+    EditSync, FileStamp, Landing, Reopen, SidebarInner, create_edit_dir, edit_root, file_key,
+    file_name, is_plain_file_name, land_download,
 };
 use crate::sftp::StartDir;
 
@@ -281,21 +281,16 @@ impl SidebarInner {
             return;
         };
         let file = &mut files[index];
-        let overtaken = !file.sync.is_sent(FileStamp::of(&file.local));
-        let placed = (succeeded && !overtaken)
-            .then(|| place_download(&file.staged, &file.local))
-            .flatten();
-        if placed.is_none() {
-            let _ = std::fs::remove_file(&file.staged);
-        } else {
+        let (landing, changed) =
+            land_download(&mut file.sync, succeeded, &file.staged, &file.local);
+        if landing == Landing::Placed {
             // Saves go where the copy was read from.
             file.remote = from;
         }
-        let changed = file.sync.fetch_ended(placed) || overtaken;
         let name = file_name(&file.remote);
-        let mut failure = (succeeded && !overtaken && placed.is_none())
+        let mut failure = (landing == Landing::Unwritten)
             .then(|| format!("Cannot open '{name}': its copy could not be written"));
-        if file.monitor.is_none() && placed.is_some() {
+        if file.monitor.is_none() && landing == Landing::Placed {
             match self.watch(id, &file.dir) {
                 Ok(monitor) => {
                     file.monitor = Some(monitor);
