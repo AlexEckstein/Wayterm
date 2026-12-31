@@ -734,6 +734,70 @@ pub(in crate::ui) fn a_user_connect_ends_the_reconnect_run() {
     resilience::teardown_tab(tab_id);
 }
 
+/// A connect the user starts ends the tab's reconnect run. When that connect
+/// fails, or is cancelled, closing the tab asks nothing.
+pub(in crate::ui) fn a_failed_or_cancelled_retry_leaves_nothing_to_warn_about() {
+    resilience::install_settings(true, true);
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    // One server turns the sign-in down, the other never answers.
+    let (refusing, _) = runtime.block_on(refusing_server());
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let silent_port = silent.local_addr().expect("its address").port();
+    let notebook = gtk4::Notebook::new();
+    let window = gtk4::ApplicationWindow::builder().build();
+    window.set_child(Some(&notebook));
+    set_data(
+        &window,
+        SUPERVISOR_KEY,
+        Arc::new(ConnectionSupervisor::<SshConnection>::new()),
+    );
+    // A tab whose run waits for its next attempt, the last one having
+    // failed.
+    let between_attempts = |port| {
+        let session = Rc::new(SessionConfig {
+            id: 1,
+            name: "db".into(),
+            session_type: SessionType::SSH,
+            host: Some("127.0.0.1".into()),
+            port: Some(port),
+            username: Some("ops".into()),
+            auth_method: Some(AuthMethod::None),
+            host_key_policy: Some(HostKeyPolicy::Off),
+            ..Default::default()
+        });
+        let page = page_content(&session);
+        notebook.append_page(&page, None::<&gtk4::Widget>);
+        let tab_id = state(&page).tab_id.get();
+        let never: ConnectFn = Arc::new(|| Box::pin(std::future::pending()) as ConnectFuture);
+        resilience::register_connected_tab(tab_id, never);
+        assert!(resilience::activate_reconnect(Some(tab_id), None, None).started());
+        resilience::set_tab_state(tab_id, TransportState::Reconnecting { attempt: 1 });
+        (page, tab_id, session)
+    };
+
+    let (page, tab_id, session) = between_attempts(refusing);
+    // As Retry does.
+    start_connect(&notebook, &page, &session);
+    wait_failed(&page);
+    assert!(
+        !resilience::should_show_close_warning(tab_id, None),
+        "after a failed Retry"
+    );
+    resilience::teardown_tab(tab_id);
+
+    let (page, tab_id, session) = between_attempts(silent_port);
+    start_connect(&notebook, &page, &session);
+    press(&page, "Cancel");
+    assert_eq!(page_state(&page), Some(TransportState::Disconnected));
+    assert!(
+        !resilience::should_show_close_warning(tab_id, None),
+        "after a cancelled Retry"
+    );
+    resilience::teardown_tab(tab_id);
+    window.destroy();
+}
+
 /// A server on loopback that turns every sign-in down, counting the
 /// connections it takes.
 async fn refusing_server() -> (u16, Arc<AtomicUsize>) {

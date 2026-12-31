@@ -173,6 +173,7 @@ mod gtk_tests {
         super::tabs::gtk_tests::a_lost_connection_ends_it_without_auto_reconnect();
         super::tabs::gtk_tests::a_dropped_connection_asks_before_reconnecting();
         super::tabs::gtk_tests::a_user_connect_ends_the_reconnect_run();
+        super::tabs::gtk_tests::a_failed_or_cancelled_retry_leaves_nothing_to_warn_about();
         super::tabs::gtk_tests::a_refused_redial_reaches_its_run_as_a_refusal();
         super::tabs::gtk_tests::a_reconnect_attempt_reads_as_reconnecting();
         super::tabs::gtk_tests::retry_dials_the_session_as_saved_now();

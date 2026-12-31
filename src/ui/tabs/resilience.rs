@@ -259,12 +259,14 @@ pub fn activate_reconnect(
 
 /// The user started a connect on the tab (Retry, `r`): end its reconnect
 /// run, even one waiting out its backoff, so the run's next attempt never
-/// replaces the connection the user made (doc 03 §Reconnect). The tab's
-/// token is untouched.
+/// replaces the connection the user made (doc 03 §Reconnect). The tab reads
+/// as disconnected until that connect is wired, however it ends before then.
+/// The tab's token is untouched.
 pub fn stop_reconnect(tab_id: i64) {
     if let Some((_, run)) = lock(&RUNNING).remove(&tab_id) {
         run.cancel();
     }
+    set_tab_state(tab_id, TransportState::Disconnected);
 }
 
 /// A tab's state channel reported `ConnectionLost` (doc 03 §Lifecycle):

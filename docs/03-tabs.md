@@ -219,6 +219,8 @@ then (§Connect flow).
 - A connect the user starts (Retry, `r`) ends the run, even one waiting
   out its backoff, so the run's next attempt never replaces the
   connection the user made. Only the run stops: the tab's token stays.
+  The tab counts as disconnected until that connect is through, so closing
+  it after one that failed or was cancelled asks nothing.
 - The `reconnect` action starts a run on the current tab (a second press
   while one runs does nothing), which publishes the same states as a run
   a drop started. `disconnect` cancels the tab's token.
