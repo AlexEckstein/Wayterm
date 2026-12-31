@@ -761,7 +761,8 @@ and run the target's SSH session over that stream.
   session.
 - Depth > 1 and self-jump are connect errors
   (`transport::jump::check_jump_chain`), also refused in the session
-  dialog.
+  dialog, as is giving a session that another jumps through a type other
+  than SSH.
 - The jump hop comes from the supervisor like any connection. The target
   connection is never pooled — the pool key describes a TCP endpoint, not
   a connection backed by a jump channel — and the tab holds only the

@@ -20,7 +20,7 @@ use super::{
     backend_picker, collect_folders, collect_peer_sessions, config_from_fields,
     default_tmux_session_name, folder_labels, format_resolution, jump_candidates, jump_error,
     jump_missing_label, jump_picker_model, parse_resolution, resolution_error, resolve_jump,
-    scheme_picker, session_type_from_index, type_index_for,
+    scheme_picker, session_type_from_index, type_index_for, type_save_error,
 };
 
 /// The key path is the shown one for the key method; any other method hides
@@ -1310,6 +1310,50 @@ fn jump_picker_model_lists_candidates_and_flags_stale() {
     );
     assert_eq!(*ids.last().expect("missing id"), Some(77));
     assert_eq!(selected, (labels.len() - 1) as u32);
+}
+
+/// A jump host that has been given another type is still there: the picker
+/// names it rather than calling it missing.
+#[test]
+fn a_jump_host_that_is_no_longer_ssh_is_named() {
+    let peers = [
+        SessionConfig {
+            session_type: SessionType::RDP,
+            ..ssh_peer(1, "gate", None)
+        },
+        ssh_peer(2, "web", Some(1)),
+    ];
+    let (labels, ids, selected) = jump_picker_model(&peers, 2, Some(1));
+    assert_eq!(labels[selected as usize], "gate (not an SSH session)");
+    assert_eq!(ids[selected as usize], Some(1));
+}
+
+/// The sessions behind a jump host need it to stay SSH.
+#[test]
+fn a_jump_host_cannot_take_another_type() {
+    let peers = [
+        ssh_peer(1, "bastion", None),
+        ssh_peer(2, "via-bastion", Some(1)),
+        ssh_peer(3, "other", None),
+    ];
+    let reason = type_save_error(&peers, &peers[0], &SessionType::Serial).expect("refused");
+    assert!(reason.contains("“via-bastion”"), "{reason}");
+    assert!(
+        reason.contains("only SSH sessions can be jump hosts"),
+        "{reason}"
+    );
+    assert_eq!(type_save_error(&peers, &peers[0], &SessionType::SSH), None);
+    assert_eq!(
+        type_save_error(&peers, &peers[2], &SessionType::Serial),
+        None
+    );
+
+    // One that already has another type breaks nothing by keeping it.
+    let serial = SessionConfig {
+        session_type: SessionType::Serial,
+        ..peers[0].clone()
+    };
+    assert_eq!(type_save_error(&peers, &serial, &SessionType::Serial), None);
 }
 
 #[test]

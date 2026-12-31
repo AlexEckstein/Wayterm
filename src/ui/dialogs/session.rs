@@ -185,6 +185,7 @@ impl TmuxNameFollow {
 struct Widgets {
     name: gtk4::Entry,
     session_type: gtk4::DropDown,
+    type_message: gtk4::Label,
     folder: gtk4::DropDown,
     host: gtk4::Entry,
     port: gtk4::SpinButton,
@@ -263,26 +264,31 @@ impl Widgets {
     }
 
     /// Show why OK cannot save `fields`, if saving would lose something from
-    /// the selected type's group; `false` when it can.
+    /// the selected type's group or cut off the sessions that jump through
+    /// this one; `false` when it can.
     fn refuses(&self, fields: &DialogFields, peers: &[SessionConfig]) -> bool {
         // What an earlier OK said may no longer hold. The jump host's
         // message follows the dropdown.
+        self.type_message.set_visible(false);
         self.forward_error.set_text("");
         self.resolution_message.set_visible(false);
-        let refusal = match session_type_from_index(fields.type_index) {
-            SessionType::SSH => self
-                .forward_rules
-                .rules()
-                .err()
-                .map(|message| (&self.forward_error, message))
-                .or_else(|| {
-                    jump_save_error(peers, fields.base.id, fields.jump_session_id)
-                        .map(|message| (&self.jump_message, message))
-                }),
-            SessionType::RDP => resolution_error(&fields.rdp_resolution)
-                .map(|message| (&self.resolution_message, message)),
-            _ => None,
-        };
+        let session_type = session_type_from_index(fields.type_index);
+        let refusal = type_save_error(peers, &fields.base, &session_type)
+            .map(|message| (&self.type_message, message))
+            .or_else(|| match session_type {
+                SessionType::SSH => self
+                    .forward_rules
+                    .rules()
+                    .err()
+                    .map(|message| (&self.forward_error, message))
+                    .or_else(|| {
+                        jump_save_error(peers, fields.base.id, fields.jump_session_id)
+                            .map(|message| (&self.jump_message, message))
+                    }),
+                SessionType::RDP => resolution_error(&fields.rdp_resolution)
+                    .map(|message| (&self.resolution_message, message)),
+                _ => None,
+            });
         if let Some((label, message)) = &refusal {
             label.set_text(message);
             label.set_visible(true);
@@ -419,9 +425,10 @@ impl SessionDialog {
     }
 
     /// Run modally; `None` on cancel. OK only closes on success: an
-    /// invalid forward draft or resolution, or an SSH jump host that cannot
-    /// be one, keeps the dialog open with the error inline. A deleted jump
-    /// host resolves to none through [`resolve_jump`] on save.
+    /// invalid forward draft or resolution, an SSH jump host that cannot be
+    /// one, or another type for a session others jump through keeps the
+    /// dialog open with the error inline. A deleted jump host resolves to
+    /// none through [`resolve_jump`] on save.
     ///
     /// OK saves through `save`; when that fails the dialog stays open on the
     /// reason. It then hands the keyring change, if there is one, to
@@ -539,6 +546,9 @@ impl SessionDialog {
         let mut form = FormGrid::new(12);
         let name = form.entry("Name:", "");
         let session_type = form.dropdown("Type:", &TYPE_LABELS);
+        let type_message = error_label();
+        type_message.set_visible(false);
+        form.span(&type_message);
         let folder_names: Vec<String> = std::iter::once("None (root)".to_string())
             .chain(folder_labels(folders))
             .collect();
@@ -700,6 +710,7 @@ impl SessionDialog {
         let widgets = Widgets {
             name,
             session_type,
+            type_message,
             folder,
             host,
             port,
@@ -983,6 +994,40 @@ pub(in crate::ui) mod gtk_tests {
         assert!(stayed, "saved as {saved:?}");
         let jumps: Vec<_> = saved.iter().map(|c| c.jump_session_id).collect();
         assert_eq!(jumps, [None], "only once None (direct) is picked");
+    }
+
+    /// A session that another jumps through stays SSH: OK waits, or the one
+    /// behind it could not connect any more.
+    pub(in crate::ui) fn ok_keeps_a_jump_host_ssh() {
+        let ssh = |id, name: &str, jump| SessionConfig {
+            id,
+            name: name.into(),
+            jump_session_id: jump,
+            ..Default::default()
+        };
+        let peers = [ssh(1, "bastion", None), ssh(2, "web", Some(1))];
+        let parent = gtk4::Window::new();
+        let dialog = SessionDialog::edit(&parent, &peers[0], &[], &peers);
+        let ((stayed, told), saved) = drive(
+            dialog,
+            |config| Ok(config.id),
+            |w, window| {
+                w.session_type.set_selected(TYPE_INDEX_SERIAL);
+                click_ok(window);
+                let stayed = window.is_visible();
+                let message = &w.type_message;
+                let told = message.is_visible() && message.text().contains("“web”");
+                if stayed {
+                    w.session_type.set_selected(TYPE_INDEX_SSH);
+                    click_ok(window);
+                }
+                (stayed, told)
+            },
+        );
+        assert!(stayed, "saved as {saved:?}");
+        assert!(told, "the refusal names the session behind it");
+        let types: Vec<_> = saved.iter().map(|c| c.session_type.clone()).collect();
+        assert_eq!(types, [SessionType::SSH]);
     }
 
     /// A resolution that cannot be read keeps the dialog open: saving would

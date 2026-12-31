@@ -242,15 +242,37 @@ pub fn jump_error(peers: &[SessionConfig], self_id: i64, desired: Option<i64>) -
             peer.name
         ));
     }
-    if let Some(via) = peers.iter().find(|s| {
-        s.id != self_id && s.session_type == SessionType::SSH && s.jump_session_id == Some(self_id)
-    }) {
+    if let Some(via) = jumping_through(peers, self_id) {
         return Some(format!(
             "“{}” jumps through this session — depth > 1 is not supported.",
             via.name
         ));
     }
     None
+}
+
+/// An SSH session that jumps through session `id`.
+fn jumping_through(peers: &[SessionConfig], id: i64) -> Option<&SessionConfig> {
+    peers
+        .iter()
+        .find(|s| s.id != id && s.session_type == SessionType::SSH && s.jump_session_id == Some(id))
+}
+
+/// Why OK must not save `base` with the type `session_type`: another session
+/// jumps through it, which only an SSH session can be used for.
+pub fn type_save_error(
+    peers: &[SessionConfig],
+    base: &SessionConfig,
+    session_type: &SessionType,
+) -> Option<String> {
+    if !base.session_type.can_be_jump_host() || session_type.can_be_jump_host() {
+        return None;
+    }
+    let via = jumping_through(peers, base.id)?;
+    Some(format!(
+        "“{}” jumps through this session — only SSH sessions can be jump hosts.",
+        via.name
+    ))
 }
 
 /// Why OK must not save the choice: `desired` is a session that exists but
@@ -274,8 +296,9 @@ pub fn resolve_jump(peers: &[SessionConfig], self_id: i64, desired: Option<i64>)
 
 /// The picker model: entry labels, the id each entry stores (`None` for
 /// direct), and the selected position for the edited row's `current` id. A
-/// stale `current` appends the missing entry so the dialog shows it rather
-/// than failing.
+/// stale `current` gets an entry of its own, so the dialog shows what it is
+/// rather than failing: the name of a session that is not SSH any more, or
+/// else that the host is missing.
 pub fn jump_picker_model(
     peers: &[SessionConfig],
     self_id: i64,
@@ -291,7 +314,13 @@ pub fn jump_picker_model(
         None => 0,
         Some(id) => ids.iter().position(|entry| *entry == Some(id)).map_or_else(
             || {
-                labels.push(jump_missing_label(id));
+                let other_type = peers
+                    .iter()
+                    .find(|s| s.id == id && !s.session_type.can_be_jump_host());
+                labels.push(other_type.map_or_else(
+                    || jump_missing_label(id),
+                    |peer| format!("{} (not an SSH session)", peer.name),
+                ));
                 ids.push(Some(id));
                 (labels.len() - 1) as u32
             },

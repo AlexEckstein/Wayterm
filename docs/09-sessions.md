@@ -258,8 +258,10 @@ and is display-free; the GTK part only gathers `DialogFields`.
 - OK validates and saves; errors (an unparsable forward rule, a bad
   resolution, a jump chain) show inline and keep the dialog open. That
   includes a stored jump host that can no longer be one (it has a jump
-  host of its own now, or is not SSH any more): OK waits for another, or
-  for none. A deleted jump host is cleared on save. What a hidden group
+  host of its own now, or is not SSH any more, which the picker says beside
+  its name): OK waits for another, or for none. A deleted jump host is
+  cleared on save. An SSH session that another jumps through cannot take
+  another type: OK names a session behind it. What a hidden group
   holds is neither checked nor stored. When the save itself fails, the
   dialog stays open with the reason, and nothing is written to the keyring.
 - The fields scroll, with OK, Cancel and a save or keyring error kept in
