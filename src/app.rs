@@ -169,9 +169,18 @@ fn install_tokio_runtime() {
 
 /// `$XDG_DATA_HOME/wayterm` (default `~/.local/share/wayterm`).
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
+    data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+}
+
+/// [`data_dir`] from the two variables. An empty or relative
+/// `XDG_DATA_HOME` counts as unset, as the XDG Base Directory Specification
+/// says: it would put the sessions under whatever directory Wayterm was
+/// started in.
+fn data_dir_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> PathBuf {
+    xdg_data_home
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| home.map(|home| PathBuf::from(home).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("wayterm")
 }
@@ -295,48 +304,53 @@ mod tests {
         }
     }
 
+    /// An exiting instance leaves two traces, its end of the hand-over and
+    /// its name on the bus, which the bus may drop before or after the other.
     #[test]
     fn a_relaunched_instance_waits_for_the_one_before_it() {
         let Some(bus) = PrivateBus::start() else {
             return;
         };
-        let (old, new) = (bus.connect(), bus.connect());
-        old.call_sync(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-            "RequestName",
-            Some(&(APP_ID, 4u32).to_variant()),
-            None,
-            gio::DBusCallFlags::NONE,
-            -1,
-            gio::Cancellable::NONE,
-        )
-        .expect("the old instance's name");
-        let (mut old_end, new_end) = UnixStream::pair().unwrap();
-        let successor = thread::spawn(move || wait_for_predecessor(&new_end, Some(&new), APP_ID));
+        for channel_closes_first in [true, false] {
+            let (old, new) = (bus.connect(), bus.connect());
+            old.call_sync(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "RequestName",
+                Some(&(APP_ID, 4u32).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                -1,
+                gio::Cancellable::NONE,
+            )
+            .expect("the old instance's name");
+            let (mut old_end, new_end) = UnixStream::pair().unwrap();
+            let successor =
+                thread::spawn(move || wait_for_predecessor(&new_end, Some(&new), APP_ID));
 
-        let mut said = [0; 6];
-        old_end
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        old_end.read_exact(&mut said).expect("a word from it");
-        assert_eq!(&said, b"ready\n");
-        thread::sleep(Duration::from_millis(300));
-        assert!(
-            !successor.is_finished(),
-            "went ahead beside the running instance"
-        );
-        // Its end of the hand-over closes as it exits; the bus may only
-        // drop the name afterwards.
-        drop(old_end);
-        thread::sleep(Duration::from_millis(300));
-        assert!(
-            !successor.is_finished(),
-            "went ahead while the name was still taken"
-        );
-        old.close_sync(gio::Cancellable::NONE).unwrap();
-        successor.join().unwrap().expect("the hand-over");
+            let mut said = [0; 6];
+            old_end
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            old_end.read_exact(&mut said).expect("a word from it");
+            assert_eq!(&said, b"ready\n");
+            let still_waiting = |why: &str| {
+                thread::sleep(Duration::from_millis(300));
+                assert!(!successor.is_finished(), "{why}");
+            };
+            still_waiting("went ahead beside the running instance");
+            if channel_closes_first {
+                drop(old_end);
+                still_waiting("went ahead while the name was still taken");
+                old.close_sync(gio::Cancellable::NONE).unwrap();
+            } else {
+                old.close_sync(gio::Cancellable::NONE).unwrap();
+                still_waiting("went ahead while the old process was still there");
+                drop(old_end);
+            }
+            successor.join().unwrap().expect("the hand-over");
+        }
     }
 
     #[test]
@@ -361,6 +375,23 @@ mod tests {
         assert!(take_relaunched(&mut args));
         assert_eq!(args, ["wayterm"]);
         assert!(!take_relaunched(&mut args));
+    }
+
+    #[test]
+    fn an_empty_or_relative_xdg_data_home_counts_as_unset() {
+        let dir = |xdg: Option<&str>, home: Option<&str>| {
+            data_dir_from(xdg.map(Into::into), home.map(Into::into))
+        };
+        let home = Some("/home/u");
+        assert_eq!(dir(Some("/data"), home), Path::new("/data/wayterm"));
+        for unset in [None, Some(""), Some("share"), Some("./share")] {
+            assert_eq!(
+                dir(unset, home),
+                Path::new("/home/u/.local/share/wayterm"),
+                "{unset:?}"
+            );
+        }
+        assert_eq!(dir(Some(""), None), Path::new("./wayterm"));
     }
 
     #[test]

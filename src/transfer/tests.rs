@@ -575,6 +575,171 @@ fn ssh_config_include_glob_skips_dot_files() {
     }
 }
 
+/// A backslash escapes a quote, another backslash and, outside quotes, a
+/// space, as ssh reads them; before anything else it stays.
+#[test]
+fn ssh_config_backslash_escapes() {
+    let text = r#"
+Host space
+  IdentityFile /k/my\ key
+Host quoted-space
+  IdentityFile "/k/q\ x"
+Host quotes
+  IdentityFile /k/a\"b\'c
+Host doubled
+  IdentityFile /k/a\\\\b
+Host single
+  User CORP\alice
+Host trailing
+  User odd\\
+  Port 2200
+"#;
+    let (_, sessions, _) = ssh(text, None);
+    let key = |name| find(&sessions, name).key_path.as_deref();
+    assert_eq!(key("space"), Some("/k/my key"));
+    assert_eq!(key("quoted-space"), Some(r"/k/q\ x"));
+    assert_eq!(key("quotes"), Some(r#"/k/a"b'c"#));
+    assert_eq!(key("doubled"), Some(r"/k/a\\b"));
+    let user = |name| find(&sessions, name).username.as_deref();
+    assert_eq!(user("single"), Some(r"CORP\alice"));
+    assert_eq!(user("trailing"), Some(r"odd\"));
+    assert_eq!(find(&sessions, "trailing").port, Some(2200));
+}
+
+/// In the file name of an `Include`, `[…]` is a set as in glob(7), with
+/// ranges and `!`; as for ssh, `^` in one stands for itself.
+#[test]
+fn ssh_config_include_glob_sets() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    fs::create_dir(base.join("conf.d")).unwrap();
+    for (file, host) in [
+        ("1a", "one"),
+        ("9b", "nine"),
+        ("ab", "a"),
+        ("bb", "b"),
+        ("cb", "c"),
+        ("^b", "caret"),
+        ("[x", "bracket"),
+        (".ab", "hidden"),
+    ] {
+        fs::write(base.join("conf.d").join(file), format!("Host {host}\n")).unwrap();
+    }
+    let cases: [(&str, &[&str]); 8] = [
+        ("[0-9]*", &["one", "nine"]),
+        ("[ab]b", &["a", "b"]),
+        ("[a-b]b", &["a", "b"]),
+        ("[!a]b", &["nine", "b", "c", "caret"]),
+        ("[^a]b", &["caret", "a"]),
+        ("[[]x", &["bracket"]),
+        ("[x", &["bracket"]),
+        ("[.]ab", &[]),
+    ];
+    for (pattern, hosts) in cases {
+        let (_, sessions, _) = ssh(&format!("Include conf.d/{pattern}\n"), Some(base));
+        let mut names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        let mut hosts = hosts.to_vec();
+        names.sort_unstable();
+        hosts.sort_unstable();
+        assert_eq!(names, hosts, "{pattern}");
+    }
+}
+
+/// ssh refuses port 0, so it is no port to import.
+#[test]
+fn ssh_config_port_zero_is_not_a_port() {
+    let (_, sessions, report) = ssh("Host zero\n  Port 0\n", None);
+    assert_eq!(find(&sessions, "zero").port, None);
+    assert!(
+        has_warning(&report, "zero: Port \"0\" is not a port number"),
+        "{:?}",
+        report.warnings
+    );
+}
+
+/// ssh expands `%` tokens and `${…}` variables in a `User`; an import keeps
+/// them as written and says so.
+#[test]
+fn ssh_config_user_with_a_token_is_warned_about() {
+    let text = "\
+Host token
+  User %u
+Host variable
+  User ${USER}
+Host *.lab
+  User %r
+Host plain
+  User ada
+";
+    let (_, sessions, report) = ssh(text, None);
+    let warned: Vec<_> = report.of_kind(WarningKind::Other).collect();
+    assert_eq!(warned.len(), 3, "{warned:?}");
+    for (name, user) in [("token", "%u"), ("variable", "${USER}"), ("*.lab", "%r")] {
+        assert_eq!(find(&sessions, name).username.as_deref(), Some(user));
+        let warning = format!("{name}: User \"{user}\" holds a token or variable");
+        assert!(has_warning(&report, &warning), "{warned:?}");
+    }
+}
+
+/// ssh tries every `IdentityFile` that applies; an import keeps one, and a
+/// host's own comes before a wildcard's, wherever they are in the file.
+#[test]
+fn ssh_config_a_hosts_own_identity_file_wins() {
+    let text = "\
+Host *
+  IdentityFile /keys/any
+Host web
+  IdentityFile /keys/web
+  IdentityFile /keys/web-second
+Host db mail
+  User x
+Host db
+  IdentityFile /keys/db
+";
+    let (_, sessions, _) = ssh(text, None);
+    let key = |name| find(&sessions, name).key_path.as_deref();
+    assert_eq!(key("web"), Some("/keys/web"));
+    assert_eq!(key("db"), Some("/keys/db"));
+    assert_eq!(key("mail"), Some("/keys/any"), "it has no key of its own");
+}
+
+/// A `*` in an `Include` is a wildcard also where the file's name holds one.
+#[test]
+fn ssh_config_include_glob_takes_a_file_named_with_a_star() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    fs::create_dir(base.join("conf.d")).unwrap();
+    fs::write(base.join("conf.d/*s.conf"), "Host star\n").unwrap();
+    fs::write(base.join("conf.d/a.conf"), "Host plain\n").unwrap();
+    for pattern in ["*", "*.conf"] {
+        let (_, sessions, _) = ssh(&format!("Include conf.d/{pattern}\n"), Some(base));
+        let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["star", "plain"], "{pattern}");
+    }
+}
+
+/// Only a directory an `Include` names itself can be a pattern: the folder
+/// of the chosen file is a name, whatever it holds.
+#[test]
+fn ssh_config_include_glob_below_a_folder_with_brackets() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("backup[1]");
+    fs::create_dir_all(base.join("conf.d")).unwrap();
+    fs::write(base.join("conf.d/web"), "Host web\n").unwrap();
+
+    let (_, sessions, report) = ssh("Include conf.d/*\n", Some(&base));
+    assert_eq!(sessions.len(), 1, "{:?}", report.warnings);
+    assert_eq!(sessions[0].name, "web");
+
+    let (_, sessions, report) = ssh("Include conf.[d]/*\n", Some(&base));
+    assert!(sessions.is_empty());
+    assert!(
+        has_warning(&report, "wildcards in directory names are not supported"),
+        "{:?}",
+        report.warnings
+    );
+}
+
 #[test]
 fn ssh_config_include_inside_host_applies_to_that_host() {
     let dir = tempfile::tempdir().unwrap();
@@ -874,6 +1039,33 @@ fn snapshot(store: &SessionStore) -> Vec<Row> {
     walk(store, None, "", &mut out);
     out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     out
+}
+
+/// An export is a backup: it fails as a whole rather than leave a row out.
+#[test]
+fn json_export_fails_on_a_row_it_cannot_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wayterm.db");
+    let store = SessionStore::open(&path).unwrap();
+    let folder = store.insert_folder("prod", None).unwrap();
+    let web = SessionConfig {
+        name: "web".to_string(),
+        folder_id: Some(folder),
+        ..Default::default()
+    };
+    let web = store.insert_session(&web).unwrap();
+    let damage = |sql: &str| {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(sql, []).unwrap();
+    };
+
+    damage("UPDATE sessions SET type = 'floppy'");
+    assert!(export_json(&store).is_err());
+
+    store.delete_session(web).unwrap();
+    export_json(&store).unwrap();
+    damage("UPDATE folders SET sort_order = 'last'");
+    assert!(export_json(&store).is_err());
 }
 
 #[test]
@@ -1236,12 +1428,35 @@ fn remmina_rdp_size_and_depth() {
         let s = &sessions[0];
         ((s.rdp_width, s.rdp_height, s.rdp_color_depth), report)
     };
+    // 99 is Remmina's "Automatic", the default of a new install.
     let (kept, report) = import("0", "0", "99");
     assert_eq!(kept, (None, None, None));
-    assert!(has_warning(&report, "colordepth 99"));
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     let (kept, report) = import("1920", "1080", "32");
     assert_eq!(kept, (Some(1920), Some(1080), Some(32)));
     assert!(report.warnings.is_empty());
+    // Its other 32-bit modes are 32.
+    for (depth, want) in [
+        ("16", 16),
+        ("24", 24),
+        ("0", 32),
+        ("63", 32),
+        ("64", 32),
+        ("65", 32),
+        ("66", 32),
+    ] {
+        let (kept, report) = import("0", "0", depth);
+        assert_eq!(kept.2, Some(want), "{depth}");
+        assert!(report.warnings.is_empty(), "{depth}: {:?}", report.warnings);
+    }
+    for depth in ["15", "8", "62", "67", "auto"] {
+        let (kept, report) = import("0", "0", depth);
+        assert_eq!(kept.2, None, "{depth}");
+        assert!(
+            has_warning(&report, &format!("colordepth {depth}")),
+            "{depth}"
+        );
+    }
 }
 
 /// Values are read as GLib writes them into a key file; a backslash that
@@ -1410,12 +1625,15 @@ fn asbru_login_by_auth_type() {
 fn asbru_nested_too_deeply_is_a_parse_error() {
     let chain = "- ".repeat(200_000) + "x\n";
     let steps: String = (0..5_000).map(|i| " ".repeat(i) + "a:\n").collect();
+    // One level too many, only when the alias counts what it names.
+    let aliased = format!("a: &a\n {}x\nb: [*a]\n", "? ".repeat(asbru::MAX_DEPTH - 1));
     for text in [
         chain.clone(),
         "? ".repeat(200_000) + "x\n",
         format!("\u{feff}{chain}"),
         format!("a:\r {chain}"),
-        " ".repeat(asbru::MAX_INDENT + 1) + "a: b\n",
+        "- ".repeat(asbru::MAX_DEPTH + 1) + "x\n",
+        aliased,
         steps,
     ] {
         assert!(matches!(
@@ -1427,22 +1645,58 @@ fn asbru_nested_too_deeply_is_a_parse_error() {
 
 #[test]
 fn asbru_deepest_accepted_nesting_still_loads() {
-    // Two levels for each column (a mapping and its sequence), then flow
-    // collections as far as the YAML reader lets them go, two levels each.
-    let mut text: String = (0..asbru::MAX_INDENT)
+    // Flow collections as far as the YAML reader lets them go, two levels
+    // each, inside block ones: a mapping and its sequence for each column.
+    const FLOW: usize = 255;
+    let columns = (asbru::MAX_DEPTH - 2 * FLOW) / 2;
+    let mut mixed: String = (0..columns)
         .map(|i| format!("{pad}a:\n{pad}-\n", pad = " ".repeat(i)))
         .collect();
-    text += &" ".repeat(asbru::MAX_INDENT);
-    text += &("[a: ".repeat(255) + "x" + &"]".repeat(255) + "\n");
-    // A line with nothing on it may be as long as it likes.
-    text += &(" ".repeat(1_000) + "\n");
+    mixed += &" ".repeat(columns);
+    mixed += &("[a: ".repeat(FLOW) + "x" + &"]".repeat(FLOW) + "\n");
+    // Mappings as each other's keys, the reader's costliest shape, anchored
+    // and named again.
+    let keys = format!("a: &a\n {}x\nb: *a\n", "? ".repeat(asbru::MAX_DEPTH - 1));
     // The app reads the file on its main thread, which has 8 MiB of stack.
     std::thread::Builder::new()
         .stack_size(8 << 20)
-        .spawn(move || assert!(parse_source(ImportSource::Asbru, &text, None).is_ok()))
+        .spawn(move || {
+            for text in [mixed, keys] {
+                assert!(parse_source(ImportSource::Asbru, &text, None).is_ok());
+            }
+        })
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// An alias nests as deeply as what it names, so a short file can nest
+/// further than the YAML reader's stack goes: here each entry holds the one
+/// before it, in a key.
+#[test]
+fn asbru_nesting_through_aliases_is_a_parse_error() {
+    let mut text = String::from("a0: &a0 x\n");
+    for i in 1..=80 {
+        let (open, close) = ("[".repeat(200), "]".repeat(200));
+        text += &format!("a{i}: &a{i} {{? {open}*a{}{close} : 1}}\n", i - 1);
+    }
+    // The app reads the file on its main thread, which has 8 MiB of stack.
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || {
+            assert!(matches!(
+                parse_source(ImportSource::Asbru, &text, None),
+                Err(ImportError::Parse(_))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    // An alias of something shallow is read as ever.
+    let text = "a: &a {name: web, method: SSH, ip: h}\nb: *a\n";
+    let (_, sessions, _) = parse_source(ImportSource::Asbru, text, None).unwrap();
+    assert_eq!(sessions.len(), 2);
 }
 
 #[test]

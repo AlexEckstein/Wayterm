@@ -96,30 +96,39 @@ source, though only the JSON reader sets more than a key path:
   takes them only from the `Host` lines that name its pattern;
 - `Match` blocks and options outside any `Host` are skipped and counted
   in the report;
-- like OpenSSH, the first value obtained for an alias wins;
+- like OpenSSH, the first value obtained for an alias wins, except for
+  `IdentityFile`: `ssh` tries every one that applies and a session keeps
+  one, so it is the first from a block whose `Host` line names the alias
+  itself, and the first of all only where no such block has one;
 - without `HostName` an alias is its own host, and without `User` it gets
   the local user name, both as `ssh` would take them; a template gets
   neither;
 - `Include` is followed where it appears: relative paths resolve against
-  the chosen file's directory (else `~/.ssh`), `~/` is expanded, globs
-  match files (a dot file only if the pattern starts with a dot), at most
-  5 levels deep and cycle-safe; non-regular files are skipped with a
-  warning; an included file's `Host` lines count only where the block
-  holding the `Include` applies, and an alias `ssh` would never apply its
-  own block to is a warning;
+  the chosen file's directory (else `~/.ssh`), `~/` is expanded, a file
+  name may be a glob(7) pattern (`*`, `?` and `[…]`, a set taking ranges
+  and `!`, with `^` standing for itself as for `ssh`) that matches files (a
+  dot file only if the pattern starts with a dot) while a directory name may
+  not, at most 5 levels deep and cycle-safe; non-regular files are skipped
+  with a warning; an included file's `Host` lines count only where the
+  block holding the `Include` applies, and an alias `ssh` would never apply
+  its own block to is a warning;
 - mapped: `HostName` (`%h` and `%%` expanded; a value with any other
-  token is a warning and kept as written), `Port`, `User`, `IdentityFile`
-  (the key path, and with it the key method unless the path holds a `%`
-  token or a `${…}` variable, §Limitations; `none` ignored),
+  token is a warning and kept as written), `Port`, `User` (one with a `%`
+  token or a `${…}` variable is a warning and kept as written),
+  `IdentityFile` (the key path, and with it the key method unless the path
+  holds such a token or variable, §Limitations; `none` ignored),
   `IdentitiesOnly` (`yes` or `true`: the key method), `ServerAliveInterval`
   (the stored keepalive interval, written as a time such as `90` or `1m30s`;
   `none` sets nothing), `Compression yes` (doc 04 §Compression) and
   `ProxyJump` (the jump host, resolved to another imported alias; ignored
   after a `ProxyCommand`, which is not imported, as `ssh` ignores it). A
   `Port`, `IdentitiesOnly`, `ServerAliveInterval` or `Compression` value
-  that cannot be read is a warning. Key files are never read;
-- `#` starts a comment at the start of a word, not inside one. A line
-  ending in `\` is joined with the next, which `ssh` itself does not do,
+  that cannot be read, port 0 among them, is a warning. Key files are never
+  read;
+- `#` starts a comment at the start of a word, not inside one. A backslash
+  before a quote, another backslash or, outside quotes, a space stands for
+  that character; before anything else it stays. A line ending in an odd
+  number of `\` is joined with the next, which `ssh` itself does not do,
   unless it ends in a comment.
 
 ### Remmina
@@ -131,8 +140,10 @@ any other backslash is kept. `group=` (`/`-nested) is the folder;
 a host is skipped with a warning. Password and passphrase lines are
 never copied: each is a "secret skipped" warning. An RDP profile's
 `resolution_width` and `resolution_height` are taken when above 0, and its
-`colordepth` when it is 16, 24 or 32 (doc 08); any other depth is ignored
-with a warning.
+`colordepth` when it is 16, 24 or 32 (doc 08). Remmina's other kinds of
+32-bit color (`0`, `63` to `66`) are taken as 32, and `99`, its Automatic
+and the default of a new install, sets no depth; any other, 15 and 8 among
+them, is ignored with a warning.
 
 ### MobaXterm
 
@@ -140,9 +151,10 @@ A `.ini` / `.mxtsessions` export. It comes from Windows, so a file that is
 not UTF-8 is read as Windows-1252. Every `[Bookmarks…]` section is one
 folder, its `SubRep=` path (`\`-separated) the nesting; each other line is
 a bookmark, `name=#type#field%field%…#…`. A name may start with `#` or `;`:
-in these sections a line with `=#` is a bookmark, not a comment. Fields 1–3
-of an SSH, RDP or VNC bookmark are host, port and user; nothing else is
-mapped. `[Passwords]` and `[Credentials]` are never read.
+in these sections a line with `=#` is a bookmark, not a comment. It may also
+hold `=`: the name ends at the first `=#`. Fields 1–3 of an SSH, RDP or VNC
+bookmark are host, port and user; nothing else is mapped. `[Passwords]` and
+`[Credentials]` are never read.
 
 ### Asbru-CM
 
@@ -153,10 +165,10 @@ passphrase is never copied, apart from `passphrase user`, which holds a
 user name: a `publickey` entry takes it as the login, and `user` when it is
 empty.
 
-A file with a line indented more than 128 columns, the `- `, `? ` and `: `
-before its content included, is a parse error. The YAML reader calls itself
-for every level of nesting, and the check keeps that bounded before it
-starts.
+Lists and mappings may nest 1024 levels deep, an alias counting with the
+levels of what it names, and a file that nests further is a parse error. The
+YAML reader calls itself for every level, so the depth is read off its
+parser's events, which come one at a time, before the reader starts.
 
 ## JSON export
 
@@ -198,16 +210,16 @@ The JSON import is also how fields the session dialog does not edit
   merges.
 - MobaXterm and Remmina field semantics are checked against hand-written
   fixtures only, not real exports.
-- `IdentityFile`'s `%` tokens and `${…}` variables are not expanded: the
-  path is stored as written and cannot be loaded, so it brings no key
-  method. `IdentitiesOnly yes` still sets one, and that session cannot
-  authenticate.
+- `%` tokens and `${…}` variables in `IdentityFile` and `User` are not
+  expanded; the value is stored as written. Such a path cannot be loaded,
+  so it brings no key method (`IdentitiesOnly yes` still sets one, and that
+  session cannot authenticate), and such a user name cannot sign in.
 - Options before the first `Host` and in `Match` blocks are not applied,
   so where `ssh` would take a value from one of them, a later one is
   imported instead.
 - `ssh` tries every `IdentityFile` that applies to a host; an import keeps
-  only the first, so a wildcard block placed above a host's own block gives
-  that host the wildcard's key.
+  one (§ssh config), so a server that takes only another of them refuses
+  the session.
 - A document's `host_keys` are trusted as imported: whoever wrote it
   vouches for those keys, as for the host names. The warning counts them
   but does not show their fingerprints.
@@ -222,6 +234,3 @@ The JSON import is also how fields the session dialog does not edit
   separately) are not part of the session export.
 - An export needs a directory it can create files in, even to replace a
   file that is itself writable.
-- The Asbru depth check counts the columns of every line, those inside a
-  multi-line value included, so such a value indented past 128 columns
-  refuses the whole file.

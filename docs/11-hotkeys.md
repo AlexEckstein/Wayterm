@@ -78,6 +78,8 @@ then asks "*Ctrl+Shift+T* is already bound to 'New Tab'. Override?");
 overriding takes the chord and unbinds and disables the loser. Reset to
 default is a rebind to the compiled-in key and passes the same check: a
 default another action took meanwhile is taken back only by overriding.
+Enabling a disabled action is refused while another action holds its
+chord; disabling is never refused.
 
 ## Default actions
 
@@ -229,9 +231,10 @@ to the *current* binding, oldest first:
 - Keys load canonical, so a row that spells a default chord differently is
   that default again.
 
-Saving writes one `is_default = 0` row per rebound or disabled action
-(replacing any earlier row inside a `BEGIN IMMEDIATE` transaction) and
-deletes the row of every action back at its default.
+Saving writes one `is_default = 0` row per rebound or disabled action,
+replacing any earlier one, and deletes the row of every action back at its
+default, all in one `BEGIN IMMEDIATE` transaction: if a write fails, the
+stored layout stays as it was.
 
 The compiled-in table is the only source of defaults: the store holds no
 row for an action at its default.

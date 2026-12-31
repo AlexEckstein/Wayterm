@@ -157,15 +157,21 @@ pub fn parse(text: &str) -> Parsed {
             let size = |key: &str| get(key).and_then(|v| v.parse().ok()).filter(|&n| n > 0);
             session.rdp_width = size("resolution_width");
             session.rdp_height = size("resolution_height");
-            if let Some(value) = get("colordepth") {
-                session.rdp_color_depth = value
-                    .parse()
-                    .ok()
-                    .filter(|depth| RDP_COLOR_DEPTHS.contains(depth));
-                if session.rdp_color_depth.is_none() {
-                    report.warn(format!(
-                        "{name}: colordepth {value} has no Wayterm equivalent, ignored"
-                    ));
+            match get("colordepth") {
+                // "Automatic", the default of a new install: no depth is set.
+                None | Some("99") => {}
+                // Remmina's other kinds of 32-bit color.
+                Some("0" | "63" | "64" | "65" | "66") => session.rdp_color_depth = Some(32),
+                Some(value) => {
+                    session.rdp_color_depth = value
+                        .parse()
+                        .ok()
+                        .filter(|depth| RDP_COLOR_DEPTHS.contains(depth));
+                    if session.rdp_color_depth.is_none() {
+                        report.warn(format!(
+                            "{name}: colordepth {value} has no Wayterm equivalent, ignored"
+                        ));
+                    }
                 }
             }
         }

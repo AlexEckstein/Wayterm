@@ -178,12 +178,7 @@ impl ActionRegistry {
                 reason: unparsable_reason(new_key),
             });
         }
-        let mut conflicts: Vec<String> = self
-            .conflicts_for(id, new_key)
-            .into_iter()
-            .map(|a| a.id.clone())
-            .collect();
-        conflicts.sort();
+        let conflicts = self.conflicting_ids(id, new_key);
         if !conflicts.is_empty() && policy == ConflictPolicy::Reject {
             return Err(RebindError::Conflict {
                 key: new_key.to_string(),
@@ -214,10 +209,33 @@ impl ActionRegistry {
         self.rebind_checked(id, &default_key, policy)
     }
 
-    /// Enable or disable without touching the binding.
+    /// Enable or disable without touching the binding. Enabling is refused
+    /// while another action holds the chord.
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), RebindError> {
+        if enabled {
+            let action = self.get_mut(id)?;
+            let (key, context) = (action.current_key.clone(), action.context);
+            let conflicts = self.conflicting_ids(id, &key);
+            if !conflicts.is_empty() {
+                return Err(RebindError::Conflict {
+                    key,
+                    context,
+                    conflicts,
+                });
+            }
+        }
         self.get_mut(id)?.enabled = enabled;
         Ok(())
+    }
+
+    fn conflicting_ids(&self, id: &str, key: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .conflicts_for(id, key)
+            .into_iter()
+            .map(|a| a.id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Apply a stored binding as-is (doc 11 §Persistence).

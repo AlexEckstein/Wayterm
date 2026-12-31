@@ -13,7 +13,8 @@ Code: `src/store/` (`db.rs` the store, `model.rs` the row types),
 ## Database
 
 One SQLite database, `$XDG_DATA_HOME/wayterm/wayterm.sqlite3` (default
-`~/.local/share/wayterm/`), through `rusqlite`. It holds folders,
+`~/.local/share/wayterm/`; an empty or relative `XDG_DATA_HOME` counts as
+unset), through `rusqlite`. It holds folders,
 sessions, hotkey overrides (doc 11 §Persistence), settings (doc 13),
 macros (doc 12), RDP certificate trust (doc 08 §Certificates) and the
 open-tab list (doc 03 §Restoring tabs). The UI shares one `SessionStore`
@@ -199,10 +200,12 @@ sessions — each with its icon.
   and deleting), off the UI thread: the window does not wait for a keyring
   that waits to be unlocked.
 - **Failures:** a folder change, a move, a clone or a delete that the store
-  refuses shows an alert; the session dialog shows its own (below). A level
-  whose folders or sessions cannot be read is listed without them, the rest
-  as usual. An alert also says why an editor cannot open: what it needs
-  cannot be read, a session's jump host included.
+  refuses shows an alert; the session dialog shows its own (below). A folder
+  or session that cannot be read is logged with its id and left out of the
+  tree, a folder with all it holds; the rest is listed as usual, and the
+  jump host picker offers every session that can be read, in whatever
+  folder. An alert also says why an editor cannot open: what it needs cannot
+  be read, a session's jump host included.
 - The session-tree shortcuts (`edit_session`, `duplicate_session`,
   `delete_session`, `connect_session`) act on the selected row (doc 11
   §Handlers).
@@ -253,10 +256,13 @@ and is display-free; the GTK part only gathers `DialogFields`.
   back unchanged. Both columns store as picked whatever the type, like the
   tmux ones.
 - OK validates and saves; errors (an unparsable forward rule, a bad
-  resolution, a jump chain) show inline and keep the dialog open. That
+  resolution, a jump chain) show inline, scrolled into view, and keep the
+  dialog open. That
   includes a stored jump host that can no longer be one (it has a jump
-  host of its own now, or is not SSH any more): OK waits for another, or
-  for none. A deleted jump host is cleared on save. What a hidden group
+  host of its own now, or is not SSH any more, which the picker says beside
+  its name): OK waits for another, or for none. A deleted jump host is
+  cleared on save. An SSH session that another jumps through cannot take
+  another type: OK names a session behind it. What a hidden group
   holds is neither checked nor stored. When the save itself fails, the
   dialog stays open with the reason, and nothing is written to the keyring.
 - The fields scroll, with OK, Cancel and a save or keyring error kept in
@@ -314,10 +320,11 @@ and a reset to the default.
   is, so a later change to a table's columns needs its own step for
   databases created before it.
 - `sort_order` is never edited: siblings sort by name.
-- One unreadable session row hides the other sessions of its folder, and one
-  at the root hides every session outside a folder; an unreadable folder row
-  likewise hides its sibling folders and all they hold. The store reads a
-  level's rows all or none. The tree logs it and shows no notice.
+- A folder or session that cannot be read is missing from the tree with no
+  notice there, only in the log. One such folder also keeps the session
+  dialog from opening, as a session of a folder it did not offer would be
+  saved to the root; one such row of either kind fails the JSON export as a
+  whole, so that no backup is silently incomplete.
 - The dialog edits none of `font_family`, `font_size`,
   `opacity`, `ssh_options` beyond its `compression`, `host_key_policy`,
   `host_keys`, `vnc_options` or `vnc_color_depth`; imports and JSON

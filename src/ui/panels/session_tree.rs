@@ -37,22 +37,23 @@ pub struct SessionRow {
 }
 
 /// The whole tree depth-first: at each level folders first, then sessions,
-/// each by `sort_order` then name. A level whose folders or sessions cannot
-/// be read is listed without them, as the store reads them all or none; the
-/// error is returned only when that leaves nothing to list.
+/// each by `sort_order` then name. A folder or session that cannot be read is
+/// left out, a folder with all it holds; the error is returned only when that
+/// leaves nothing to list.
 pub fn collect_rows(store: &SessionStore) -> rusqlite::Result<Vec<SessionRow>> {
-    /// What a listing of folder `parent` gave; nothing, with the error noted
-    /// in `failed`, if it cannot be read.
+    /// What a listing of folder `parent` gave, with the first error met
+    /// noted in `failed`.
     fn readable<T>(
-        listing: rusqlite::Result<Vec<T>>,
+        listing: rusqlite::Result<(Vec<T>, Option<rusqlite::Error>)>,
         parent: Option<i64>,
         failed: &mut Option<rusqlite::Error>,
     ) -> Vec<T> {
-        listing.unwrap_or_else(|err| {
+        let (rows, error) = listing.unwrap_or_else(|err| {
             tracing::warn!(folder = ?parent, error = %err, "failed to load part of a folder");
-            failed.get_or_insert(err);
-            Vec::new()
-        })
+            (Vec::new(), Some(err))
+        });
+        *failed = failed.take().or(error);
+        rows
     }
     fn walk(
         store: &SessionStore,
@@ -60,7 +61,7 @@ pub fn collect_rows(store: &SessionStore) -> rusqlite::Result<Vec<SessionRow>> {
         rows: &mut Vec<SessionRow>,
         failed: &mut Option<rusqlite::Error>,
     ) {
-        for folder in readable(store.list_folders(parent), parent, failed) {
+        for folder in readable(store.list_readable_folders(parent), parent, failed) {
             let id = folder.id;
             rows.push(SessionRow {
                 id,
@@ -72,7 +73,7 @@ pub fn collect_rows(store: &SessionStore) -> rusqlite::Result<Vec<SessionRow>> {
             });
             walk(store, Some(id), rows, failed);
         }
-        for session in readable(store.list_sessions(parent), parent, failed) {
+        for session in readable(store.list_readable_sessions(parent), parent, failed) {
             rows.push(SessionRow {
                 id: session.id,
                 is_folder: false,
@@ -769,9 +770,9 @@ fn folder_name(typed: &str) -> Option<&str> {
     Some(typed.trim()).filter(|name| !name.is_empty())
 }
 
-/// Add the jump host of `config` to `peers` if a level that cannot be read
-/// left it out: the session dialog takes a jump host it is not given for a
-/// deleted one, which saving clears. Fails if the host cannot be read either.
+/// Add the jump host of `config` to `peers` if the listing left it out: the
+/// session dialog takes a jump host it is not given for a deleted one, which
+/// saving clears. Fails if the host cannot be read.
 fn keep_jump_host(
     store: &SessionStore,
     config: &SessionConfig,

@@ -391,23 +391,26 @@ impl HotkeyEngine {
     }
 
     /// Persist one row per deviating action and delete the rows of actions
-    /// back at their default. Returns the number of rows written.
+    /// back at their default, in one transaction: when a write fails, the
+    /// stored layout stays as it was. Returns the number of rows written.
     pub fn save_to_db(&self, store: &SessionStore) -> Result<usize, rusqlite::Error> {
-        let mut written = 0;
-        for action in self.registry.ordered_actions() {
-            if action.is_default && action.enabled {
-                store.delete_custom_hotkey(&action.id)?;
-            } else {
-                store.save_custom_hotkey(
-                    &action.id,
-                    &action.current_key,
-                    action.context.as_str(),
-                    action.enabled,
-                )?;
-                written += 1;
+        store.atomically(|| {
+            let mut written = 0;
+            for action in self.registry.ordered_actions() {
+                if action.is_default && action.enabled {
+                    store.delete_custom_hotkey(&action.id)?;
+                } else {
+                    store.replace_custom_hotkey(
+                        &action.id,
+                        &action.current_key,
+                        action.context.as_str(),
+                        action.enabled,
+                    )?;
+                    written += 1;
+                }
             }
-        }
-        Ok(written)
+            Ok(written)
+        })
     }
 
     /// The deviating bindings as a shareable JSON layout.

@@ -218,12 +218,12 @@ impl<'a> SessionPassword<'a> {
             };
             match self.note(result) {
                 Sent::Accepted => return true,
-                Sent::Partial => {
-                    self.key_note = "";
-                    return false;
-                }
-                Sent::Rejected if !self.offers(MethodKind::PublicKey) => return false,
+                Sent::Partial => self.key_note = "",
                 Sent::Rejected => {}
+            }
+            // A server that wants a second key lists publickey again.
+            if !self.offers(MethodKind::PublicKey) {
+                return false;
             }
         }
         false

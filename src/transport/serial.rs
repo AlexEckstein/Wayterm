@@ -25,7 +25,8 @@ const READ_TIMEOUT: Duration = Duration::from_millis(100);
 const WRITE_STALL_LIMIT: Duration = Duration::from_secs(5);
 /// How long a write the port cannot take waits before it tries again.
 const WRITE_RETRY: Duration = Duration::from_millis(10);
-/// How long `disconnect` waits for the reader to notice its cancel token.
+/// How long a release of the port waits for the reader to notice its cancel
+/// token.
 const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The port settings of one session, mapped from the stored values (doc 09
@@ -163,6 +164,18 @@ impl SerialTransport {
         err
     }
 
+    /// Stop the reader and a write still under way, and let go of the port,
+    /// which holds the device locked.
+    async fn release(&mut self) {
+        self.cancel_token.cancel();
+        // Blocking tasks cannot be aborted; the reader exits within one
+        // READ_TIMEOUT, and joining it closes its port handle.
+        if let Some(task) = self.reader_task.take() {
+            let _ = tokio::time::timeout(READER_JOIN_TIMEOUT, task).await;
+        }
+        self.port = None;
+    }
+
     fn open(settings: &PortSettings) -> Result<TTYPort, TransportError> {
         let failed =
             |e: String| TransportError::ConnectionFailed(format!("{}: {e}", settings.device));
@@ -291,6 +304,8 @@ impl Transport for SerialTransport {
         if self.state() == TransportState::Connected {
             return Err(TransportError::ChannelError("already connected".into()));
         }
+        // A connection that was lost still holds the device.
+        self.release().await;
         self.state.set(TransportState::Connecting);
 
         let settings = match &self.settings {
@@ -334,13 +349,7 @@ impl Transport for SerialTransport {
     }
 
     async fn disconnect(&mut self) -> Result<(), TransportError> {
-        self.cancel_token.cancel();
-        // Blocking tasks cannot be aborted; the reader exits within one
-        // READ_TIMEOUT, and joining it closes its port handle.
-        if let Some(task) = self.reader_task.take() {
-            let _ = tokio::time::timeout(READER_JOIN_TIMEOUT, task).await;
-        }
-        self.port = None;
+        self.release().await;
         self.state.set(TransportState::Disconnected);
         Ok(())
     }

@@ -3155,6 +3155,7 @@ dependencies = [
  "russh",
  "russh-sftp",
  "saphyr",
+ "saphyr-parser",
  "serde",
  "serde_json",
  "serialport",

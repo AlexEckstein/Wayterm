@@ -483,9 +483,9 @@ cancelled.
 
 A server's texts are cleaned before they reach GTK
 (`Challenge::from_server`, `src/transport/auth/challenge.rs`): control
-characters and the bidirectional embedding, override and isolate characters
-are removed, though line breaks stay in instructions and prompts, because
-servers send menus and notices that way. A name longer than 100 characters,
+characters and the bidirectional marks, embeddings, overrides and isolates
+(Unicode's Bidi_Control) are removed, though line breaks stay in
+instructions and prompts, because servers send menus and notices that way. A name longer than 100 characters,
 or instructions or a prompt longer than 1000, lose their middle. A round
 with more than 16 prompts fails the method without a dialog. All of it is
 shown as plain text, never as markup.
@@ -502,8 +502,9 @@ Then:
    key files (§Keys and agents). At most 3 offers are made, an RSA key's
    second hash (§RSA signatures) counting as one, and none once the
    server stops listing `publickey`, so that the password and its retry
-   still fit in sshd's `MaxAuthTries` (6). Encrypted key files are skipped,
-   since unlocking one is a prompt too.
+   still fit in sshd's `MaxAuthTries` (6). A server that wants two keys
+   lists it again after the first, and so gets the next one. Encrypted key
+   files are skipped, since unlocking one is a prompt too.
 3. **The prompt**, only when no key was accepted and the server takes a
    password. Cancelling it cancels the connect.
 
@@ -771,7 +772,8 @@ and run the target's SSH session over that stream.
   session.
 - Depth > 1 and self-jump are connect errors
   (`transport::jump::check_jump_chain`), and so is a jump host that is not
-  an SSH session. The session dialog refuses all three.
+  an SSH session. The session dialog refuses all three, and also refuses to
+  give a session that another jumps through a type other than SSH.
 - The jump hop comes from the supervisor like any connection. The target
   connection is never pooled — the pool key describes a TCP endpoint, not
   a connection backed by a jump channel — and the tab holds only the
@@ -910,7 +912,7 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   files are tried: `~/.ssh/config` `IdentityFile` entries are not read at
   connect time.
 - A password session that has a saved password offers no key, so a server
-  that wants a key **and** a password refuses it.
+  that wants a key **and** a password, or two keys, refuses it.
 - An `agent` or `key` session signs in with keys alone, so a server that
   wants a password or a code as well refuses it.
 - After a rejected password, a server's own prompt replaces Wayterm's

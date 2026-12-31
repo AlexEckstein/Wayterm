@@ -213,6 +213,46 @@ fn an_unreadable_folder_does_not_empty_the_tree() {
     assert!(collect_rows(&store).is_err());
 }
 
+#[test]
+fn an_unreadable_row_hides_nothing_beside_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wayterm.db");
+    let store = SessionStore::open(&path).unwrap();
+    let work = store.insert_folder("Work", None).unwrap();
+    let broken = store.insert_folder("broken", None).unwrap();
+    let session = |name: &str, folder_id| {
+        let config = SessionConfig {
+            name: name.to_string(),
+            folder_id,
+            ..Default::default()
+        };
+        store.insert_session(&config).unwrap()
+    };
+    session("web", Some(work));
+    let in_work = session("damaged", Some(work));
+    session("inside", Some(broken));
+    session("home", None);
+    let at_root = session("damaged too", None);
+    make_unreadable(&path, in_work);
+    make_unreadable(&path, at_root);
+    make_folder_unreadable(&path, broken);
+
+    // The tree cannot show a folder it cannot read, or what is in it.
+    let names: Vec<String> = collect_rows(&store)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    assert_eq!(names, ["Work", "web", "home"]);
+
+    // A jump host needs only its own row.
+    let peers: Vec<String> = collect_peer_sessions(&store)
+        .into_iter()
+        .map(|peer| peer.name)
+        .collect();
+    assert_eq!(peers, ["web", "inside", "home"]);
+}
+
 /// Put text where the store expects a number in folder `id`.
 pub(super) fn make_folder_unreadable(path: &std::path::Path, id: i64) {
     rusqlite::Connection::open(path)
@@ -242,11 +282,16 @@ fn a_jump_host_beside_an_unreadable_row_is_still_offered() {
     let web = session("web", None, Some(bastion));
     make_unreadable(&path, bad);
 
+    let ids = |peers: &[SessionConfig]| peers.iter().map(|peer| peer.id).collect::<Vec<_>>();
     let mut peers = collect_peer_sessions(&store);
-    assert!(peers.is_empty(), "{peers:?}");
+    assert_eq!(ids(&peers), [bastion]);
     keep_jump_host(&store, &web, &mut peers).unwrap();
-    let ids: Vec<i64> = peers.iter().map(|peer| peer.id).collect();
-    assert_eq!(ids, [bastion]);
+    assert_eq!(ids(&peers), [bastion]);
+
+    // A listing that failed as a whole leaves the jump host to be fetched.
+    let mut peers = Vec::new();
+    keep_jump_host(&store, &web, &mut peers).unwrap();
+    assert_eq!(ids(&peers), [bastion]);
 
     make_unreadable(&path, bastion);
     assert!(keep_jump_host(&store, &web, &mut Vec::new()).is_err());

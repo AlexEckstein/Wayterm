@@ -75,6 +75,8 @@ is off).
   every 100 ms to check its cancel token (a serial line never sends EOF).
   A read error — device unplugged, permission revoked — is
   `ConnectionLost`, so the reconnect policy applies (doc 03 §Reconnect).
+  The lost connection's port stays held, so `connect` on the same transport
+  lets go of it first, as `disconnect` does.
 - **Writes** held off by flow control are retried, and fail once the port
   has taken no byte for 5 s. The limit is on that stall, not on the whole
   write: a paste down a slow line takes as long as it takes. (The port is

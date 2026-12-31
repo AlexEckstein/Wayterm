@@ -60,6 +60,8 @@ mod gtk_tests {
         super::dialogs::session::gtk_tests::tmux_group_entry_follows_name_until_user_edits();
         super::dialogs::session::gtk_tests::jump_picker_and_forward_editor();
         super::dialogs::session::gtk_tests::ok_waits_for_a_usable_jump_host();
+        super::dialogs::session::gtk_tests::ok_keeps_a_jump_host_ssh();
+        super::dialogs::session::gtk_tests::a_refusal_scrolls_into_view();
         super::dialogs::session::gtk_tests::ok_waits_for_a_readable_resolution();
         super::dialogs::session::gtk_tests::hidden_forward_rows_do_not_hold_ok();
         super::dialogs::session::gtk_tests::a_failed_save_keeps_the_dialog_open();

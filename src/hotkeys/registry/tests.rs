@@ -421,6 +421,32 @@ fn a_disabled_action_holds_no_chord() {
 }
 
 #[test]
+fn enabling_an_action_whose_chord_was_taken_is_refused() {
+    let mut registry = registry_with_defaults();
+    registry.set_enabled("copy", false).unwrap();
+    registry
+        .rebind_checked("paste", "Ctrl+Shift+C", ConflictPolicy::Reject)
+        .unwrap();
+
+    assert_eq!(
+        registry.set_enabled("copy", true),
+        Err(RebindError::Conflict {
+            key: "Ctrl+Shift+C".to_string(),
+            context: ActionContext::Terminal,
+            conflicts: vec!["paste".to_string()],
+        })
+    );
+    assert!(!registry.action("copy").unwrap().enabled);
+    // Disabling is never refused, whoever holds the chord.
+    registry.set_enabled("copy", false).unwrap();
+
+    // Once the chord is free again, enabling takes it back.
+    registry.set_enabled("paste", false).unwrap();
+    registry.set_enabled("copy", true).unwrap();
+    assert!(registry.action("copy").unwrap().is_bound());
+}
+
+#[test]
 fn an_unbound_action_holds_no_chord() {
     let mut registry = registry_with_defaults();
     registry
