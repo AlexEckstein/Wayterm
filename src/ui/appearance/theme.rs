@@ -207,6 +207,8 @@ fn watch_portal() {
         );
         THEME.with(|state| state.borrow_mut().portal_watch = Some(subscription));
 
+        // Both methods answer one variant; any other reply is an error.
+        let reply_type = <(glib::Variant,)>::static_variant_type();
         let read = |method| {
             bus.call_future(
                 Some(PORTAL),
@@ -214,7 +216,7 @@ fn watch_portal() {
                 PORTAL_SETTINGS,
                 method,
                 Some(&(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY).to_variant()),
-                None,
+                Some(&reply_type),
                 gio::DBusCallFlags::NONE,
                 PORTAL_TIMEOUT_MS,
             )
@@ -225,7 +227,7 @@ fn watch_portal() {
             Err(_) => read("Read").await,
         };
         match reply {
-            Ok(reply) => set_desktop_preference(portal_preference(&reply.child_value(0))),
+            Ok(reply) => set_desktop_preference(reply_preference(&reply)),
             Err(err) => tracing::info!(
                 error = %err,
                 "desktop portal unavailable; following the GTK theme settings"
@@ -240,6 +242,12 @@ fn changed_preference(parameters: &glib::Variant) -> Option<Option<Brightness>> 
     let (namespace, key, value) = parameters.get::<(String, String, glib::Variant)>()?;
     (namespace == APPEARANCE_NAMESPACE && key == COLOR_SCHEME_KEY)
         .then(|| portal_preference(&value))
+}
+
+/// The preference in a reply to `ReadOne` or `Read`.
+fn reply_preference(reply: &glib::Variant) -> Option<Brightness> {
+    let (value,) = reply.get::<(glib::Variant,)>()?;
+    portal_preference(&value)
 }
 
 /// The portal's `color-scheme` out of however many variants carry it
@@ -326,6 +334,17 @@ mod tests {
         );
         assert_eq!(portal_preference(&wrap(0u32.to_variant())), None);
         assert_eq!(portal_preference(&"dark".to_variant()), None);
+    }
+
+    /// A reply that holds no value states no preference.
+    #[test]
+    fn a_portal_reply_without_a_value_states_no_preference() {
+        // `ReadOne` answers `(v)`; `Read` puts another `v` inside that one.
+        let read_one = (1u32.to_variant(),).to_variant();
+        let read = (glib::Variant::from_variant(&2u32.to_variant()),).to_variant();
+        assert_eq!(reply_preference(&read_one), Some(Brightness::Dark));
+        assert_eq!(reply_preference(&read), Some(Brightness::Light));
+        assert_eq!(reply_preference(&().to_variant()), None);
     }
 
     /// Only the appearance namespace's `color-scheme` key changes the
