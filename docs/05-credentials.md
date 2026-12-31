@@ -14,7 +14,7 @@ the chain), `src/transport/credentials/keyring.rs` (the keyring),
 (the Settings page) and `credentials/saved.rs` under it (the table),
 `src/ui/dialogs/session/secret.rs` (save and forget on OK),
 `src/ui/dialogs/key_setup/passphrase.rs` (the key setup's passphrases),
-`src/ui/panels/session_tree.rs` (delete with the session).
+`src/transport/credentials/forget.rs` (delete with the session).
 
 ## Credential chain
 
@@ -93,7 +93,8 @@ connect asks whether it is locked before it searches, and if it is, unlocks
 it: the keyring shows its own prompt. A connect asks once, for its jump host
 and itself together. A refused or dismissed unlock is a miss. Of the
 lookups, only a connect's unlock: the session dialog's saved marks and the
-key setup's passphrase lookups do not ask.
+key setup's passphrase lookups do not ask. Deleting a session unlocks it
+too (§Saving and deleting).
 
 ### Bitwarden
 
@@ -155,8 +156,8 @@ current name, the secret's type, and **Change** and **Forget**:
 - **Who uses it.** An item with no session id reads "Used by every session
   with this name". One whose session does not exist reads "No matching
   session in Wayterm": its session was deleted while the keyring could not
-  be reached, or Wayterm was quit before a locked one removed it, or it
-  belongs to another machine that shares the keyring.
+  be reached or stayed locked, or Wayterm was quit before a locked one
+  removed it, or it belongs to another machine that shares the keyring.
 - **Listed when in view.** The keyring is read each time the page comes
   into view and after each change, on tokio's blocking pool. Listing never
   asks to unlock it.
@@ -210,8 +211,10 @@ keyring without going through Wayterm. A Flatpak has no sudo to ask.
   included, so a save in the dialog and a correction from a running connect
   cannot undo each other.
 - **Delete with the session.** Deleting a session deletes its keyring
-  entries for every secret type. A keyring failure is logged and never
-  blocks the delete.
+  entries for every secret type. A locked keyring is unlocked first, asking
+  once; if that is refused, the entries stay in it, a warning says so, and
+  Settings lists them (§Saved credentials). A keyring failure is logged and
+  never blocks the delete.
 - **Clone.** A cloned session gets a new id, so the original's keyring
   entries stay with the original.
 
@@ -278,7 +281,7 @@ one entry. The Bitwarden source keys on the session name instead.
 - A locked keyring does not say what it holds, so a connect that needs a
   secret asks to unlock it even when nothing is stored for the session.
   Every attempt is a connect of its own and asks again, a reconnect
-  included.
+  included. So does deleting a session, whatever its type.
 - Where no unlock is asked for (§Keyring), a keyring that hides its items
   while locked reads as holding nothing.
 - Bitwarden is read-only and matches one exact item name, so sessions

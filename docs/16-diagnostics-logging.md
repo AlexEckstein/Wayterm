@@ -71,7 +71,7 @@ not captured either.
 | `transport::connection` | authentication succeeding, failing (with the chain's reason) or being cancelled; a rejected host key or host certificate; a disconnect |
 | `transport::reconnect` | each backoff wait and attempt of a reconnect run, and how the run ended (doc 03 §Reconnect) |
 | `transport::hostkey` | the reason a host key was rejected (doc 04 §Host key verification) |
-| `transport::credentials` | a keyring or Bitwarden lookup that failed: the provider consulted, the session's id and the failure, never the item or what a lookup returned (doc 05 §Credential sources) |
+| `transport::credentials` | a keyring or Bitwarden lookup that failed: the provider consulted, the session's id and the failure, never the item or what a lookup returned (doc 05 §Credential sources); a keyring entry that was not deleted with its session (doc 05 §Saving and deleting) |
 | `transport::jump` | a dial through a jump host starting and how it ended; the fall back to `ssh -W` (doc 04 §Jump hosts) |
 | `transport::forward` | a rule's listener starting and stopping; a bind or a channel open that failed; a rule skipped for its kind (doc 04 §Port forwarding) |
 | `sftp::task`, `sftp::local`, `sftp::transfer` | an SFTP session opened or failing to open; each upload and download (a local tab's copies under `sftp::local`) starting, finishing (bytes, duration), failing (error, duration) or being cancelled, with its local and remote path (one cancelled before its turn never starts and leaves no line, doc 07 §Transfers) |
@@ -83,7 +83,7 @@ not captured either.
 | `ui::tabs` | a saved tab list that could not be read or saved, and a saved tab whose session is gone (doc 03 §Restoring tabs); a session that could not be read again for a new connect (doc 03 §Connect flow); an SSH connect attempt dropped because it was cancelled, superseded or its tab closed (doc 04 §Connect timeout); reconnect or disconnect on a tab with no live transport; an accepted host key that was not saved to its session; an RDP certificate's trust that was not recorded, and an RDP window that cannot be resized (doc 08 §RDP); a notice's "don't show again" that failed to save; a tab bar without a tab strip |
 | `ui::dialogs::host_picker` | sessions that failed to list or load for New Tab |
 | `ui::dialogs::session` | a secret that was not stored in or removed from the keyring on OK, with the session's id (doc 05 §Saving and deleting) |
-| `ui::panels` | the session tree or the macros failing to load; a tree change — a move, an edit, a delete — that failed; a keyring entry that was not deleted with its session (doc 05 §Saving and deleting) |
+| `ui::panels` | the session tree or the macros failing to load; a tree change — a move, an edit, a delete — that failed |
 | `ui::settings` | a settings row that failed to save, with its key; reminders that failed to clear; a hotkey that failed to reset or rebind, with its action and chord, and a captured key GDK cannot name; the first-run import check failing; a file dialog that failed |
 
 Connection events carry the host, the port and the session's id: the

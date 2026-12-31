@@ -15,7 +15,7 @@ use super::model::{
     FORWARD_KIND_LABELS, ForwardRuleDraft, KIND_INDEX_LOCAL, NEXT_CONNECT_NOTE, NOT_RUNNING_STATUS,
     SAVED_OTHERWISE_NOTE, V2_NOTE, bind_rows, lookup_status, rules_from_drafts, status_text,
 };
-use super::status_source::{ForwardEvent, ForwardState, ForwardStatusSource, RuleId};
+use super::status_source::{ForwardEvent, ForwardStatusSource, RuleId};
 use crate::store::model::ForwardRule;
 use crate::ui::widgets::{dim_label, set_margins};
 
@@ -165,6 +165,24 @@ impl RuleEditor {
         }
     }
 
+    /// Switch off every running forward that no listed row stands for: the
+    /// forward of a removed or edited rule, which no toggle can reach.
+    pub(crate) fn switch_off_unlisted(&self) {
+        let Some(source) = self.live.as_ref().and_then(|live| live.source.as_ref()) else {
+            return;
+        };
+        // Removed rows stand for none.
+        let listed: Vec<_> = self
+            .rows
+            .borrow()
+            .iter()
+            .filter_map(|row| row.bound.get())
+            .collect();
+        for rule_id in (0..source.rules().len()).filter(|id| !listed.contains(id)) {
+            source.set_rule_enabled(rule_id, false);
+        }
+    }
+
     /// [`Self::refresh`] for the rows' own handlers, which must not keep the
     /// rows alive.
     fn refresher(&self) -> impl Fn() + Clone + 'static {
@@ -177,11 +195,10 @@ impl RuleEditor {
         }
     }
 
-    /// Append a row for `draft`. A live row's status cell starts from
-    /// `state`; a connected one then shows the forward the row describes.
-    /// Only Local converts on save: Remote and Dynamic stay selectable so
-    /// their refusal is visible.
-    pub(crate) fn add(&self, draft: &ForwardRuleDraft, state: Option<&ForwardState>) {
+    /// Append a row for `draft`; a connected one shows the forward it
+    /// describes. Only Local converts on save: Remote and Dynamic stay
+    /// selectable so their refusal is visible.
+    pub(crate) fn add(&self, draft: &ForwardRuleDraft) {
         let kind = gtk4::DropDown::builder()
             .model(&gtk4::StringList::new(&FORWARD_KIND_LABELS))
             .tooltip_text(V2_NOTE)
@@ -205,7 +222,7 @@ impl RuleEditor {
         hbox.append(&remote_port);
         hbox.append(&enabled);
         let status = match &self.live {
-            Some(live) => Some(live_cells(&hbox, live, &kind, &enabled, state)),
+            Some(live) => Some(live_cells(&hbox, live, &kind, &enabled)),
             None => {
                 enabled.set_tooltip_text(Some("Enabled rules start at connect (Local only)"));
                 None
@@ -278,10 +295,9 @@ fn live_cells(
     live: &Live,
     kind: &gtk4::DropDown,
     enabled: &gtk4::CheckButton,
-    state: Option<&ForwardState>,
 ) -> gtk4::Label {
     let online = live.source.is_some();
-    let status = gtk4::Label::new(Some(&status_text(state, online)));
+    let status = gtk4::Label::new(Some(&status_text(None, online)));
     status.set_width_request(150);
     status.set_xalign(0.0);
     let v2_note = dim_label("never starts");

@@ -1,10 +1,11 @@
-//! The display-free half of the session tree: row collection and icons.
+//! The display-free half of the session tree: row collection, icons and moves.
 
 use crate::store::SessionStore;
-use crate::store::model::{SessionConfig, SessionType};
+use crate::store::model::{AuthMethod, SessionConfig, SessionHostKey, SessionType};
 
 use super::{
-    SessionRow, cloned_session, collect_peer_sessions, collect_rows, folder_name, keep_jump_host,
+    Dragged, SessionRow, can_move, cloned_session, collect_peer_sessions, collect_rows,
+    delete_with_secrets, folder_name, keep_jump_host, move_item,
 };
 
 #[test]
@@ -332,4 +333,106 @@ fn cloned_session_is_a_new_copy_in_the_same_folder() {
     assert_eq!(clone.username.as_deref(), Some("admin"));
     // The original is untouched.
     assert_eq!(store.get_session(original_id).unwrap().name, "web");
+}
+
+#[test]
+fn a_slow_keyring_does_not_hold_up_a_delete() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let store = SessionStore::in_memory().unwrap();
+    let id = store.insert_session(&SessionConfig::default()).unwrap();
+    let (unlock, locked) = mpsc::channel::<()>();
+    let (answer, answered) = mpsc::channel();
+    delete_with_secrets(&store, id, move |id| {
+        // A keyring that waits to be unlocked, which the test only gets
+        // to do once the delete has returned.
+        let unlocked = locked.recv_timeout(Duration::from_secs(5)).is_ok();
+        answer.send((id, unlocked)).unwrap();
+        0
+    })
+    .unwrap();
+    assert!(store.get_session(id).is_err());
+    // Nobody is left to receive this if the keyring already gave up.
+    let _ = unlock.send(());
+    assert_eq!(
+        answered.recv_timeout(Duration::from_secs(10)),
+        Ok((id, true))
+    );
+}
+
+#[test]
+fn a_folder_is_not_moved_into_itself_or_below() {
+    let store = SessionStore::in_memory().unwrap();
+    let a = store.insert_folder("A", None).unwrap();
+    let b = store.insert_folder("B", Some(a)).unwrap();
+    let c = store.insert_folder("C", Some(b)).unwrap();
+
+    for target in [a, b, c] {
+        assert!(!can_move(&store, Dragged::Folder(a), Some(target)));
+        assert!(!move_item(&store, Dragged::Folder(a), Some(target)).unwrap());
+    }
+    assert_eq!(store.get_folder(a).unwrap().parent_id, None);
+    // A sub-folder may move up, or out to the root.
+    assert!(can_move(&store, Dragged::Folder(c), Some(a)));
+    assert!(can_move(&store, Dragged::Folder(c), None));
+}
+
+#[test]
+fn a_move_to_where_it_already_is_would_change_nothing() {
+    let store = SessionStore::in_memory().unwrap();
+    let outer = store.insert_folder("Outer", None).unwrap();
+    let inner = store.insert_folder("Inner", Some(outer)).unwrap();
+    let session = |folder_id| {
+        let config = SessionConfig {
+            folder_id,
+            ..Default::default()
+        };
+        store.insert_session(&config).unwrap()
+    };
+    let (at_root, filed) = (session(None), session(Some(outer)));
+
+    assert!(!can_move(&store, Dragged::Session(at_root), None));
+    assert!(!can_move(&store, Dragged::Session(filed), Some(outer)));
+    assert!(!can_move(&store, Dragged::Folder(outer), None));
+    assert!(!can_move(&store, Dragged::Folder(inner), Some(outer)));
+    // Nor can what is gone be moved.
+    assert!(!can_move(&store, Dragged::Session(999), Some(outer)));
+    assert!(!can_move(&store, Dragged::Folder(999), Some(outer)));
+}
+
+#[test]
+fn moving_a_session_changes_its_folder_and_nothing_else() {
+    let store = SessionStore::in_memory().unwrap();
+    let folder = store.insert_folder("A", None).unwrap();
+    let id = store
+        .insert_session(&SessionConfig {
+            name: "web".to_string(),
+            host: Some("web.example".to_string()),
+            port: Some(2222),
+            username: Some("admin".to_string()),
+            auth_method: Some(AuthMethod::Key),
+            key_path: Some("/keys/web".to_string()),
+            tmux_enabled: true,
+            tmux_session_name: Some("work".to_string()),
+            icon: Some("wayterm-homelab".to_string()),
+            host_keys: Some(vec![SessionHostKey {
+                key_type: "ssh-ed25519".to_string(),
+                key: "AAAA".to_string(),
+            }]),
+            ..Default::default()
+        })
+        .unwrap();
+    let before = store.get_session(id).unwrap();
+    assert!(before.host_keys.is_some());
+
+    assert!(can_move(&store, Dragged::Session(id), Some(folder)));
+    assert!(move_item(&store, Dragged::Session(id), Some(folder)).unwrap());
+
+    let mut expected = serde_json::to_value(&before).unwrap();
+    expected["folder_id"] = folder.into();
+    let after = store.get_session(id).unwrap();
+    assert_eq!(serde_json::to_value(&after).unwrap(), expected);
 }
