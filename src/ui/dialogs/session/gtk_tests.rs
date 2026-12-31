@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use gtk4::glib;
 
+use super::groups::VNC_UNENCRYPTED_NOTE;
 use super::secret::Saved;
 use super::*;
 use crate::transport::credentials::CredentialError;
@@ -258,13 +259,13 @@ pub(in crate::ui) fn ok_waits_for_a_readable_resolution() {
         |w, window| {
             let (mut stayed, mut told) = (Vec::new(), Vec::new());
             for typed in ["1920*1080", "1920×1080", "1920x1080"] {
-                w.rdp_resolution.set_text(typed);
+                w.rdp.resolution.set_text(typed);
                 click_ok(window);
                 stayed.push(window.is_visible());
                 if !window.is_visible() {
                     break;
                 }
-                let message = &w.resolution_message;
+                let message = &w.rdp.resolution_message;
                 told.push(message.is_visible() && message.text().contains("WIDTHxHEIGHT"));
             }
             (stayed, told)
@@ -350,9 +351,9 @@ pub(in crate::ui) fn a_fixed_field_drops_its_error() {
         |w, window| {
             w.session_type.set_selected(TYPE_INDEX_RDP);
             ["800*600", "800x600"].map(|typed| {
-                w.rdp_resolution.set_text(typed);
+                w.rdp.resolution.set_text(typed);
                 click_ok(window);
-                w.resolution_message.is_visible()
+                w.rdp.resolution_message.is_visible()
             })
         },
     );
@@ -583,7 +584,7 @@ pub(in crate::ui) fn fields_scroll_and_spins_leave_the_wheel() {
     };
     assert!(scrolled(w.name.upcast_ref()));
     assert!(scrolled(dialog.groups.terminal.upcast_ref()));
-    for spin in [&w.port, &w.serial_baud] {
+    for spin in [&w.port, &w.serial.baud] {
         let wheels = spin
             .observe_controllers()
             .iter::<gtk4::glib::Object>()
@@ -640,8 +641,8 @@ pub(in crate::ui) fn terminal_overrides_prefill_and_follow_the_type() {
     let dialog = SessionDialog::new_session(&parent, &[], &[]);
     let w = &dialog.widgets;
     assert!(dialog.groups.terminal.reveals_child(), "SSH has a terminal");
-    assert_eq!(w.terminal_backend.selected(), 0);
-    assert_eq!(w.color_scheme.selected(), 0);
+    assert_eq!(w.terminal.backend.selected(), 0);
+    assert_eq!(w.terminal.color_scheme.selected(), 0);
     let fields = w.fields(&dialog.base);
     assert_eq!(fields.terminal_backend, None);
     assert_eq!(fields.color_scheme, None);
@@ -660,7 +661,7 @@ pub(in crate::ui) fn terminal_overrides_prefill_and_follow_the_type() {
     };
     let dialog = SessionDialog::edit(&parent, &stored, &[], &[]);
     let w = &dialog.widgets;
-    assert_eq!(w.terminal_backend.selected(), 2);
+    assert_eq!(w.terminal.backend.selected(), 2);
     let fields = w.fields(&dialog.base);
     assert_eq!(fields.terminal_backend.as_deref(), Some("ghostty"));
     assert_eq!(
@@ -668,8 +669,8 @@ pub(in crate::ui) fn terminal_overrides_prefill_and_follow_the_type() {
         Some("Solarized"),
         "an unknown scheme survives an untouched save"
     );
-    w.terminal_backend.set_selected(0);
-    w.color_scheme.set_selected(2);
+    w.terminal.backend.set_selected(0);
+    w.terminal.color_scheme.set_selected(2);
     let fields = w.fields(&dialog.base);
     assert_eq!(fields.terminal_backend, None);
     assert_eq!(fields.color_scheme.as_deref(), Some("Light"));

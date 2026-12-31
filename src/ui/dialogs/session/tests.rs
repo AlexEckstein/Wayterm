@@ -5,8 +5,8 @@ use std::path::Path;
 
 use crate::store::SessionStore;
 use crate::store::model::{
-    AuthMethod, Folder, RDP_COLOR_DEPTHS, SERIAL_DATA_BITS, SERIAL_FLOW_CONTROLS, SERIAL_PARITIES,
-    SERIAL_STOP_BITS, SessionConfig, SessionType,
+    AuthMethod, DEFAULT_SERIAL_BAUD, Folder, RDP_COLOR_DEPTHS, SERIAL_DATA_BITS,
+    SERIAL_FLOW_CONTROLS, SERIAL_PARITIES, SERIAL_STOP_BITS, SessionConfig, SessionType,
 };
 use crate::transport::keys::{
     Account, KeyFile, KeyKind, generate, generate_passphrase, inspect, write,
@@ -15,12 +15,12 @@ use crate::ui::dialogs::tunnels::model::ForwardRuleDraft;
 
 use super::key_file::{describe, start_folder};
 use super::{
-    DEFAULT_SERIAL_BAUD, DialogFields, JUMP_NONE_LABEL, OVERRIDE_DEFAULT_LABEL, TYPE_INDEX_LOCAL,
-    TYPE_INDEX_RDP, TYPE_INDEX_SERIAL, TYPE_INDEX_SSH, TYPE_INDEX_VNC, auth_index_for,
-    backend_picker, collect_folders, collect_peer_sessions, config_from_fields,
-    default_tmux_session_name, folder_labels, format_resolution, jump_candidates, jump_error,
-    jump_missing_label, jump_picker_model, parse_resolution, resolution_error, resolve_jump,
-    scheme_picker, session_type_from_index, type_index_for, type_save_error,
+    DialogFields, JUMP_NONE_LABEL, OVERRIDE_DEFAULT_LABEL, TYPE_INDEX_LOCAL, TYPE_INDEX_RDP,
+    TYPE_INDEX_SERIAL, TYPE_INDEX_SSH, TYPE_INDEX_VNC, auth_index_for, backend_picker,
+    collect_folders, collect_peer_sessions, config_from_fields, default_tmux_session_name,
+    folder_labels, format_resolution, jump_candidates, jump_error, jump_missing_label,
+    jump_picker_model, parse_resolution, resolution_error, resolve_jump, scheme_picker,
+    session_type_from_index, type_index_for, type_save_error,
 };
 
 /// The key path is the shown one for the key method; any other method hides

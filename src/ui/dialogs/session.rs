@@ -23,12 +23,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 
-use crate::store::model::{
-    AuthMethod, DEFAULT_SERIAL_BAUD, Folder, RDP_COLOR_DEPTH_DEFAULT, RDP_COLOR_DEPTHS,
-    SERIAL_DATA_BITS, SERIAL_DATA_BITS_DEFAULT, SERIAL_FLOW_CONTROL_DEFAULT, SERIAL_FLOW_CONTROLS,
-    SERIAL_PARITIES, SERIAL_PARITY_DEFAULT, SERIAL_STOP_BITS, SERIAL_STOP_BITS_DEFAULT,
-    SessionConfig, SessionType, vocab_index,
-};
+use crate::store::model::{AuthMethod, Folder, SessionConfig, SessionType};
 use crate::transport::keys::KeyFile;
 use crate::ui::dialogs::tunnels::editor::RuleEditor;
 use crate::ui::dialogs::tunnels::model::{ForwardRuleDraft, V2_NOTE, drafts_from_rules};
@@ -36,11 +31,13 @@ use crate::ui::icons::{IconPicker, session_type_icon};
 use crate::ui::widgets::{Modal, button_row, dim_label, error_label, set_margins};
 
 mod form;
+mod groups;
 mod jump;
 mod key_file;
 mod model;
 mod secret;
 use form::FormGrid;
+use groups::{LocalRows, RdpRows, SerialRows, TerminalRows, vnc_rows};
 use jump::JumpField;
 pub(in crate::ui) use key_file::KeyFileField;
 pub use model::*;
@@ -51,23 +48,12 @@ use secret::{KEY_PASSPHRASE, PASSWORD, SecretChange, SecretRows, SshSecret};
 // GTK layer
 // ---------------------------------------------------------------------------
 
-const VNC_UNENCRYPTED_NOTE: &str =
-    "VNC is not encrypted. Tunnel it over SSH on untrusted networks.";
-const VNC_KEYRING_NOTE: &str = "The VNC password is looked up in your OS keyring \
-                                (saved sessions only) — never stored in Wayterm's database. \
-                                Save it with your keyring tools (or via KeePassXC's Secret \
-                                Service); the connect prompt stores nothing.";
 const TMUX_LABEL: &str = "Persist via tmux — survive reconnects; sessions on the remote host \
                           are named wayterm-<session name>";
 const COMPRESSION_LABEL: &str = "Compress traffic";
 const COMPRESSION_TOOLTIP: &str = "Helps on slow links, costs CPU on fast ones. A server \
                                    without compression still connects, uncompressed. Open \
                                    tabs keep their connection.";
-
-const BACKEND_TOOLTIP: &str = "The terminal this session's tabs open in; Default follows \
-                               Settings. Open tabs keep theirs.";
-const SCHEME_TOOLTIP: &str = "This session's colors; Default follows the backend's scheme \
-                              in Settings. A text or background color set there still applies.";
 
 /// Persists the saved session: its id, or why saving failed.
 pub type SaveSessionFn = Box<dyn Fn(&SessionConfig) -> Result<i64, String>>;
@@ -125,22 +111,10 @@ struct Widgets {
     jump: JumpField,
     forward_rules: RuleEditor,
     forward_error: gtk4::Label,
-    serial_device: gtk4::Entry,
-    serial_baud: gtk4::SpinButton,
-    serial_data_bits: gtk4::DropDown,
-    serial_parity: gtk4::DropDown,
-    serial_stop_bits: gtk4::DropDown,
-    serial_flow_control: gtk4::DropDown,
-    rdp_domain: gtk4::Entry,
-    rdp_resolution: gtk4::Entry,
-    resolution_message: gtk4::Label,
-    rdp_color_depth: gtk4::DropDown,
-    local_shell: gtk4::Entry,
-    local_working_dir: gtk4::Entry,
-    terminal_backend: gtk4::DropDown,
-    backend_picker: OverridePicker,
-    color_scheme: gtk4::DropDown,
-    scheme_picker: OverridePicker,
+    serial: SerialRows,
+    rdp: RdpRows,
+    local: LocalRows,
+    terminal: TerminalRows,
 }
 
 impl Widgets {
@@ -161,19 +135,25 @@ impl Widgets {
             ssh_compression: self.compression.is_active(),
             jump_session_id: self.jump.selected_id(),
             forward_drafts: self.forward_rules.drafts(),
-            serial_device: self.serial_device.text().into(),
-            serial_baud: self.serial_baud.value() as u32,
-            serial_data_bits_index: self.serial_data_bits.selected(),
-            serial_parity_index: self.serial_parity.selected(),
-            serial_stop_bits_index: self.serial_stop_bits.selected(),
-            serial_flow_control_index: self.serial_flow_control.selected(),
-            rdp_domain: self.rdp_domain.text().into(),
-            rdp_resolution: self.rdp_resolution.text().into(),
-            rdp_color_depth_index: self.rdp_color_depth.selected(),
-            local_shell: self.local_shell.text().into(),
-            local_working_dir: self.local_working_dir.text().into(),
-            terminal_backend: self.backend_picker.value(self.terminal_backend.selected()),
-            color_scheme: self.scheme_picker.value(self.color_scheme.selected()),
+            serial_device: self.serial.device.text().into(),
+            serial_baud: self.serial.baud.value() as u32,
+            serial_data_bits_index: self.serial.data_bits.selected(),
+            serial_parity_index: self.serial.parity.selected(),
+            serial_stop_bits_index: self.serial.stop_bits.selected(),
+            serial_flow_control_index: self.serial.flow_control.selected(),
+            rdp_domain: self.rdp.domain.text().into(),
+            rdp_resolution: self.rdp.resolution.text().into(),
+            rdp_color_depth_index: self.rdp.color_depth.selected(),
+            local_shell: self.local.shell.text().into(),
+            local_working_dir: self.local.working_dir.text().into(),
+            terminal_backend: self
+                .terminal
+                .backend_picker
+                .value(self.terminal.backend.selected()),
+            color_scheme: self
+                .terminal
+                .scheme_picker
+                .value(self.terminal.color_scheme.selected()),
             base: base.clone(),
         }
     }
@@ -190,7 +170,7 @@ impl Widgets {
         // message follows the dropdown.
         self.type_message.set_visible(false);
         self.forward_error.set_text("");
-        self.resolution_message.set_visible(false);
+        self.rdp.resolution_message.set_visible(false);
         let session_type = session_type_from_index(fields.type_index);
         let refusal = type_save_error(peers, &fields.base, &session_type)
             .map(|message| (&self.type_message, message))
@@ -205,7 +185,7 @@ impl Widgets {
                             .map(|message| (&self.jump.message, message))
                     }),
                 SessionType::RDP => resolution_error(&fields.rdp_resolution)
-                    .map(|message| (&self.resolution_message, message)),
+                    .map(|message| (&self.rdp.resolution_message, message)),
                 _ => None,
             });
         if let Some((label, message)) = &refusal {
@@ -251,43 +231,9 @@ impl Widgets {
         self.tmux.set_active(config.tmux_enabled);
         self.compression
             .set_active(config.ssh_options.as_ref().is_some_and(|o| o.compression));
-        self.serial_device.set_text(&text(&config.serial_device));
-        let baud = config
-            .serial_baud_rate
-            .filter(|b| *b > 0)
-            .unwrap_or(DEFAULT_SERIAL_BAUD);
-        self.serial_baud.set_value(baud.into());
-        self.serial_data_bits.set_selected(vocab_index(
-            &SERIAL_DATA_BITS,
-            config.serial_data_bits,
-            SERIAL_DATA_BITS_DEFAULT,
-        ));
-        self.serial_parity.set_selected(vocab_index(
-            &SERIAL_PARITIES,
-            config.serial_parity.as_deref(),
-            SERIAL_PARITY_DEFAULT,
-        ));
-        self.serial_stop_bits.set_selected(vocab_index(
-            &SERIAL_STOP_BITS,
-            config.serial_stop_bits,
-            SERIAL_STOP_BITS_DEFAULT,
-        ));
-        self.serial_flow_control.set_selected(vocab_index(
-            &SERIAL_FLOW_CONTROLS,
-            config.serial_flow_control.as_deref(),
-            SERIAL_FLOW_CONTROL_DEFAULT,
-        ));
-        self.rdp_domain.set_text(&text(&config.rdp_domain));
-        self.rdp_resolution
-            .set_text(&format_resolution(config.rdp_width, config.rdp_height));
-        self.rdp_color_depth.set_selected(vocab_index(
-            &RDP_COLOR_DEPTHS,
-            config.rdp_color_depth,
-            RDP_COLOR_DEPTH_DEFAULT,
-        ));
-        self.local_shell.set_text(&text(&config.local_shell));
-        self.local_working_dir
-            .set_text(&text(&config.local_working_dir));
+        self.serial.fill(config);
+        self.rdp.fill(config);
+        self.local.fill(config);
     }
 }
 
@@ -532,59 +478,22 @@ impl SessionDialog {
         let forward_error = error_label();
         ssh.span(&forward_error);
 
-        let mut serial = FormGrid::new(6);
-        let serial_device = serial.entry("Device:", "/dev/ttyUSB0");
-        let serial_baud = serial.spin("Baud:", 50.0, 4_000_000.0);
-        let serial_data_bits = serial.dropdown("Data Bits:", &SERIAL_DATA_BITS);
-        let serial_parity = serial.dropdown("Parity:", &SERIAL_PARITIES);
-        let serial_stop_bits = serial.dropdown("Stop Bits:", &SERIAL_STOP_BITS);
-        let serial_flow_control = serial.dropdown("Flow Control:", &SERIAL_FLOW_CONTROLS);
-
-        let mut rdp = FormGrid::new(6);
-        let rdp_domain = rdp.entry("Domain:", "optional");
-        let rdp_resolution = rdp.entry("Resolution:", "1024x768 (default)");
-        let resolution_message = error_label();
-        resolution_message.set_visible(false);
-        rdp.span(&resolution_message);
-        let rdp_color_depth = rdp.dropdown("Color Depth:", &RDP_COLOR_DEPTHS);
-
-        let mut vnc = FormGrid::new(6);
-        for note in [VNC_UNENCRYPTED_NOTE, VNC_KEYRING_NOTE] {
-            vnc.span(
-                &gtk4::Label::builder()
-                    .label(note)
-                    .wrap(true)
-                    .xalign(0.0)
-                    .build(),
-            );
-        }
-
-        let mut local = FormGrid::new(6);
-        let local_shell = local.entry("Shell:", "$SHELL (default)");
-        let local_working_dir = local.entry("Working Directory:", "~ (default)");
-
-        // Overrides of the Settings rows for this session's tabs (doc 02
-        // §Backend selection, §Color schemes).
-        let mut terminal = FormGrid::new(6);
-        let backend_picker = backend_picker(config.preferred_backend.as_deref());
-        let terminal_backend = terminal.dropdown("Backend:", &backend_picker.labels);
-        terminal_backend.set_selected(backend_picker.selected);
-        terminal_backend.set_tooltip_text(Some(BACKEND_TOOLTIP));
-        let scheme_picker = scheme_picker(config.color_scheme.as_deref());
-        let color_scheme = terminal.dropdown("Color Scheme:", &scheme_picker.labels);
-        color_scheme.set_selected(scheme_picker.selected);
-        color_scheme.set_tooltip_text(Some(SCHEME_TOOLTIP));
+        let (serial_form, serial) = SerialRows::new();
+        let (rdp_form, rdp) = RdpRows::new();
+        let vnc = vnc_rows();
+        let (local_form, local) = LocalRows::new();
+        let (terminal_form, terminal) = TerminalRows::new(config);
 
         let groups = TypeGroups {
             // In TYPE_INDEX_* order.
             per_type: [
                 ssh.into_group("SSH"),
-                rdp.into_group("RDP"),
+                rdp_form.into_group("RDP"),
                 vnc.into_group("VNC"),
-                serial.into_group("Serial"),
-                local.into_group("Local Shell"),
+                serial_form.into_group("Serial"),
+                local_form.into_group("Local Shell"),
             ],
-            terminal: terminal.into_group("Terminal"),
+            terminal: terminal_form.into_group("Terminal"),
         };
 
         let widgets = Widgets {
@@ -605,38 +514,11 @@ impl SessionDialog {
             jump,
             forward_rules,
             forward_error,
-            serial_device,
-            serial_baud,
-            serial_data_bits,
-            serial_parity,
-            serial_stop_bits,
-            serial_flow_control,
-            rdp_domain,
-            rdp_resolution,
-            resolution_message,
-            rdp_color_depth,
-            local_shell,
-            local_working_dir,
-            terminal_backend,
-            backend_picker,
-            color_scheme,
-            scheme_picker,
+            serial,
+            rdp,
+            local,
+            terminal,
         };
-        let defaults = DialogFields::default();
-        widgets.serial_baud.set_value(defaults.serial_baud.into());
-        for (dropdown, index) in [
-            (&widgets.serial_data_bits, defaults.serial_data_bits_index),
-            (&widgets.serial_parity, defaults.serial_parity_index),
-            (&widgets.serial_stop_bits, defaults.serial_stop_bits_index),
-            (
-                &widgets.serial_flow_control,
-                defaults.serial_flow_control_index,
-            ),
-            (&widgets.rdp_color_depth, defaults.rdp_color_depth_index),
-        ] {
-            dropdown.set_selected(index);
-        }
-
         // A type change reveals its group, resets the port to its default
         // (so a stale 22 is never stored for RDP), and swaps the default
         // icon.
