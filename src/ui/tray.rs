@@ -30,9 +30,9 @@ pub const NOTIFICATION_TITLE: &str = "Wayterm";
 /// The least time between one tab's terminal notifications.
 pub const NOTIFICATION_INTERVAL: Duration = Duration::from_secs(1);
 /// The SNI id: unique and stable.
-pub const TRAY_ID: &str = crate::app::APP_ID;
+pub const TRAY_ID: &str = crate::paths::APP_ID;
 /// The app icon, which the packages install into hicolor.
-pub const TRAY_ICON_NAME: &str = crate::app::APP_ID;
+pub const TRAY_ICON_NAME: &str = crate::paths::APP_ID;
 /// The same icon as pixels, for a host that cannot find the name
 /// (`cargo run`, an AppImage without desktop integration).
 const TRAY_ICON_PNG: &[u8] =

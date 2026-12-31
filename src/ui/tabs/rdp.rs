@@ -39,7 +39,8 @@ use tokio_util::sync::CancellationToken;
 use x11rb::rust_connection::RustConnection;
 use zeroize::Zeroizing;
 
-use crate::app::{default_db_path, start_successor};
+use crate::app::start_successor;
+use crate::paths::default_db_path;
 use crate::rdp::cert::{PROBE_FINGERPRINT, parse_seen_fingerprint};
 use crate::rdp::{RdpProcess, RdpProcessEvent, RdpSpec, changed_fingerprint};
 use crate::store::model::SessionConfig;

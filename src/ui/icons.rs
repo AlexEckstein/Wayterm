@@ -140,7 +140,7 @@ pub fn resolve_icon<'a>(
 
 /// `$XDG_DATA_HOME/wayterm/icons`.
 pub fn custom_icon_dir() -> PathBuf {
-    icon_dir_in(&crate::app::data_dir())
+    icon_dir_in(&crate::paths::data_dir())
 }
 
 /// Where imported icons live in the data directory `data`.
@@ -545,7 +545,7 @@ pub(super) mod gtk_tests {
             assert!(theme.has_icon(name), "bundled {name} is in the theme");
         }
         assert!(
-            theme.has_icon(crate::app::APP_ID),
+            theme.has_icon(crate::paths::APP_ID),
             "the app icon is in the theme"
         );
 
