@@ -823,6 +823,65 @@ pub(in crate::ui) fn a_refused_redial_reaches_its_run_as_a_refusal() {
     window.destroy();
 }
 
+/// While a reconnect run's attempt is under way the tab reads as
+/// reconnecting; a connect the user starts reads as connecting.
+pub(in crate::ui) fn a_reconnect_attempt_reads_as_reconnecting() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    // Its connections are never answered, so a dial stays under way.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let port = silent.local_addr().expect("its address").port();
+    let notebook = gtk4::Notebook::new();
+    let window = gtk4::ApplicationWindow::builder().build();
+    window.set_child(Some(&notebook));
+    set_data(
+        &window,
+        SUPERVISOR_KEY,
+        Arc::new(ConnectionSupervisor::<SshConnection>::new()),
+    );
+    let session = Rc::new(SessionConfig {
+        id: 1,
+        name: "db".into(),
+        session_type: SessionType::SSH,
+        host: Some("127.0.0.1".into()),
+        port: Some(port),
+        username: Some("ops".into()),
+        auth_method: Some(AuthMethod::None),
+        host_key_policy: Some(HostKeyPolicy::Off),
+        ..Default::default()
+    });
+    let page = page_content(&session);
+    notebook.append_page(&page, None::<&gtk4::Widget>);
+    let events = page_events(&notebook, &page, &session, "127.0.0.1".into(), port);
+    let announce = |state| {
+        let event = TransportEvent::StateChanged(state);
+        events.send(event).expect("the tab's drain");
+        settle();
+    };
+
+    // What a run does for an attempt: announce it, then redial.
+    let second = TransportState::Reconnecting { attempt: 2 };
+    announce(second.clone());
+    let (reply, _verdict) = oneshot::channel();
+    let next = current_gen(&page).wrapping_add(1);
+    state(&page).redial.replace(Some((next, reply)));
+    start_connect(&notebook, &page, &session);
+    assert_eq!(page_state(&page), Some(second.clone()), "while it dials");
+    // A local shell's and a serial line's transports announce this
+    // themselves.
+    announce(TransportState::Connecting);
+    assert_eq!(page_state(&page), Some(second), "as a transport connects");
+
+    start_connect(&notebook, &page, &session);
+    assert_eq!(
+        page_state(&page),
+        Some(TransportState::Connecting),
+        "the user's own connect"
+    );
+    close_tab(&notebook, &page);
+    window.destroy();
+}
+
 /// `config` saved in `store`, as read back.
 fn stored(store: &SessionStore, config: SessionConfig) -> SessionConfig {
     let id = store.insert_session(&config).expect("insert");

@@ -174,6 +174,7 @@ mod gtk_tests {
         super::tabs::gtk_tests::a_dropped_connection_asks_before_reconnecting();
         super::tabs::gtk_tests::a_user_connect_ends_the_reconnect_run();
         super::tabs::gtk_tests::a_refused_redial_reaches_its_run_as_a_refusal();
+        super::tabs::gtk_tests::a_reconnect_attempt_reads_as_reconnecting();
         super::tabs::gtk_tests::retry_dials_the_session_as_saved_now();
         super::tabs::gtk_tests::a_reconnect_leaves_tmux_to_one_tab();
         super::tabs::gtk_tests::a_changed_session_type_is_not_connected();

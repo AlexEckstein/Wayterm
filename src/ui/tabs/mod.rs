@@ -546,10 +546,28 @@ fn close_tab(notebook: &gtk4::Notebook, page: &gtk4::Widget) {
     }
 }
 
-/// Record `state` on the page and show it if the page is current.
+/// Record `state` on the page and show it if the page is current. A page
+/// reading `Reconnecting` goes on doing so through the steps of its run's
+/// attempt.
 // used by ui::tabs::vnc and ui::tabs::rdp
 pub(crate) fn publish_status(page: &gtk4::Widget, state: TransportState, host: &str, port: u16) {
-    let cell = &self::state(page).status;
+    let page_state = self::state(page);
+    let cell = &page_state.status;
+    let connecting = matches!(
+        state,
+        TransportState::Connecting
+            | TransportState::VerifyingHostKey
+            | TransportState::Authenticating
+    );
+    // A redial waiting for its verdict makes the attempt under way a run's.
+    let state = match &cell.borrow().state {
+        run @ TransportState::Reconnecting { .. }
+            if connecting && page_state.redial.borrow().is_some() =>
+        {
+            run.clone()
+        }
+        _ => state,
+    };
     let since = (state == TransportState::Connected).then(|| {
         let last = cell.borrow();
         match (&last.state, &last.since) {

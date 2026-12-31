@@ -198,7 +198,8 @@ then (§Connect flow).
 
 - **Backoff:** 1 s, 2 s, 5 s, 10 s, then every 60 s, applied before every
   attempt, the first included. Attempts go on while the tab is open, up
-  to the limit below; each publishes `Reconnecting { attempt }`.
+  to the limit below; each publishes `Reconnecting { attempt }`, and the
+  tab's status stays that while the attempt connects.
 - A connect that fails with `Cancelled` or `HostKeyRejected` (denied at
   the prompt or refused by the host key policy, doc 04 §Host key
   verification), a declined prompt, or a cancelled token ends the run. A
