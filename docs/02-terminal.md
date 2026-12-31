@@ -367,13 +367,13 @@ says so (§Backend selection).
 `src/terminal/ghostty/`:
 
 - **FFI.** `shim.c` wraps the C API, whose sized structs and tagged unions
-  stay on the C side; `ffi.rs` declares only the shim's plain functions
-  and five flat structs (a cell, a frame, a span of search highlight, an
-  image placement, an image's pixels), checked against the C compiler by
-  unit tests: their sizes, and where the cell's grapheme, link, wrap and
-  underline fields, and the fields after any padding, sit. `build.rs`
-  compiles the shim and links the library statically (§libghostty-vt
-  pin); nothing beyond libc is needed.
+  stay on the C side; `ffi.rs` declares only the shim's plain functions,
+  seven flat structs (a cell, a frame, a span of search highlight, an image
+  placement, an image's pixels, a key press, a mouse event) and the codes
+  that cross. A unit test checks every struct's size and field offsets, and
+  every code, against the C compiler. `build.rs` compiles the shim and
+  links the library statically (§libghostty-vt pin); nothing beyond libc is
+  needed.
 - **`Engine`.** The safe owner of one terminal, with no display: VT
   parsing, resize with reflow, scrollback limit, viewport scrolling,
   selection, search, plain-text export, key, paste, mouse and focus

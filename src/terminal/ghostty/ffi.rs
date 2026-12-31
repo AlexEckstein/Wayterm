@@ -1,9 +1,9 @@
 //! Raw bindings to `shim.c`, the narrow C layer over libghostty-vt; use
 //! [`Engine`](super::engine::Engine) instead of calling these directly.
-//! The structs mirror `WtCell`/`WtFrame`/`WtSpan`/`WtPlacement`/`WtPixels`
-//! there; the unit tests check the sizes, and where the cell's grapheme,
-//! link and underline fields, and the fields after any padding, sit, against
-//! the C compiler's.
+//! The structs mirror `WtCell`, `WtFrame`, `WtSpan`, `WtPlacement`,
+//! `WtPixels`, `WtKey` and `WtMouse` there, and the constants its codes or
+//! libghostty-vt's. An engine test checks every struct's size and field
+//! offsets, and every code, against the C compiler's.
 
 use std::ffi::{c_char, c_int, c_void};
 
@@ -385,31 +385,10 @@ unsafe extern "C" {
 // ABI checks for the mirrors above (engine tests).
 #[cfg(test)]
 unsafe extern "C" {
-    pub fn wt_ghostty_cell_size() -> usize;
-    pub fn wt_ghostty_frame_size() -> usize;
-    pub fn wt_ghostty_span_size() -> usize;
-    pub fn wt_ghostty_placement_size() -> usize;
-    pub fn wt_ghostty_pixels_size() -> usize;
-    pub fn wt_ghostty_cell_grapheme_offset() -> usize;
-    pub fn wt_ghostty_cell_grapheme_len_offset() -> usize;
-    pub fn wt_ghostty_placement_layer_offset() -> usize;
-    pub fn wt_ghostty_pixels_format_offset() -> usize;
+    /// Each mirrored struct's size, then where its fields sit; static, `len`
+    /// entries.
+    pub fn wt_ghostty_layout(len: *mut usize) -> *const usize;
+    /// C's value of each mirrored code; static, `len` entries.
+    pub fn wt_ghostty_codes(len: *mut usize) -> *const i64;
     pub fn wt_ghostty_storage_limit(g: *mut WtGhostty) -> u64;
-    pub fn wt_ghostty_cell_link_offset() -> usize;
-    pub fn wt_ghostty_cell_wraps_offset() -> usize;
-    pub fn wt_ghostty_cell_underline_offset() -> usize;
-    pub fn wt_ghostty_cell_underline_rgb_offset() -> usize;
-    pub fn wt_ghostty_cell_underline_has_rgb_offset() -> usize;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_wrap_flag_sits_where_c_puts_it() {
-        // SAFETY: a plain getter.
-        let wraps = unsafe { wt_ghostty_cell_wraps_offset() };
-        assert_eq!(std::mem::offset_of!(WtCell, wraps), wraps);
-    }
 }
