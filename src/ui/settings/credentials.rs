@@ -25,6 +25,8 @@ pub use crate::store::credential_settings::{
     BITWARDEN_BIN_KEY, BITWARDEN_ENABLED_KEY, CredentialSettings, DEFAULT_BITWARDEN_BIN,
     bitwarden_bin, bitwarden_enabled, save_bin, save_enabled,
 };
+// Kept as this page's path for saved.rs and key_setup's unedited imports.
+pub(crate) use crate::ui::widgets::on_runtime_pool;
 
 // ---------------------------------------------------------------------------
 // Display-free data layer
@@ -168,16 +170,6 @@ fn probe_keyring_into(label: &gtk4::Label) {
     });
 }
 
-/// Run `call` on tokio's blocking pool: the keyring needs a runtime on its
-/// thread, which GLib's pool threads lack. `None` without a runtime, or when
-/// `call` panicked.
-pub(crate) async fn on_runtime_pool<T: Send + 'static>(
-    call: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    let runtime = tokio::runtime::Handle::try_current().ok()?;
-    runtime.spawn_blocking(call).await.ok()
-}
-
 /// The Bitwarden row's check still under way, if any.
 type PendingProbe = Rc<RefCell<Option<glib::JoinHandle<()>>>>;
 
@@ -272,14 +264,6 @@ pub(in crate::ui) mod gtk_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn the_keyring_probe_runs_inside_the_runtime() {
-        let in_runtime = || tokio::runtime::Handle::try_current().is_ok();
-        assert_eq!(on_runtime_pool(in_runtime).await, Some(true));
-        let panicked: Option<bool> = on_runtime_pool(|| panic!("probe failed")).await;
-        assert_eq!(panicked, None);
-    }
 
     #[test]
     fn status_texts() {

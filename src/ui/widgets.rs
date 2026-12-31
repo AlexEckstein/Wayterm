@@ -333,6 +333,16 @@ pub fn confirm_with(
     window
 }
 
+/// Run `call` on tokio's blocking pool: the keyring needs a runtime on its
+/// thread, which GLib's pool threads lack. `None` without a runtime, or when
+/// `call` panicked.
+pub(crate) async fn on_runtime_pool<T: Send + 'static>(
+    call: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    runtime.spawn_blocking(call).await.ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +367,13 @@ mod tests {
         assert_eq!(picked_path(Err(dismissed)), None);
         let failed = glib::Error::new(gio::IOErrorEnum::Failed, "No such portal");
         assert_eq!(picked_path(Err(failed)), None);
+    }
+
+    #[tokio::test]
+    async fn the_keyring_probe_runs_inside_the_runtime() {
+        let in_runtime = || tokio::runtime::Handle::try_current().is_ok();
+        assert_eq!(on_runtime_pool(in_runtime).await, Some(true));
+        let panicked: Option<bool> = on_runtime_pool(|| panic!("probe failed")).await;
+        assert_eq!(panicked, None);
     }
 }
