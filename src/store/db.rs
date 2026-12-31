@@ -222,9 +222,11 @@ impl SessionStore {
         Ok((readable, first_error))
     }
 
-    /// Persist `config` over the row with its id. `host_keys` is left
-    /// alone ([`Self::add_session_host_keys`]): editors that rebuild a row
-    /// from their widgets never wipe the keys a session trusts.
+    /// Persist `config` over the row with its id; if no row has it, as after
+    /// a delete, nothing is written and the error is `QueryReturnedNoRows`.
+    /// `host_keys` is left alone ([`Self::add_session_host_keys`]): editors
+    /// that rebuild a row from their widgets never wipe the keys a session
+    /// trusts.
     pub fn update_session(&self, config: &SessionConfig) -> rusqlite::Result<()> {
         let sql = format!(
             "UPDATE sessions SET ({SESSION_COLUMNS}) = ({}), updated_at = datetime('now') \
@@ -233,8 +235,10 @@ impl SessionStore {
         );
         let mut values = session_values(config)?.to_vec();
         values.push(config.id.into());
-        self.conn.execute(&sql, params_from_iter(values))?;
-        Ok(())
+        match self.conn.execute(&sql, params_from_iter(values))? {
+            0 => Err(rusqlite::Error::QueryReturnedNoRows),
+            _ => Ok(()),
+        }
     }
 
     /// Add `keys` to the host keys session `id` trusts (doc 04 §Host key
