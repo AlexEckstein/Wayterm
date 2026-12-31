@@ -5,7 +5,9 @@ the window chrome follows the desktop's light or dark theme.
 
 Code: `src/ui/settings.rs` (the window) and `src/ui/settings/` (one module
 per page), `src/store/db.rs` (`settings` table, seed, boolean rows),
-`src/ui/appearance.rs` (theme following).
+`src/ui/appearance.rs` (applying the rows to terminals),
+`src/ui/appearance/theme.rs` (theme following) and
+`src/ui/appearance/user_css.rs` (reloading the user's `gtk.css`).
 
 ## Settings window
 
