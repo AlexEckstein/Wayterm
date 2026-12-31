@@ -354,6 +354,66 @@ pub(in crate::ui) fn follow_checkbox_toggles_following() {
     sidebar.set_following(true);
     assert!(inner.widgets.follow_check.is_active());
     assert_eq!(sidebar.path_text(), "/var/log", "ticked: catches up");
+
+    shell_reports_wait_for_one_listing();
+}
+
+/// While a listing is on its way, shell reports remember only the newest
+/// directory and ask for it when that listing answers. A directory opened
+/// by hand is asked for at once and not replaced by an older report.
+fn shell_reports_wait_for_one_listing() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let sidebar = SftpSidebar::new();
+    sidebar.attach_client(SftpClient::from_parts(
+        tx,
+        tokio_util::sync::CancellationToken::new(),
+    ));
+
+    sidebar.follow_shell("/one".into());
+    sidebar.follow_shell("/two".into());
+    sidebar.follow_shell("/three".into());
+    settle();
+    let (path, first) = expect_listing(&mut rx);
+    assert_eq!(path, "/one");
+    assert!(rx.try_recv().is_err(), "queued a listing per report");
+
+    first.send(Ok(Vec::new())).unwrap();
+    settle();
+    let (path, third) = expect_listing(&mut rx);
+    assert_eq!(path, "/three", "not the newest directory remembered");
+    third.send(Ok(Vec::new())).unwrap();
+    settle();
+    assert!(rx.try_recv().is_err(), "asked for an older report too");
+
+    // An older report is dropped when the user opens a directory by hand.
+    sidebar.follow_shell("/four".into());
+    sidebar.follow_shell("/five".into());
+    settle();
+    let (path, four) = expect_listing(&mut rx);
+    assert_eq!(path, "/four");
+    assert!(
+        rx.try_recv().is_err(),
+        "/five asked for while /four is pending"
+    );
+
+    sidebar.inner.widgets.path_entry.set_text("/manual");
+    sidebar
+        .inner
+        .widgets
+        .path_entry
+        .emit_by_name::<()>("activate", &[]);
+    let (path, manual) = expect_listing(&mut rx);
+    assert_eq!(path, "/manual", "the user's directory waited");
+
+    four.send(Ok(Vec::new())).unwrap();
+    manual.send(Ok(Vec::new())).unwrap();
+    settle();
+    assert!(
+        rx.try_recv().is_err(),
+        "an older shell report replaced the directory opened by hand"
+    );
+    sidebar.detach();
+    settle();
 }
 
 /// A local tab's sidebar reads nothing until it is shown. Then it

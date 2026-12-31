@@ -81,6 +81,9 @@ struct SidebarInner {
     /// A transfer ended while one was: the directory is listed once more
     /// when the last of them has answered.
     relist_wanted: Cell<bool>,
+    /// The newest shell directory to list once the listings on their way
+    /// answer (doc 07 §Following the shell).
+    follow_pending: RefCell<Option<String>>,
 }
 
 /// One attached SFTP task: its client, and the never-blocking sender its
@@ -163,6 +166,7 @@ impl SftpSidebar {
             writers: Writers::default(),
             listings_pending: Cell::new(0),
             relist_wanted: Cell::new(false),
+            follow_pending: RefCell::new(None),
         });
         inner.connect_signals();
         inner.connect_drops();
@@ -650,6 +654,8 @@ impl SidebarInner {
 
     /// Queue a `Cd` and apply the listing (or the error) when it answers.
     fn cd(self: &Rc<Self>, path: String) {
+        // A listing going out now supersedes any remembered shell directory.
+        self.follow_pending.take();
         let path = if self.local {
             let home = glib::home_dir();
             local_target(
@@ -681,12 +687,19 @@ impl SidebarInner {
         }
     }
 
-    /// A listing answered. With none left on its way, send the one that
-    /// transfers ending meanwhile called for.
+    /// A listing answered. With none left on its way, list the newest shell
+    /// directory remembered meanwhile, or the one transfers ending asked for.
     fn listing_ended(self: &Rc<Self>) {
         self.listings_pending.set(self.listings_pending.get() - 1);
-        if self.listings_pending.get() == 0 && self.relist_wanted.take() && self.client().is_some()
-        {
+        if self.listings_pending.get() != 0 {
+            return;
+        }
+        if let Some(path) = self.follow_pending.take() {
+            if self.client().is_some() {
+                self.relist_wanted.set(false);
+                self.cd(path);
+            }
+        } else if self.relist_wanted.take() && self.client().is_some() {
             self.refresh();
         }
     }

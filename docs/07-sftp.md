@@ -341,6 +341,10 @@ Rules both sources share:
 - A directory the SFTP user cannot list shows the usual inline error and
   leaves the listing where it was. A foreground process the probe cannot
   read (`su`, `sudo`) leaves the answer at the shell's own directory.
+- While a listing is unanswered, shell moves do not queue more listings:
+  only the newest reported directory is asked for once it answers, while a
+  directory the user opens by hand is listed at once and drops that
+  remembered one.
 
 Where probing cannot work, a prompt hook sending OSC 7 still does, e.g.
 bash's `PROMPT_COMMAND='printf "\e]7;file://%s%s\a" "$HOSTNAME" "$PWD"'`
