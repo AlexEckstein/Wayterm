@@ -23,6 +23,7 @@ fn session() -> SessionConfig {
 
 #[test]
 fn spec_maps_the_row_with_plan_defaults() {
+    assert_eq!(DEFAULT_PORT, 3389);
     let spec = spec_from_session(&session(), None);
     assert_eq!(spec.host, "rdp.example.lan");
     assert_eq!(spec.port, 3389);
@@ -33,6 +34,11 @@ fn spec_maps_the_row_with_plan_defaults() {
     assert!(!spec.audio);
     assert!(spec.clipboard && spec.fonts && spec.printer && spec.compression);
     assert_eq!(spec.cert_arg, None);
+    // Nothing optional in the row: no domain or depth, and without options
+    // compression is on whatever the row's own flag says.
+    let bare = spec_from_session(&SessionConfig::default(), None);
+    assert_eq!((bare.domain, bare.depth), (None, None));
+    assert!(bare.compression);
 }
 
 #[test]
@@ -55,6 +61,13 @@ fn spec_honors_explicit_options_and_geometry() {
     assert!(spec.audio);
     assert!(!spec.clipboard && !spec.fonts && !spec.printer && !spec.compression);
     assert_eq!(spec.cert_arg.as_deref(), Some("token"));
+    session.rdp_options = Some(RdpOptions {
+        audio: false,
+        clipboard: false,
+        fonts: false,
+        printer: true,
+    });
+    assert!(spec_from_session(&session, None).printer);
 }
 
 #[test]
@@ -62,7 +75,16 @@ fn version_warning_fires_below_3_20() {
     for version in ["2.0.0", "3.5.1", "3.15.0", "3.19.9"] {
         assert!(warn_below(version), "{version}");
     }
-    for version in ["3.20.0", "3.21.1", "4.0.0", "", "not-a-version", "3"] {
+    for version in [
+        "3.20.0",
+        "3.20",
+        "3.21.1",
+        "4.0.0",
+        "",
+        "not-a-version",
+        "three.fifteen",
+        "3",
+    ] {
         assert!(!warn_below(version), "{version}");
     }
 }
