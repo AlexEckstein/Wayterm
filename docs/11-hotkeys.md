@@ -186,12 +186,13 @@ checked rebind and reset (`Reject` or `Override`), enable/disable,
 persistence and JSON export.
 
 `install(window, hosts)` adds the dispatcher (§Dispatch) to the main
-window. Each `ContextHost` says when one context is active, checked at
-each key press; the main window hosts `terminal` (a live terminal, focus
-not in a text field), and `session_tree` and `sftp` on their panels'
-widgets. Global needs no host; a context without one stays unbound.
-Disabled and unbound actions hold a never-trigger. Installing again
-replaces the controller.
+window. It is the GTK side of the engine and lives, with `ContextHost`,
+in `src/hotkeys/dispatch.rs`. Each `ContextHost` says when one context is
+active, checked at each key press; the main window hosts `terminal` (a
+live terminal, focus not in a text field), and `session_tree` and `sftp`
+on their panels' widgets. Global needs no host; a context without one
+stays unbound. Disabled and unbound actions hold a never-trigger.
+Installing again replaces the controller.
 
 Once installed, `rebind`/`rebind_with`,
 `reset_to_default`/`reset_to_default_with` and `set_enabled` swap only the
