@@ -128,6 +128,7 @@ mod gtk_tests {
         super::panels::side_dock::gtk_tests::icon_tabs_switch_the_panel();
         super::panels::side_dock::gtk_tests::the_panel_is_as_wide_as_its_page();
         super::panels::side_dock::gtk_tests::sftp_panel_follows_the_current_tab();
+        super::panels::side_dock::gtk_tests::hiding_the_panel_focuses_the_current_tab();
         super::dialogs::host_picker::gtk_tests::picker_opens_the_selected_host();
         super::panels::macro_editor::gtk_tests::editor_rows_follow_the_draft();
         super::panels::macro_editor::gtk_tests::pauses_ignore_the_wheel();

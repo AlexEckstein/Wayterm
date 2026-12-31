@@ -309,6 +309,14 @@ impl SessionTab {
         Some(bridge)
     }
 
+    /// Give the current tab the keyboard, as moving to it does: its terminal,
+    /// or a VNC tab's desktop.
+    pub(in crate::ui) fn focus_current(notebook: &gtk4::Notebook) {
+        if let Some(page) = current_page(notebook) {
+            terminal::focus_terminal(notebook, &page);
+        }
+    }
+
     /// The current tab's terminal, once connected (the terminal actions'
     /// target).
     pub fn active_terminal(notebook: &gtk4::Notebook) -> Option<Arc<dyn TerminalBackend>> {
