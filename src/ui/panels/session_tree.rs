@@ -1,8 +1,8 @@
 //! The session tree sidebar: folders and saved sessions with a right-click
 //! CRUD menu (sessions can also be cloned); sessions and folders drag onto
 //! folders to move (doc 09 §Session tree). Rows draw their icon by name
-//! from the icon theme (`ui::icons`). [`collect_rows`] is the display-free
-//! part.
+//! from the icon theme (`ui::icons`). The rows, the move rules and cloning
+//! are display-free, in `model`.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -19,77 +19,13 @@ use crate::ui::dialogs::key_setup;
 use crate::ui::dialogs::session::{
     SecretActions, SessionDialog, collect_folders, collect_peer_sessions,
 };
-use crate::ui::icons::{FOLDER_ICON, resolve_icon, session_type_icon};
+use crate::ui::icons::resolve_icon;
 use crate::ui::tabs::key_offer::KEY_SETUP_ACTION;
 use crate::ui::widgets::{confirm, data, prompt_text, set_data, window_of};
 
-/// One row of the tree, in display order.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SessionRow {
-    pub id: i64,
-    pub is_folder: bool,
-    pub name: String,
-    /// The stored icon name; `None` = `default_icon`.
-    pub icon: Option<String>,
-    pub default_icon: &'static str,
-    pub parent_id: Option<i64>,
-}
-
-/// The whole tree depth-first: at each level folders first, then sessions,
-/// each by `sort_order` then name. A folder or session that cannot be read is
-/// left out, a folder with all it holds; the error is returned only when that
-/// leaves nothing to list.
-pub fn collect_rows(store: &SessionStore) -> rusqlite::Result<Vec<SessionRow>> {
-    /// What a listing of folder `parent` gave, with the first error met
-    /// noted in `failed`.
-    fn readable<T>(
-        listing: rusqlite::Result<(Vec<T>, Option<rusqlite::Error>)>,
-        parent: Option<i64>,
-        failed: &mut Option<rusqlite::Error>,
-    ) -> Vec<T> {
-        let (rows, error) = listing.unwrap_or_else(|err| {
-            tracing::warn!(folder = ?parent, error = %err, "failed to load part of a folder");
-            (Vec::new(), Some(err))
-        });
-        *failed = failed.take().or(error);
-        rows
-    }
-    fn walk(
-        store: &SessionStore,
-        parent: Option<i64>,
-        rows: &mut Vec<SessionRow>,
-        failed: &mut Option<rusqlite::Error>,
-    ) {
-        for folder in readable(store.list_readable_folders(parent), parent, failed) {
-            let id = folder.id;
-            rows.push(SessionRow {
-                id,
-                is_folder: true,
-                name: folder.name,
-                icon: folder.icon,
-                default_icon: FOLDER_ICON,
-                parent_id: parent,
-            });
-            walk(store, Some(id), rows, failed);
-        }
-        for session in readable(store.list_readable_sessions(parent), parent, failed) {
-            rows.push(SessionRow {
-                id: session.id,
-                is_folder: false,
-                default_icon: session_type_icon(&session.session_type),
-                name: session.name,
-                icon: session.icon,
-                parent_id: parent,
-            });
-        }
-    }
-    let (mut rows, mut failed) = (Vec::new(), None);
-    walk(store, None, &mut rows, &mut failed);
-    match failed {
-        Some(err) if rows.is_empty() => Err(err),
-        _ => Ok(rows),
-    }
-}
+mod model;
+use model::{Dragged, can_move, move_item};
+pub use model::{SessionRow, cloned_session, collect_rows};
 
 /// One item of the list model, boxed in a `glib::BoxedAnyObject`.
 struct Node {
@@ -110,15 +46,6 @@ fn node_of(item: &glib::Object) -> Option<glib::BoxedAnyObject> {
         Some(row) => row.item()?.downcast().ok(),
         None => item.clone().downcast().ok(),
     }
-}
-
-/// What a tree drag carries. Its own GType, so only drags out of this
-/// tree reach its drop targets.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, glib::Boxed)]
-#[boxed_type(name = "WaytermTreeDrag")]
-enum Dragged {
-    Session(i64),
-    Folder(i64),
 }
 
 /// The selected row: `(id, is_folder, name)`.
@@ -299,56 +226,14 @@ impl SessionTree {
         }
     }
 
-    /// Whether moving `dragged` into `folder` (`None` = root) would change
-    /// anything: it is elsewhere, and a folder is not going into itself or
-    /// one of its sub-folders.
-    fn can_move(&self, dragged: Dragged, folder: Option<i64>) -> bool {
-        match dragged {
-            Dragged::Session(id) => self
-                .store
-                .get_session(id)
-                .is_ok_and(|config| config.folder_id != folder),
-            Dragged::Folder(id) => {
-                if !self
-                    .store
-                    .get_folder(id)
-                    .is_ok_and(|moved| moved.parent_id != folder)
-                {
-                    return false;
-                }
-                // Walk up from the target; meeting `id` means a cycle.
-                let mut seen = HashSet::new();
-                let mut current = folder;
-                while let Some(ancestor) = current {
-                    if ancestor == id || !seen.insert(ancestor) {
-                        return false;
-                    }
-                    current = self
-                        .store
-                        .get_folder(ancestor)
-                        .ok()
-                        .and_then(|f| f.parent_id);
-                }
-                true
-            }
-        }
-    }
-
     /// Move `dragged` into `folder` (`None` = root), keep that folder
     /// open, and refresh once idle — callers are drop handlers on the very
     /// rows the refresh replaces. False if nothing moved.
     fn move_to(&self, dragged: Dragged, folder: Option<i64>) -> bool {
-        if !self.can_move(dragged, folder) {
+        if !can_move(&self.store, dragged, folder) {
             return false;
         }
-        let result = match dragged {
-            Dragged::Session(id) => self.store.get_session(id).and_then(|mut config| {
-                config.folder_id = folder;
-                self.store.update_session(&config).map(|()| true)
-            }),
-            Dragged::Folder(id) => self.store.move_folder(id, folder),
-        };
-        match result {
+        match move_item(&self.store, dragged, folder) {
             Ok(true) => {}
             Ok(false) => return false,
             Err(err) => {
@@ -728,17 +613,6 @@ impl SessionTree {
     }
 }
 
-/// A copy of `config` to insert as a new session: same folder and
-/// settings, named "`<name> (copy)`", without the id.
-/// Keyring secrets are keyed on the session id and stay with the original.
-pub fn cloned_session(config: &SessionConfig) -> SessionConfig {
-    SessionConfig {
-        id: 0,
-        name: format!("{} (copy)", config.name),
-        ..config.clone()
-    }
-}
-
 /// The name New Folder creates from what was typed: trimmed, and `None`,
 /// which creates nothing, if that leaves it blank.
 fn folder_name(typed: &str) -> Option<&str> {
@@ -794,7 +668,7 @@ fn drop_target(
         move |target: &gtk4::DropTarget, _: f64, y: f64| {
             let dragged = target.value().and_then(|value| value.get::<Dragged>().ok());
             match (dragged, folder_of(y)) {
-                (Some(dragged), Some(folder)) if tree.can_move(dragged, folder) => {
+                (Some(dragged), Some(folder)) if can_move(&tree.store, dragged, folder) => {
                     gdk::DragAction::MOVE
                 }
                 _ => gdk::DragAction::empty(),
@@ -1106,9 +980,9 @@ pub(in crate::ui) mod gtk_tests {
         assert!(1_i64.to_value().get::<Dragged>().is_err());
 
         // A into itself or its child B: refused; B already in A: no-op.
-        assert!(!tree.can_move(Dragged::Folder(a), Some(a)));
-        assert!(!tree.can_move(Dragged::Folder(a), Some(b)));
-        assert!(!tree.can_move(Dragged::Folder(b), Some(a)));
+        assert!(!can_move(&tree.store, Dragged::Folder(a), Some(a)));
+        assert!(!can_move(&tree.store, Dragged::Folder(a), Some(b)));
+        assert!(!can_move(&tree.store, Dragged::Folder(b), Some(a)));
         assert!(!tree.move_to(Dragged::Folder(a), Some(b)));
         assert_eq!(store.get_folder(a).unwrap().parent_id, None);
 
