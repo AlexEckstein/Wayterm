@@ -452,7 +452,14 @@ impl Embed {
     /// overlay and the connecting view on it.
     fn maintain(self, attempt: &Attempt) -> (gtk4::Overlay, gtk4::Widget) {
         if let Some((conn, container)) = self.x11 {
-            start_maintenance(attempt, &self.area, conn, self.host_xid, container);
+            let watched = attempt.clone();
+            start_maintenance(
+                move || watched.live(),
+                &self.area,
+                conn,
+                self.host_xid,
+                container,
+            );
         }
         (self.overlay, self.status)
     }
@@ -723,10 +730,10 @@ fn digest_tail(digest: &[String]) -> Option<String> {
 }
 
 /// Start child discovery, visibility, configure, and focus maintenance for
-/// our tracked window. Every callback stops itself once the attempt is
-/// superseded or its page is gone.
+/// our tracked window. `live` says whether the attempt behind it still is:
+/// every callback stops itself once it is superseded or its page is gone.
 fn start_maintenance(
-    attempt: &Attempt,
+    live: impl Fn() -> bool + Clone + 'static,
     area: &gtk4::DrawingArea,
     conn: RustConnection,
     host: u32,
@@ -761,10 +768,9 @@ fn start_maintenance(
         area.connect_resize(move |area, _, _| maintainer.sync(area, area.is_mapped()));
     }
     {
-        let (attempt, maintainer, weak_area) =
-            (attempt.clone(), maintainer.clone(), area.downgrade());
+        let (live, maintainer, weak_area) = (live.clone(), maintainer.clone(), area.downgrade());
         glib::timeout_add_local(CONFIGURE_POLL, move || {
-            let (true, Some(area)) = (attempt.live(), weak_area.upgrade()) else {
+            let (true, Some(area)) = (live(), weak_area.upgrade()) else {
                 return glib::ControlFlow::Break;
             };
             maintainer.discover();
@@ -778,9 +784,9 @@ fn start_maintenance(
     // left alone.
     let clicks = glib::MainContext::default()
         .spawn_local(follow_clicks(maintainer.clone(), area.downgrade()));
-    let (attempt, weak_area) = (attempt.clone(), area.downgrade());
+    let weak_area = area.downgrade();
     glib::timeout_add_local(FOCUS_POLL, move || {
-        let (true, Some(area)) = (attempt.live(), weak_area.upgrade()) else {
+        let (true, Some(area)) = (live(), weak_area.upgrade()) else {
             clicks.abort();
             return glib::ControlFlow::Break;
         };
