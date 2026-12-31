@@ -165,6 +165,24 @@ impl RuleEditor {
         }
     }
 
+    /// Switch off every running forward that no listed row stands for: the
+    /// forward of a removed or edited rule, which no toggle can reach.
+    pub(crate) fn switch_off_unlisted(&self) {
+        let Some(source) = self.live.as_ref().and_then(|live| live.source.as_ref()) else {
+            return;
+        };
+        // Removed rows stand for none.
+        let listed: Vec<_> = self
+            .rows
+            .borrow()
+            .iter()
+            .filter_map(|row| row.bound.get())
+            .collect();
+        for rule_id in (0..source.rules().len()).filter(|id| !listed.contains(id)) {
+            source.set_rule_enabled(rule_id, false);
+        }
+    }
+
     /// [`Self::refresh`] for the rows' own handlers, which must not keep the
     /// rows alive.
     fn refresher(&self) -> impl Fn() + Clone + 'static {

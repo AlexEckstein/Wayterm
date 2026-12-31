@@ -11,7 +11,8 @@
 //! running forward with its kind, bind and remote, one to one: the engine
 //! runs the rules of the connect, which the stored ones may no longer match.
 //! On OK, [`TunnelsDialog::run`] hands the validated rules to the caller to
-//! save, and stays open if that fails.
+//! save, and stays open if that fails. Once they are saved, it switches off
+//! the running forwards that no row stands for.
 //!
 //! Remote/Dynamic rows carry the unsupported-kind note and never arm an
 //! engine control (doc 04 §Limitations); only Local rows start listeners.
@@ -156,9 +157,9 @@ impl TunnelsDialog {
         }
     }
 
-    /// Run modally. OK hands the validated rules to `save` and closes once
-    /// they are saved; a rejected row or a failed save keeps the dialog open
-    /// on the reason.
+    /// Run modally. OK hands the validated rules to `save` and, once they are
+    /// saved, stops the forwards without a row and closes; a rejected row or a
+    /// failed save keeps the dialog open on the reason, and stops nothing.
     pub fn run(self, save: impl Fn(Vec<ForwardRule>) -> Result<(), String> + 'static) {
         let ok = gtk4::Button::with_label("OK");
         let cancel = self.modal.button("Cancel", || None);
@@ -173,7 +174,10 @@ impl TunnelsDialog {
                     save(rules).map_err(|reason| format!("Could not save the rules: {reason}"))
                 });
                 match saved {
-                    Ok(()) => window.close(),
+                    Ok(()) => {
+                        rules.switch_off_unlisted();
+                        window.close();
+                    }
                     Err(message) => error.set_text(&message),
                 }
             });
@@ -401,6 +405,64 @@ pub(in crate::ui) mod gtk_tests {
         assert!(!dialog.rules.drafts()[1].enabled);
         engine.stop();
         dialog.modal.window.close();
+
+        ok_stops_the_forwards_no_saved_row_stands_for();
+    }
+
+    /// A removed or edited rule leaves its forward without a row, so nothing
+    /// could stop it: OK does, once the rules are saved. A save that fails
+    /// stops nothing. Needs a tokio runtime entered.
+    fn ok_stops_the_forwards_no_saved_row_stands_for() {
+        let rule = |bind_port| ForwardRule {
+            kind: ForwardKind::Local,
+            bind_addr: "127.0.0.1".to_string(),
+            bind_port,
+            remote_host: "db.lan".to_string(),
+            remote_port: 5432,
+            enabled: true,
+        };
+        let open = |port| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        for save_fails in [true, false] {
+            let (removed, edited, kept) = (free_port(), free_port(), free_port());
+            let rules = vec![rule(removed), rule(edited), rule(kept)];
+            let (engine, bridge, _events) = serving(rules.clone());
+            let session = SessionConfig {
+                forward_rules: Some(rules),
+                ..session_with_rules()
+            };
+            let parent = gtk4::Window::new();
+            let dialog = TunnelsDialog::new(&parent, &session, Some(bridge));
+
+            // Remove is the last widget of a row.
+            let list_row = dialog.rules.widget().row_at_index(0).expect("first row");
+            let remove = list_row
+                .child()
+                .and_then(|hbox| hbox.last_child())
+                .and_downcast::<gtk4::Button>()
+                .expect("its Remove button");
+            remove.emit_clicked();
+            let new_port = free_port().to_string();
+            dialog.rules.rows()[1].bind_port.set_text(&new_port);
+
+            let window = dialog.modal.window.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(ok) = window.default_widget().and_downcast::<gtk4::Button>() {
+                    ok.emit_clicked();
+                }
+                window.close();
+            });
+            dialog.run(move |_| match save_fails {
+                true => Err("database or disk is full".to_string()),
+                false => Ok(()),
+            });
+            assert_eq!(
+                (open(removed), open(edited), open(kept)),
+                (save_fails, save_fails, true),
+                "(removed, edited, kept) ports open after OK; save fails: {save_fails}"
+            );
+            engine.stop();
+            parent.destroy();
+        }
     }
 
     /// A toggle applies at once and Cancel does not take it back, so a row's

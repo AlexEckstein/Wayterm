@@ -72,9 +72,10 @@ pub const HELP_ENTRIES: [(&str, &str); 9] = [
     ("Remove", "Deletes the rule."),
     (
         "Saving",
-        "OK saves the rules; Cancel discards edits. New or changed rules take \
-         effect at the tab's next connect, a reconnect included. Tunnels close \
-         with their tab.",
+        "OK saves the rules and stops the forward of a rule you removed or \
+         changed; Cancel discards edits. New or changed rules take effect at \
+         the tab's next connect, a reconnect included. Tunnels close with their \
+         tab.",
     ),
 ];
 

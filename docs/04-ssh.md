@@ -851,12 +851,15 @@ tooltip points out where the two differ. Offline, the dialog still opens for
 editing and every status reads "no active connection". Add rule and Remove
 edit the list; OK validates (ports 1–65535, required fields) and saves the
 rules to the session row, and a save that fails keeps the dialog open with
-the reason. A rule whose fields were left as loaded is saved as it was, so a
-stored Remote or Dynamic rule, or an empty bind address, does not hold up a
-save; newly choosing Remote or Dynamic is refused. A help popover explains
-each control. The session dialog's SSH group embeds the same rule editor,
-so both accept exactly the same input. The dialog holds the tab's engine,
-and so its connection, only while it is open.
+the reason. Once they are saved, OK switches off every running forward that
+no row stands for, so the forward of a removed or changed rule stops
+listening; Cancel, and a save that fails, stop nothing. A rule whose fields
+were left as loaded is saved as it was, so a stored Remote or Dynamic rule,
+or an empty bind address, does not hold up a save; newly choosing Remote or
+Dynamic is refused. A help popover explains each control. The session
+dialog's SSH group embeds the same rule editor, so both accept exactly the
+same input. The dialog holds the tab's engine, and so its connection, only
+while it is open.
 
 ## Version anchors
 
@@ -974,8 +977,10 @@ Re-verify these when bumping a dependency; these APIs have moved before.
 - Tunnels exist only while a tab is open; there are no tunnel-only
   sessions.
 - A running forward whose rule was removed or changed since the connect has
-  no row in the Tunnels dialog, so it cannot be stopped there: it runs until
-  the tab reconnects or closes.
+  no row in the Tunnels dialog. OK there stops it, on the current tab's
+  connection only: saving in the session dialog stops nothing, and another
+  tab of the same session keeps its own forwards until its Tunnels dialog is
+  saved, or it reconnects or closes.
 - A Tunnels dialog left open while the connection drops stays with that
   connection: open it again to see and toggle the forwards of the next one.
 - The Tunnels button follows tab switches, not the store: a session deleted
