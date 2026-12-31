@@ -3,8 +3,7 @@
 //! driven by a [`ForwardStatusSource`].
 //!
 //! The dialog takes an `Option<Arc<dyn ForwardStatusSource>>`. With `None`
-//! (not connected, or a non-SSH session) it still opens for offline
-//! editing, every status cell reads "no active connection", and engine
+//! (not connected) it still opens for offline editing, every status cell reads "no active connection", and engine
 //! controls stay insensitive. With `Some`, the enable toggle applies live
 //! through [`ForwardStatusSource::set_rule_enabled`] and status arrives on
 //! an unbounded channel drained on the main context. Each row stands for the
@@ -227,10 +226,18 @@ pub(in crate::ui) mod gtk_tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
+    use gtk4::gio;
+
     use super::*;
-    use crate::store::model::ForwardKind;
+    use crate::hotkeys::HotkeyEngine;
+    use crate::store::SessionStore;
+    use crate::store::model::{ForwardKind, SessionType};
     use crate::transport::forward::{ChannelOpener, ForwardEngine};
     use crate::transport::types::TransportError;
+    use crate::ui::dialogs::host_picker::local_shell_session;
+    use crate::ui::main_window::MainWindow;
+    use crate::ui::settings;
+    use crate::ui::tabs::SessionTab;
     use model::KIND_INDEX_REMOTE;
     use status_source::{ForwardEvent, ForwardState};
 
@@ -479,6 +486,69 @@ pub(in crate::ui) mod gtk_tests {
             "(still open, message) after the failure"
         );
         assert_eq!(seen.get(1).map(|(open, _)| *open), Some(false), "retried");
+    }
+
+    /// The first notebook at or below `widget`: the main window's tabs.
+    fn notebook_in(widget: &gtk4::Widget) -> Option<gtk4::Notebook> {
+        widget.clone().downcast().ok().or_else(|| {
+            std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                .find_map(|child| notebook_in(&child))
+        })
+    }
+
+    /// Forward rules only ever start on an SSH session, so the action, and
+    /// the header button with it, is off on every other tab.
+    pub(in crate::ui) fn the_action_is_on_only_for_a_stored_ssh_tab() {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _entered = runtime.enter();
+        let app = gtk4::Application::new(
+            Some("com.alex-eckstein.wayterm.tunnels-test"),
+            gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gio::Cancellable>).expect("register");
+        let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+        store
+            .set_setting(settings::backup::IMPORT_OFFERED_KEY, "1")
+            .expect("setting");
+        let hotkeys = Rc::new(RefCell::new(HotkeyEngine::new()));
+        let main = MainWindow::new(&app, store.clone(), hotkeys);
+        let window = main.window().clone();
+        let notebook = notebook_in(window.upcast_ref()).expect("the tabs");
+        let on = || window.is_action_enabled(TUNNELS_ACTION);
+        // Neither has a host, so nothing is dialled.
+        let open = |name: &str, session_type| {
+            let config = SessionConfig {
+                name: name.into(),
+                session_type,
+                ..Default::default()
+            };
+            let id = store.insert_session(&config).expect("insert");
+            let config = store.get_session(id).expect("the row");
+            SessionTab::open(&notebook, &config, &store);
+            (id, on())
+        };
+
+        let on_home = on();
+        let (web, on_ssh) = open("web", SessionType::SSH);
+        let (_, on_vnc) = open("desk", SessionType::VNC);
+        SessionTab::open(&notebook, &local_shell_session(), &store);
+        assert_eq!(
+            (on_home, on_ssh, on_vnc, on()),
+            (false, true, false, false),
+            "(Home, SSH tab, VNC tab, unsaved shell tab)"
+        );
+        notebook.set_current_page(Some(1));
+        assert!(on(), "back on the SSH tab");
+        // Its session gone, a click opens nothing and greys the button.
+        store.delete_session(web).expect("delete");
+        gio::prelude::ActionGroupExt::activate_action(&window, TUNNELS_ACTION, None);
+        assert!(!on());
+
+        while notebook.n_pages() > 1 {
+            notebook.remove_page(Some(1));
+        }
+        assert!(!on(), "no tab left");
+        window.destroy();
     }
 
     pub(in crate::ui) fn rows_status_and_toggle() {

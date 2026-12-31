@@ -78,8 +78,8 @@ pub const HELP_ENTRIES: [(&str, &str); 9] = [
     ),
 ];
 
-/// The status cell when the dialog has no engine to ask (offline or a
-/// non-SSH session): editing still works, live state does not.
+/// The status cell when the dialog has no engine to ask (offline): editing
+/// still works, live state does not.
 pub const OFFLINE_STATUS: &str = "no active connection";
 
 /// The status cell of a row whose forward the connection does not run.

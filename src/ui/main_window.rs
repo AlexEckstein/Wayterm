@@ -388,20 +388,34 @@ fn auto_hide_home(notebook: &gtk4::Notebook, home: &gtk4::Label) {
 }
 
 /// `win.tunnels`: the current session tab's Tunnels dialog, live when the
-/// tab's forward engine is armed, offline otherwise (no tab: no-op). OK
-/// saves the rules to the session row.
+/// tab's forward engine is armed, offline otherwise. It is on only while the
+/// current tab is an SSH session from the store, the one kind whose rules
+/// ever start. OK saves the rules to the session row.
 fn install_tunnels_action(
     window: &gtk4::ApplicationWindow,
     notebook: &gtk4::Notebook,
     store: &Rc<SessionStore>,
 ) {
+    // The stored session a tab shows, if its forward rules can start.
+    let forwarding = {
+        let store = store.clone();
+        move |id: Option<i64>| {
+            let config = store.get_session(id?).ok()?;
+            (config.session_type == crate::store::model::SessionType::SSH).then_some(config)
+        }
+    };
     let action = gio::SimpleAction::new(tunnels::TUNNELS_ACTION, None);
+    action.set_enabled(forwarding(tabs::current_session_id(notebook)).is_some());
+    notebook.connect_switch_page({
+        let (action, forwarding) = (action.clone(), forwarding.clone());
+        // The notebook still reads as on the old page here.
+        move |_, page, _| action.set_enabled(forwarding(tabs::session_id_of(page)).is_some())
+    });
     let (notebook, store, parent) = (notebook.clone(), store.clone(), window.clone());
-    action.connect_activate(move |_, _| {
-        let Some(id) = crate::ui::tabs::current_session_id(&notebook) else {
-            return;
-        };
-        let Ok(config) = store.get_session(id) else {
+    action.connect_activate(move |action, _| {
+        let Some(config) = forwarding(tabs::current_session_id(&notebook)) else {
+            // The row has gone, or changed type, since the tab was shown.
+            action.set_enabled(false);
             return;
         };
         let source = SessionTab::current_forward_source(&notebook);

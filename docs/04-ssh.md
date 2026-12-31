@@ -818,12 +818,14 @@ The SSH tab's connect flow owns one `ForwardEngine` per live connection
 ### Tunnels dialog
 
 The header bar's **Tunnels…** button opens the current session tab's
-Tunnels dialog (`src/ui/dialogs/tunnels.rs`): one row per rule with its
-kind, bind, remote, Enabled toggle and live status. While the tab is
-connected, a row stands for the running forward with its kind, bind and
-remote, one row to a forward: the status and the Enabled box show that
-forward's, and toggling Enabled applies to it at once. A row that describes
-none, because it was added or changed since the connect, reads "Not running"
+Tunnels dialog (`src/ui/dialogs/tunnels.rs`). It is greyed unless that tab
+is an SSH session from the store: on Home, a "+" shell, and local, serial,
+VNC and RDP tabs it is off. The dialog has one row per rule with its kind,
+bind, remote, Enabled toggle and live status. While the tab is connected, a
+row stands for the running forward with its kind, bind and remote, one row
+to a forward: the status and the Enabled box show that forward's, and
+toggling Enabled applies to it at once. A row that describes none, because
+it was added or changed since the connect, reads "Not running"
 and its Enabled box reaches no forward: new or changed rules take effect at
 the tab's next connect, a reconnect included. OK saves a box's setting only
 where it was clicked; otherwise the rule keeps the one it had, which a
@@ -834,9 +836,9 @@ rules to the session row, and a save that fails keeps the dialog open with
 the reason. A rule whose fields were left as loaded is saved as it was, so a
 stored Remote or Dynamic rule, or an empty bind address, does not hold up a
 save; newly choosing Remote or Dynamic is refused. A help popover explains
-each control. The session dialog's SSH group embeds the
-same rule editor, so both accept exactly the same input. The dialog holds
-the tab's engine, and so its connection, only while it is open.
+each control. The session dialog's SSH group embeds the same rule editor,
+so both accept exactly the same input. The dialog holds the tab's engine,
+and so its connection, only while it is open.
 
 ## Version anchors
 
@@ -958,6 +960,9 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   the tab reconnects or closes.
 - A Tunnels dialog left open while the connection drops stays with that
   connection: open it again to see and toggle the forwards of the next one.
+- The Tunnels button follows tab switches, not the store: a session deleted
+  or given another type while its tab is shown is noticed at the next switch,
+  or by a click, which then only greys the button.
 - Plain (non-tmux) shells on one shared connection cannot be told apart
   by the SFTP sidebar's directory probe (doc 07 §Limitations).
 - Server figures need a POSIX `sh`: a Windows OpenSSH server, or a
