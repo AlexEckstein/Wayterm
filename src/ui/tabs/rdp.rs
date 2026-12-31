@@ -49,9 +49,9 @@ use crate::transport::credentials::CredentialManager;
 use crate::transport::types::TransportState;
 use crate::ui::dialogs::auth::run_on_gtk_main_thread;
 use crate::ui::tabs::{
-    NO_HOST, NO_USERNAME, connecting_view, credential_manager, current_gen, current_page, filled,
-    notice_view, page_store, publish_status, set_terminal_area, show_disconnected, show_error_view,
-    show_failure, start_connect, state,
+    NO_HOST, NO_USERNAME, bump_gen, connecting_view, credential_manager, current_gen, current_page,
+    filled, notice_view, page_store, publish_status, set_terminal_area, show_disconnected,
+    show_error_view, show_failure, start_connect, state,
 };
 use crate::ui::widgets::{centered_label, data_or_default, set_data};
 
@@ -69,10 +69,6 @@ const PASSWORD_SECRET: &str = "rdp_password";
 const ENGINE_KEY: &str = "wayterm-rdp-engine";
 /// Page data key: the connect being started is for a window of its own.
 const SEPARATE_WINDOW_KEY: &str = "wayterm-rdp-separate-window";
-/// Page data key for our own attempt generation (the tab-level generation
-/// cannot be bumped from here, and the overlay Cancel button must still
-/// invalidate a dial in flight).
-const RDP_GEN_KEY: &str = "wayterm-rdp-generation";
 /// How long the acquisition probe may run before it is terminated.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// XID poll interval while waiting for the area to map.
@@ -104,23 +100,21 @@ struct Attempt {
     /// Trimmed, as the dial uses it.
     host: Rc<str>,
     port: u16,
-    tab_gen: u64,
-    our_gen: u64,
+    generation: u64,
     /// Fired when the attempt is cancelled, for its dial on the blocking
     /// pool, which cannot look at the page.
     cancel: CancellationToken,
 }
 
 impl Attempt {
-    /// Attempt `our_gen` of tab generation `tab_gen` on `page`; closing or
-    /// reconnecting the tab cancels it.
+    /// The attempt of tab generation `generation` on `page`; Cancel,
+    /// reconnecting or closing the tab cancels it.
     fn new(
         notebook: &gtk4::Notebook,
         page: &gtk4::Widget,
         session: &Rc<SessionConfig>,
         host: &str,
-        tab_gen: u64,
-        our_gen: u64,
+        generation: u64,
     ) -> Self {
         Self {
             notebook: notebook.clone(),
@@ -128,8 +122,7 @@ impl Attempt {
             session: session.clone(),
             host: host.into(),
             port: session.port.unwrap_or(DEFAULT_PORT),
-            tab_gen,
-            our_gen,
+            generation,
             cancel: state(page).attempt.borrow().child_token(),
         }
     }
@@ -138,7 +131,7 @@ impl Attempt {
     fn page(&self) -> Option<gtk4::Widget> {
         self.page
             .upgrade()
-            .filter(|page| current_gen(page) == self.tab_gen && rdp_gen_value(page) == self.our_gen)
+            .filter(|page| current_gen(page) == self.generation)
     }
 
     fn live(&self) -> bool {
@@ -163,21 +156,6 @@ impl Attempt {
     fn disconnected(&self, page: &gtk4::Widget) {
         show_disconnected(page, &self.host, self.port);
     }
-}
-
-fn rdp_gen_slot(page: &gtk4::Widget) -> Rc<Cell<u64>> {
-    data_or_default(page, RDP_GEN_KEY)
-}
-
-fn rdp_gen_value(page: &gtk4::Widget) -> u64 {
-    rdp_gen_slot(page).get()
-}
-
-/// Invalidate our in-flight attempt (overlay Cancel, retry).
-fn bump_rdp_gen(page: &gtk4::Widget) -> u64 {
-    let slot = rdp_gen_slot(page);
-    slot.set(slot.get().wrapping_add(1));
-    slot.get()
 }
 
 /// Whether the connect being started is for a window of its own, not the
@@ -481,7 +459,7 @@ impl Embed {
 }
 
 /// Start (or retry) the RDP connect for `page`; `generation` is the attempt
-/// generation `start_connect` just bumped.
+/// generation its caller just bumped.
 pub(crate) fn start(
     notebook: &gtk4::Notebook,
     page: &gtk4::Widget,
@@ -489,7 +467,6 @@ pub(crate) fn start(
     generation: u64,
 ) {
     retire_slot(page);
-    let our_gen = bump_rdp_gen(page);
     let Some(host) = filled(&session.host) else {
         return show_error_view(notebook, page, session, NO_HOST);
     };
@@ -500,7 +477,7 @@ pub(crate) fn start(
         Ok(probe) => probe,
         Err(message) => return show_error_view(notebook, page, session, &message),
     };
-    let attempt = Attempt::new(notebook, page, session, host, generation, our_gen);
+    let attempt = Attempt::new(notebook, page, session, host, generation);
     if separate_window(page).get() {
         // There is no area to wait for.
         set_terminal_area(
@@ -546,8 +523,7 @@ fn connecting_overlay(attempt: &Attempt, warning: Option<&str>) -> gtk4::Widget 
         let Some(page) = attempt.page() else {
             return;
         };
-        attempt.cancel.cancel();
-        bump_rdp_gen(&page);
+        bump_gen(&page);
         retire_slot(&page);
         attempt.disconnected(&page);
     })
@@ -716,7 +692,7 @@ fn changed_cert(attempt: &Attempt, stored: &str, seen: &str) {
                     "failed to record the RDP certificate's trust"
                 );
             }
-            start(&attempt.notebook, &page, &attempt.session, attempt.tab_gen);
+            start(&attempt.notebook, &page, &attempt.session, bump_gen(&page));
         }
         ChangeChoice::KeepRefusing => attempt.fail(
             &page,
@@ -1148,9 +1124,8 @@ pub(in crate::ui) mod gtk_tests {
         notebook.append_page(&page, None::<&gtk4::Widget>);
         let page: gtk4::Widget = page.upcast();
         let session = Rc::new(SessionConfig::default());
-        let (tab_gen, our_gen) = (current_gen(&page), bump_rdp_gen(&page));
         let host = "rdp.example.lan";
-        let attempt = Attempt::new(notebook, &page, &session, host, tab_gen, our_gen);
+        let attempt = Attempt::new(notebook, &page, &session, host, current_gen(&page));
         (area, attempt)
     }
 
@@ -1414,7 +1389,7 @@ pub(in crate::ui) mod gtk_tests {
 
         // As closing the tab and reconnecting it do.
         let (_, attempt) = open_tab(&notebook);
-        crate::ui::tabs::bump_gen(&attempt.page().expect("live"));
+        bump_gen(&attempt.page().expect("live"));
         assert!(attempt.cancel.is_cancelled(), "the tab left the dial going");
     }
 
@@ -1452,7 +1427,7 @@ pub(in crate::ui) mod gtk_tests {
     fn open_window_instead_is_a_new_connect() {
         use crate::store::SessionStore;
         use crate::store::model::SessionType;
-        use crate::ui::tabs::{SessionTab, bump_gen};
+        use crate::ui::tabs::SessionTab;
 
         if let Err(reason) = usable_freerdp() {
             eprintln!("skipping the separate-window check: {reason}");
@@ -1712,16 +1687,20 @@ pub(in crate::ui) mod gtk_tests {
         let page: gtk4::Widget = gtk4::Paned::new(gtk4::Orientation::Horizontal).upcast();
         notebook.append_page(&page, None::<&gtk4::Widget>);
         let session = Rc::new(SessionConfig::default());
-        let (tab_gen, our_gen) = (current_gen(&page), bump_rdp_gen(&page));
         let host = "rdp.example.lan";
-        let attempt = Attempt::new(&notebook, &page, &session, host, tab_gen, our_gen);
+        let attempt = Attempt::new(&notebook, &page, &session, host, current_gen(&page));
         assert!(attempt.live());
-        bump_rdp_gen(&page);
+        bump_gen(&page);
         assert!(!attempt.live(), "a retry supersedes the attempt");
-        let attempt = Attempt {
-            our_gen: rdp_gen_value(&page),
-            ..attempt
-        };
+
+        let attempt = Attempt::new(&notebook, &page, &session, host, current_gen(&page));
+        let view = connecting_overlay(&attempt, None);
+        let cancel = view.last_child().and_downcast::<gtk4::Button>();
+        assert!(attempt.live());
+        cancel.expect("a Cancel button").emit_clicked();
+        assert!(!attempt.live(), "Cancel ends the attempt");
+
+        let attempt = Attempt::new(&notebook, &page, &session, host, current_gen(&page));
         assert!(attempt.live());
         notebook.remove_page(Some(0));
         drop(page);
