@@ -3,15 +3,15 @@
 //! driven by a [`ForwardStatusSource`].
 //!
 //! The dialog takes an `Option<Arc<dyn ForwardStatusSource>>`. With `None`
-//! (not connected) it still opens for offline editing, every status cell reads "no active connection", and engine
-//! controls stay insensitive. With `Some`, the enable toggle applies live
-//! through [`ForwardStatusSource::set_rule_enabled`] and status arrives on
-//! an unbounded channel drained on the main context. Each row stands for the
+//! (not connected) it still opens for offline editing, every status cell
+//! reads "no active connection", and engine controls stay insensitive. With
+//! `Some`, the enable toggle applies live through
+//! [`ForwardStatusSource::set_rule_enabled`] and status arrives on an
+//! unbounded channel drained on the main context. Each row stands for the
 //! running forward with its kind, bind and remote, one to one: the engine
 //! runs the rules of the connect, which the stored ones may no longer match.
-//! On OK,
-//! [`TunnelsDialog::run`] hands the validated rules to the caller to save,
-//! and stays open if that fails.
+//! On OK, [`TunnelsDialog::run`] hands the validated rules to the caller to
+//! save, and stays open if that fails.
 //!
 //! Remote/Dynamic rows carry the unsupported-kind note and never arm an
 //! engine control (doc 04 §Limitations); only Local rows start listeners.
