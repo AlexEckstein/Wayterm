@@ -652,11 +652,11 @@ impl SessionDialog {
         let forward_rules = RuleEditor::new(None);
         ssh.span(forward_rules.widget());
         for draft in &drafts_from_rules(config.forward_rules.as_ref()) {
-            forward_rules.add(draft, None);
+            forward_rules.add(draft);
         }
         let forward_add = gtk4::Button::with_label("Add forward");
         let for_add = forward_rules.clone();
-        forward_add.connect_clicked(move |_| for_add.add(&ForwardRuleDraft::default(), None));
+        forward_add.connect_clicked(move |_| for_add.add(&ForwardRuleDraft::default()));
         ssh.span(&forward_add);
         let forward_error = error_label();
         ssh.span(&forward_error);
@@ -1075,7 +1075,7 @@ pub(in crate::ui) mod gtk_tests {
             |w, window| {
                 let wait = Duration::from_millis(500);
                 // A forward rule with nothing in it, its message far down.
-                w.forward_rules.add(&ForwardRuleDraft::default(), None);
+                w.forward_rules.add(&ForwardRuleDraft::default());
                 settle_for(wait);
                 let before = in_view(&w.forward_error);
                 click_ok(window);
@@ -1143,7 +1143,7 @@ pub(in crate::ui) mod gtk_tests {
             dialog,
             |_| Ok(1),
             |w, window| {
-                w.forward_rules.add(&ForwardRuleDraft::default(), None);
+                w.forward_rules.add(&ForwardRuleDraft::default());
                 click_ok(window);
                 let as_ssh = window.is_visible();
                 w.session_type.set_selected(TYPE_INDEX_SERIAL);

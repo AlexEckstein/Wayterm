@@ -116,7 +116,7 @@ impl TunnelsDialog {
             source.subscribe(tx);
         }
         for draft in drafts_from_rules(session.forward_rules.as_ref()) {
-            rules.add(&draft, None);
+            rules.add(&draft);
         }
         let error = error_label();
 
@@ -132,7 +132,7 @@ impl TunnelsDialog {
 
         let add = gtk4::Button::with_label("Add rule");
         let for_add = rules.clone();
-        add.connect_clicked(move |_| for_add.add(&ForwardRuleDraft::default(), None));
+        add.connect_clicked(move |_| for_add.add(&ForwardRuleDraft::default()));
 
         let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         set_margins(&vbox, 12);
@@ -397,7 +397,7 @@ pub(in crate::ui) mod gtk_tests {
 
         // A row added here stands for nothing that runs; its box is still
         // there for the rule to be saved.
-        dialog.rules.add(&ForwardRuleDraft::default(), None);
+        dialog.rules.add(&ForwardRuleDraft::default());
         assert_eq!(status(1), "Not running");
         assert!(dialog.rules.rows()[1].enabled.is_sensitive());
         set(1, false);
@@ -501,7 +501,7 @@ pub(in crate::ui) mod gtk_tests {
         rules[0].bind_addr = String::new();
         let editor = RuleEditor::new(None);
         for draft in drafts_from_rules(Some(&rules)) {
-            editor.add(&draft, None);
+            editor.add(&draft);
         }
         assert_eq!(editor.rules(), Ok(rules.clone()));
         // Switching a rule on or off leaves the rest of it as stored.
