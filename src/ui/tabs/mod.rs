@@ -321,10 +321,11 @@ impl SessionTab {
     /// The current tab's input tap, once connected (the macro recorder's
     /// target, doc 12).
     pub fn active_input_tap(notebook: &gtk4::Notebook) -> Option<InputTap> {
-        terminal::existing_terminal_state(&current_page(notebook)?)?
-            .input_tap
-            .borrow()
-            .clone()
+        let state = terminal::existing_terminal_state(&current_page(notebook)?)?;
+        // The tap outlasts the page's terminals: without one, none is typed
+        // into.
+        state.terminal.borrow().as_ref()?;
+        Some(state.input_tap.borrow().clone())
     }
 
     /// `page`'s connected terminal and its session, if it has a terminal
@@ -348,7 +349,7 @@ impl SessionTab {
     ) {
         let state = terminal::terminal_state(page);
         state.terminal.replace(Some(backend));
-        state.input_tap.replace(Some(tap));
+        state.input_tap.replace(tap);
     }
 }
 

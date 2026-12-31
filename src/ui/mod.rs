@@ -179,6 +179,7 @@ mod gtk_tests {
         super::tabs::gtk_tests::a_changed_session_type_is_not_connected();
         super::tabs::gtk_tests::a_reconnect_run_connects_the_session_as_saved_now();
         super::tabs::gtk_tests::the_reconnect_question_names_the_saved_session();
+        super::tabs::gtk_tests::a_recording_follows_its_tab_across_a_reconnect();
         super::tabs::gtk_tests::a_superseded_attempt_is_cancelled();
         super::tabs::gtk_tests::a_failed_transport_ends_the_connection();
         super::tabs::gtk_tests::a_status_view_leaves_no_terminal_to_act_on();

@@ -19,27 +19,38 @@ use crate::terminal::{TerminalEvent, TerminalHandle};
 /// The relay's channel to the pump: the terminal channel's capacity.
 const RELAY_CAPACITY: usize = 256;
 
-/// One terminal's recording switch. Clones share the recording.
+/// A tab's recording switch, over each terminal it has in turn. Clones share
+/// the recording.
 #[derive(Clone, Default)]
 pub struct InputTap {
     recording: Rc<RefCell<Option<Recorder>>>,
 }
 
 impl InputTap {
-    /// Splice a tap into `terminal`'s event path; the returned handle goes
+    /// A new tap, [attached](Self::attach) to `terminal`.
+    pub fn wrap(terminal: TerminalHandle, main_ctx: &glib::MainContext) -> (TerminalHandle, Self) {
+        let tap = Self::default();
+        (tap.attach(terminal, main_ctx), tap)
+    }
+
+    /// Splice the tap into `terminal`'s event path; the returned handle goes
     /// to the pump in its place. The relay runs on `main_ctx` and awaits
     /// room in the pump's channel, so backpressure still reaches the
     /// backend's queue (doc 02 §Backpressure). It ends with the pump.
-    pub fn wrap(terminal: TerminalHandle, main_ctx: &glib::MainContext) -> (TerminalHandle, Self) {
+    pub fn attach(&self, terminal: TerminalHandle, main_ctx: &glib::MainContext) -> TerminalHandle {
         let TerminalHandle {
             backend,
             events: mut upstream,
         } = terminal;
         let (downstream, events) = mpsc::channel(RELAY_CAPACITY);
-        let tap = Self::default();
-        let recording = Rc::clone(&tap.recording);
+        let recording = Rc::clone(&self.recording);
         main_ctx.spawn_local(async move {
             while let Some(event) = upstream.recv().await {
+                // Typed into a terminal whose connection is gone, it reaches
+                // nothing: not part of the recording.
+                if downstream.is_closed() {
+                    break;
+                }
                 if let TerminalEvent::DataOut(data) = &event
                     && let Some(recorder) = recording.borrow_mut().as_mut()
                 {
@@ -50,7 +61,7 @@ impl InputTap {
                 }
             }
         });
-        (TerminalHandle { backend, events }, tap)
+        TerminalHandle { backend, events }
     }
 
     /// Start a fresh recording, dropping any in progress.
@@ -137,10 +148,35 @@ mod tests {
     #[test]
     fn the_relay_ends_with_the_pump() {
         let ctx = glib::MainContext::new();
-        let (tx, handle, _tap) = tapped(&ctx);
+        let (tx, handle, tap) = tapped(&ctx);
+        tap.start_recording();
         drop(handle);
         tx.try_send(data(b"x")).unwrap();
         spin(&ctx);
         assert!(tx.is_closed(), "the backend's sends now fail fast");
+        assert_eq!(tap.stop_recording(), Some(Vec::new()), "it reached nothing");
+    }
+
+    #[test]
+    fn a_recording_goes_on_into_the_next_terminal() {
+        let ctx = glib::MainContext::new();
+        let (first, first_pump, tap) = tapped(&ctx);
+        tap.start_recording();
+        first.try_send(data(b"a")).unwrap();
+        spin(&ctx);
+        drop(first_pump);
+
+        let (second, events) = mpsc::channel(8);
+        let terminal = TerminalHandle {
+            backend: Arc::new(FakeBackend::new()),
+            events,
+        };
+        let _second_pump = tap.attach(terminal, &ctx);
+        second.try_send(data(b"b")).unwrap();
+        spin(&ctx);
+
+        let steps = tap.stop_recording().expect("was recording");
+        let keys: Vec<u8> = steps.iter().flat_map(|s| s.keys.clone()).collect();
+        assert_eq!(keys, b"ab");
     }
 }

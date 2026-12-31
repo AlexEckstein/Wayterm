@@ -27,6 +27,7 @@ use crate::transport::reconnect::{ConnectFn, ConnectFuture};
 use crate::transport::supervisor::ConnectionSupervisor;
 use crate::transport::types::TransportEvent;
 use crate::ui::main_window::SUPERVISOR_KEY;
+use crate::ui::panels::macros_panel::MacrosPanel;
 use crate::ui::translucency::gtk_tests::pixel_at;
 use vte4::prelude::*;
 
@@ -1076,6 +1077,33 @@ pub(in crate::ui) fn a_reconnect_run_connects_the_session_as_saved_now() {
         "renamed"
     );
     assert_eq!(label(), labelled);
+    tab.close();
+}
+
+/// A recording goes on through a reconnect: what is typed into the tab's new
+/// terminal is part of it too.
+pub(in crate::ui) fn a_recording_follows_its_tab_across_a_reconnect() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    let tab = ShellTab::open();
+    let panel = MacrosPanel::new(tab.store.clone(), &tab.notebook);
+    let terminal = || SessionTab::active_terminal(&tab.notebook).expect("a terminal");
+
+    assert!(panel.start_recording(), "a connected tab");
+    terminal().send_input(b"a");
+    settle();
+    let old = terminal().widget();
+    // As `r` and Retry do.
+    start_connect(&tab.notebook, &tab.page, &Rc::new(tab.session.clone()));
+    run_until("the new terminal never came", || {
+        SessionTab::active_terminal(&tab.notebook).is_some_and(|new| new.widget() != old)
+    });
+    terminal().send_input(b"b");
+    settle();
+
+    let steps = panel.stop_recording().expect("was recording");
+    let keys: Vec<u8> = steps.iter().flat_map(|step| step.keys.clone()).collect();
+    assert_eq!(keys.escape_ascii().to_string(), "ab");
     tab.close();
 }
 

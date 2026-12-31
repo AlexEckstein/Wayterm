@@ -18,11 +18,11 @@ pure pause. A macro's duration is the sum of its pauses.
 
 ## Recording
 
-`InputTap::wrap` splices a relay between a terminal's event channel and
-its transport pump on every connect
-(`ui::tabs::terminal::finish_connect`). Every `TerminalEvent` passes
-through unchanged and in order; the relay awaits room in the pump's
-channel, so backpressure still reaches the backend's queue (doc 02
+A terminal tab has one `InputTap`, and on every connect
+(`ui::tabs::terminal::finish_connect`) it splices a relay between the new
+terminal's event channel and its transport pump. Every `TerminalEvent`
+passes through unchanged and in order; the relay awaits room in the
+pump's channel, so backpressure still reaches the backend's queue (doc 02
 §Backpressure). While a recording is armed, each `DataOut`
 chunk is also timestamped into a `Recorder`:
 
@@ -51,7 +51,11 @@ unless the transport is applying backpressure, which can bunch pauses
 together.
 
 A recording stays on the tab it started in; switching tabs does not move
-it. Stop returns what was recorded, even if that tab has since closed.
+it, and it goes on into the tab's new terminal after a reconnect, the
+time in between being a pause like any other. What is typed into the
+scrollback of a connection that has ended reaches nothing, and is not
+recorded. Stop returns what was recorded, even if that tab has since
+closed.
 
 ### Bytes, not keys
 

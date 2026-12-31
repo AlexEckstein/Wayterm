@@ -59,9 +59,11 @@ pub(super) struct TerminalPageState {
     events: RefCell<Option<UnboundedSender<TransportEvent>>>,
     /// The live transport wiring.
     pub(super) terminal_tab: RefCell<Option<TerminalTab>>,
-    /// The connected terminal and the tap on its input (doc 12).
+    /// The connected terminal.
     pub(super) terminal: RefCell<Option<Arc<dyn TerminalBackend>>>,
-    pub(super) input_tap: RefCell<Option<InputTap>>,
+    /// The tap on the input of each terminal the page has, one after another
+    /// (doc 12): a recording goes on into the next.
+    pub(super) input_tap: RefCell<InputTap>,
     /// The terminal taken off the page ([`Self::retire_terminal`]), until the
     /// next one is stored.
     retired: RefCell<Option<Arc<dyn TerminalBackend>>>,
@@ -71,11 +73,10 @@ pub(super) struct TerminalPageState {
 }
 
 impl TerminalPageState {
-    /// The terminal is leaving the page: take it and its tap out of reach.
-    /// The backend itself outlives this, because dropping it while its widget
-    /// is being removed raises a Gtk-CRITICAL.
+    /// The terminal is leaving the page: take it out of reach, and the tap on
+    /// its input with it. The backend itself outlives this, because dropping
+    /// it while its widget is being removed raises a Gtk-CRITICAL.
     pub(super) fn retire_terminal(&self) {
-        self.input_tap.replace(None);
         if let Some(terminal) = self.terminal.take() {
             self.retired.replace(Some(terminal));
         }
@@ -169,7 +170,8 @@ pub(super) async fn finish_connect(
 
     let main_ctx = glib::MainContext::default();
     // Macro recording listens between the terminal and the pump (doc 12).
-    let (handle, input_tap) = InputTap::wrap(handle, &main_ctx);
+    let input_tap = terminal_state(page).input_tap.borrow().clone();
+    let handle = input_tap.attach(handle, &main_ctx);
     let (notify_tx, notify_rx) = mpsc::channel(NOTIFICATION_QUEUE);
     let wired = TerminalTab::new(
         session,
