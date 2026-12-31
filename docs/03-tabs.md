@@ -67,7 +67,8 @@ pub enum TransportError { ConnectionFailed(String), HostKeyRejected(String),
 
 - There is no `read()`. Each transport's **reader task** pushes
   `DataReceived` for every chunk and, on close, `SessionEnded` if the
-  shell exited or `ConnectionLost` if not.
+  shell exited or `ConnectionLost` if not. The SSH reader sends `Error`
+  instead when the server refuses the shell or tmux (doc 04 §SSHTransport).
 - A transport owns one channel, never the SSH session: that is a shared
   `SshConnection` (doc 04 §Connection supervisor).
 - `HostKeyRejected` is distinct from `AuthFailed`. `Cancelled` means the

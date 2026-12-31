@@ -865,9 +865,10 @@ power, VTE 0.84.1, two runs agreeing within 10%:
   holds through Light, Dark, the desktop's changes and a session's own
   scheme. The ANSI colors stay Tango, so some may be hard to read on a
   background neither palette has.
-- **Session overrides reach new tabs only.** A saved backend or scheme
-  override applies to the session's tabs opened afterwards; open tabs keep
-  what they started with.
+- **Session overrides wait for a connect.** A saved backend or scheme
+  override applies to the session's tabs opened afterwards, and to an open
+  tab when it next connects (doc 03 §Connect flow); until then the tab keeps
+  what it started with.
 - **The kept directory has no consumer** (§Reported directory), and only
   OSC 7 fills it: a shell that reports nothing, as many do over SSH (doc
   07 §Following the shell), leaves it empty, and probes do not update it.

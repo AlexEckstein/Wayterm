@@ -94,8 +94,9 @@ that task and closes the socket or channel.
 An attempt that is cancelled, superseded or whose tab closes (doc 03
 §Connect flow) drops its dial at once. If the user is then being asked
 about a host key, the dial is dropped after they answer, so that a key
-they accept is still saved. A password prompt blocks the dial's own
-thread, so its dial ends after the answer too.
+they accept is still saved. A password prompt, and the desktop's prompt to
+unlock the keyring (doc 05 §Keyring), block the dial's own thread, so the
+dial ends after the answer too.
 
 ## SSHTransport
 
@@ -706,8 +707,9 @@ offer to forget the saved password.
 The saved password stays in the keyring as the way back. **Forget Saved
 Password** on the last page removes it at once, and the page says whether
 that worked, and when a password that another tool saved under the session's
-name is left (doc 05 §Limitations); closing the window removes nothing. Tabs that are open keep
-their connection and method; the next one opened uses the key.
+name is left (doc 05 §Limitations); closing the window removes nothing. A
+tab that is open keeps its connection and method until it next connects;
+from then on it uses the key, as new tabs do.
 
 ### The offer after a password sign-in
 
