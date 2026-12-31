@@ -186,12 +186,14 @@ caught by keepalives, doc 04 §Keepalives) and a tray alert is posted
 (§Tray). The drop starts a reconnect run. With `reconnect_on_drop` on
 (the default) it retries on its own; off, it asks before each attempt
 ("Reconnect to `host`? (attempt N)", No / Reconnect), the first time once
-the first backoff is over. The dialog sits over the window and names where
-the attempt would go by the session as saved when it asks (the host, a
-serial line's `device@baud` or a local shell's path), as several tabs can
-drop at once. Every attempt is a fresh connect through the supervisor, so a
-tmux session reattaches, and goes by the session as saved then (§Connect
-flow).
+the first backoff is over. The question comes unasked, maybe while the user
+types, so No is its default button and has the focus: neither Enter nor
+Space accepts it, and Escape means No too. The dialog sits over the window
+and names where the attempt would go by the session as saved when it asks
+(the host, a serial line's `device@baud` or a local shell's path), as
+several tabs can drop at once. Every attempt is a fresh connect through the
+supervisor, so a tmux session reattaches, and goes by the session as saved
+then (§Connect flow).
 
 - **Backoff:** 1 s, 2 s, 5 s, 10 s, then every 60 s, applied before every
   attempt, the first included. Attempts go on while the tab is open, up

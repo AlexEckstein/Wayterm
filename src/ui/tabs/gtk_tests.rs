@@ -631,9 +631,20 @@ pub(in crate::ui) fn a_dropped_connection_asks_before_reconnecting() {
     );
     assert_eq!(dialog.transient_for().as_ref(), Some(&window));
 
-    button(dialog.upcast_ref(), "No")
-        .expect("a No button")
-        .emit_clicked();
+    // The question comes unasked, maybe while the user types in the
+    // terminal: neither Enter nor Space may accept it.
+    let no = button(dialog.upcast_ref(), "No").expect("a No button");
+    assert_eq!(
+        dialog.default_widget().as_ref(),
+        Some(no.upcast_ref()),
+        "Enter's button"
+    );
+    assert_eq!(
+        gtk4::prelude::GtkWindowExt::focus(&dialog).as_ref(),
+        Some(no.upcast_ref()),
+        "Space's button"
+    );
+    no.emit_clicked();
     settle();
     close_tab(&notebook, &page);
     window.destroy();

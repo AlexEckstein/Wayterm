@@ -372,8 +372,10 @@ pub fn reconnect_prompt(
                 .modal(true)
                 .build();
             dialog.set_buttons(&["No", "Reconnect"]);
+            // The question comes unasked, maybe while the user types in the
+            // terminal: neither Enter nor Space may accept it.
             dialog.set_cancel_button(0);
-            dialog.set_default_button(1);
+            dialog.set_default_button(0);
             dialog.choose(parent.as_ref(), gio::Cancellable::NONE, move |answer| {
                 let _ = tx.send(matches!(answer, Ok(1)));
             });
