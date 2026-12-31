@@ -249,11 +249,12 @@ impl SftpSidebar {
     /// Show the jumped-session state instead of attaching: no SFTP task
     /// runs over a jumped connection (doc 04 §Limitations), so any deferred
     /// connection is dropped and the previous client, if any, is replaced
-    /// by the limitation notice.
+    /// by the limitation notice. Copies with unsent versions stay open and
+    /// are named beside the notice (doc 07 §Opening files).
     pub fn show_jump_placeholder(&self) {
         self.inner.deferred.take();
         self.inner.attached.take();
-        self.inner.open_files.clear();
+        self.inner.open_files.keep_unsent();
         self.inner.state.borrow_mut().mark_jump_unsupported();
         self.inner.render();
     }
@@ -512,15 +513,25 @@ impl SidebarInner {
     }
 
     /// The error line: the latest error, else what holds for as long as
-    /// an opened file's copy goes unwatched.
+    /// an opened file's copy goes unwatched. A jumped session also names
+    /// the unsent copies it kept.
     fn render_error(&self) {
         let state = self.state.borrow();
-        let notice = self.open_files.notice();
-        let error = state.error.as_deref().or(notice.as_deref());
+        let mut error = state.error.clone();
+        if state.is_jumped() {
+            if let Some(kept) = self.open_files.unsent_notice() {
+                error = Some(match error {
+                    Some(notice) => format!("{notice}\n{kept}"),
+                    None => kept,
+                });
+            }
+        } else if error.is_none() {
+            error = self.open_files.notice();
+        }
         let label = &self.widgets.error_label;
-        label.set_text(error.unwrap_or_default());
+        label.set_text(error.as_deref().unwrap_or_default());
         // Cut short in a narrow dock; hovering shows it all.
-        label.set_tooltip_text(error);
+        label.set_tooltip_text(error.as_deref());
         label.set_visible(error.is_some());
     }
 

@@ -117,6 +117,38 @@ impl OpenFiles {
         self.files.borrow_mut().clear();
     }
 
+    /// Keep only the copies holding a version the server lacks, still
+    /// watched, and drop the rest (a jumped session keeps no SFTP task to
+    /// send the others to, and their saves go nowhere, doc 07 §Opening files).
+    pub(super) fn keep_unsent(&self) {
+        self.files
+            .borrow_mut()
+            .retain(|file| !file.sync.is_sent(FileStamp::of(&file.local)));
+    }
+
+    /// What to say beside the jump notice about copies kept with unsent
+    /// versions: each file's name and the path of its copy.
+    pub(super) fn unsent_notice(&self) -> Option<String> {
+        let files = self.files.borrow();
+        let kept: Vec<String> = files
+            .iter()
+            .filter(|file| !file.sync.is_sent(FileStamp::of(&file.local)))
+            .map(|file| {
+                format!(
+                    "{} ({})",
+                    file_name(&file.remote),
+                    file.local.to_string_lossy()
+                )
+            })
+            .collect();
+        (!kept.is_empty()).then(|| {
+            format!(
+                "Unsent saves kept until a session without a jump host: {}",
+                kept.join(", ")
+            )
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.files.borrow().is_empty()

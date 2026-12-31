@@ -271,6 +271,11 @@ impl SftpView {
         self.error = Some(JUMPED_UNAVAILABLE.to_string());
     }
 
+    /// Whether the tab connects through a jump host.
+    pub fn is_jumped(&self) -> bool {
+        self.jumped
+    }
+
     /// Directory the sidebar browses — the start path until the first
     /// listing.
     pub fn current_path(&self) -> &str {

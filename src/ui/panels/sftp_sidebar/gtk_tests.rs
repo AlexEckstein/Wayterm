@@ -809,6 +809,91 @@ pub(in crate::ui) fn a_jumped_tab_keeps_its_notice() {
     drop_uris(inner, "file:///x/notes.txt\r\n");
     settle();
     assert_eq!(notice(), JUMPED_UNAVAILABLE, "after a drop");
+
+    jumped_placeholder_keeps_only_unsent_copies();
+}
+
+/// A tab that reconnects through a jump host keeps a copy holding edits the
+/// server lacks, names it and its copy beside the jump notice, and uploads
+/// it once a later session without a jump host gives it a client. A copy
+/// with nothing unsent goes.
+fn jumped_placeholder_keeps_only_unsent_copies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, mut old_rx) = editing_sidebar(tmp.path());
+    let kept = open_notes(&old, &mut old_rx, b"from the server");
+
+    // A second opened file, with nothing unsent in its copy.
+    let inner = &old.inner;
+    inner
+        .state
+        .borrow_mut()
+        .set_listing("/srv", &[entry("clean.txt", false)]);
+    inner.render();
+    inner
+        .widgets
+        .column_view
+        .emit_by_name::<()>("activate", &[&1u32]);
+    let (staged, reply) = expect_download(&mut old_rx);
+    std::fs::write(&staged, b"clean").unwrap();
+    reply.send(Ok(5)).unwrap();
+    settle();
+    let clean = old
+        .inner
+        .open_files
+        .launched
+        .borrow()
+        .last()
+        .map(|(path, _)| path.clone())
+        .expect("the second file launched");
+    assert_ne!(clean, kept);
+
+    // The session drops without clearing opened files, and an edit lands.
+    old.inner.attached.take();
+    std::fs::write(&kept, b"saved with no session").unwrap();
+
+    let next = SftpSidebar::new();
+    next.adopt_open_files(&old);
+    old.detach();
+    drop(old);
+    next.show_jump_placeholder();
+    settle();
+
+    let label = &next.inner.widgets.error_label;
+    let notice = label.text().to_string();
+    assert!(
+        label.is_visible() && notice.contains(JUMPED_UNAVAILABLE),
+        "{notice}"
+    );
+    assert!(notice.contains("notes.txt"), "{notice}");
+    assert!(
+        notice.contains(&kept.to_string_lossy().into_owned()),
+        "the copy's path is not named: {notice}"
+    );
+    assert!(kept.exists(), "the unsent copy was removed");
+    assert!(!clean.exists(), "a copy with nothing unsent stayed");
+
+    // A later session without a jump host attaches and sends the edit.
+    let (tx, mut rx) = mpsc::channel(8);
+    next.attach_client(SftpClient::from_parts(
+        tx,
+        tokio_util::sync::CancellationToken::new(),
+    ));
+    next.inner.state.borrow_mut().attach();
+    next.inner.render();
+    next.inner.send_unsent_edits();
+    let (sent, remote, reply) = expect_upload(&mut rx);
+    assert_eq!(sent, kept);
+    assert_eq!(remote, "/srv/notes.txt");
+    reply.send(Ok(20)).unwrap();
+    expect_listing(&mut rx).1.send(Ok(Vec::new())).unwrap();
+    settle();
+    let notice = next.inner.widgets.error_label.text().to_string();
+    assert!(!notice.contains(JUMPED_UNAVAILABLE), "{notice}");
+    assert!(!notice.contains("notes.txt"), "{notice}");
+
+    next.detach();
+    assert!(!kept.exists(), "the copy outlived the tab");
+    settle();
 }
 
 /// Once the panel knows where `.` is, a file opened under a second
