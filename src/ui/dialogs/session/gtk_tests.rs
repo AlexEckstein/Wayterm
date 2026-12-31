@@ -136,7 +136,7 @@ pub(in crate::ui) fn ok_waits_for_a_usable_jump_host() {
             click_ok(window);
             let stayed = window.is_visible();
             if stayed {
-                w.jump.set_selected(0);
+                w.jump.dropdown.set_selected(0);
                 click_ok(window);
             }
             stayed
@@ -775,19 +775,23 @@ pub(in crate::ui) fn jump_picker_and_forward_editor() {
 
     // New session: direct + SSH peers only (no self yet, no RDP).
     let dialog = SessionDialog::new_session(&parent, &[], &peers);
-    assert_eq!(dialog.widgets.jump_ids, vec![None, Some(1), Some(2)]);
-    assert_eq!(dialog.widgets.jump.selected(), 0);
+    assert_eq!(dialog.widgets.jump.ids, vec![None, Some(1), Some(2)]);
+    assert_eq!(dialog.widgets.jump.dropdown.selected(), 0);
 
     // Picking the depth>1 peer is refused: the selection reverts to
     // direct (the message text itself is covered display-free).
-    dialog.widgets.jump.set_selected(2);
-    assert_eq!(dialog.widgets.jump.selected(), 0, "depth>1 reverts");
+    dialog.widgets.jump.dropdown.set_selected(2);
+    assert_eq!(
+        dialog.widgets.jump.dropdown.selected(),
+        0,
+        "depth>1 reverts"
+    );
     let fields = dialog.widgets.fields(&dialog.base);
     assert_eq!(fields.jump_session_id, None);
 
     // Picking the clean bastion sticks.
-    dialog.widgets.jump.set_selected(1);
-    assert_eq!(dialog.widgets.jump.selected(), 1);
+    dialog.widgets.jump.dropdown.set_selected(1);
+    assert_eq!(dialog.widgets.jump.dropdown.selected(), 1);
     let fields = dialog.widgets.fields(&dialog.base);
     assert_eq!(fields.jump_session_id, Some(1));
     dialog.modal.window.close();
@@ -809,8 +813,8 @@ pub(in crate::ui) fn jump_picker_and_forward_editor() {
         ..Default::default()
     };
     let dialog = SessionDialog::edit(&parent, &stale, &[], &peers);
-    let selected = dialog.widgets.jump.selected() as usize;
-    assert_eq!(dialog.widgets.jump_ids[selected], Some(77));
+    let selected = dialog.widgets.jump.dropdown.selected() as usize;
+    assert_eq!(dialog.widgets.jump.ids[selected], Some(77));
     let fields = dialog.widgets.fields(&dialog.base);
     assert_eq!(
         fields.jump_session_id,

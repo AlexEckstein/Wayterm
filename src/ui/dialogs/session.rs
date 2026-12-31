@@ -36,10 +36,12 @@ use crate::ui::icons::{IconPicker, session_type_icon};
 use crate::ui::widgets::{Modal, button_row, dim_label, error_label, set_margins};
 
 mod form;
+mod jump;
 mod key_file;
 mod model;
 mod secret;
 use form::FormGrid;
+use jump::JumpField;
 pub(in crate::ui) use key_file::KeyFileField;
 pub use model::*;
 pub use secret::{ForgetSecretFn, SecretActions, SecretSavedFn, StoreSecretFn};
@@ -120,9 +122,7 @@ struct Widgets {
     tmux: gtk4::CheckButton,
     tmux_name: gtk4::Entry,
     compression: gtk4::CheckButton,
-    jump: gtk4::DropDown,
-    jump_ids: Vec<Option<i64>>,
-    jump_message: gtk4::Label,
+    jump: JumpField,
     forward_rules: RuleEditor,
     forward_error: gtk4::Label,
     serial_device: gtk4::Entry,
@@ -159,11 +159,7 @@ impl Widgets {
             tmux_enabled: self.tmux.is_active(),
             tmux_session_name: self.tmux_name.text().into(),
             ssh_compression: self.compression.is_active(),
-            jump_session_id: self
-                .jump_ids
-                .get(self.jump.selected() as usize)
-                .copied()
-                .flatten(),
+            jump_session_id: self.jump.selected_id(),
             forward_drafts: self.forward_rules.drafts(),
             serial_device: self.serial_device.text().into(),
             serial_baud: self.serial_baud.value() as u32,
@@ -206,7 +202,7 @@ impl Widgets {
                     .map(|message| (&self.forward_error, message))
                     .or_else(|| {
                         jump_save_error(peers, fields.base.id, fields.jump_session_id)
-                            .map(|message| (&self.jump_message, message))
+                            .map(|message| (&self.jump.message, message))
                     }),
                 SessionType::RDP => resolution_error(&fields.rdp_resolution)
                     .map(|message| (&self.resolution_message, message)),
@@ -471,7 +467,6 @@ impl SessionDialog {
         peers: &[SessionConfig],
         config: &SessionConfig,
     ) -> Self {
-        let (self_id, current_jump) = (config.id, config.jump_session_id);
         let modal = Modal::new("Session", Some(parent));
         modal.window.set_default_size(560, 680);
 
@@ -519,54 +514,7 @@ impl SessionDialog {
         compression.set_tooltip_text(Some(COMPRESSION_TOOLTIP));
         ssh.span(&compression);
 
-        // Jump host (doc 04): one ProxyJump hop through another SSH
-        // session. Depth>1 choices stay listed but are refused with an
-        // inline message; a stale stored id shows the missing entry.
-        let (jump_labels, jump_ids, jump_selected) =
-            jump_picker_model(peers, self_id, current_jump);
-        let jump = ssh.dropdown("Jump host:", &jump_labels);
-        jump.set_selected(jump_selected);
-        jump.set_tooltip_text(Some(
-            "The SSH session to connect through (one ProxyJump hop). Depth > 1 is refused.",
-        ));
-        let jump_message = error_label();
-        if let Some(message) = jump_error(peers, self_id, current_jump) {
-            jump_message.set_text(&message);
-        } else {
-            jump_message.set_visible(false);
-        }
-        ssh.span(&jump_message);
-        let last_good = Rc::new(Cell::new(jump_selected));
-        let choosing = Rc::new(Cell::new(false));
-        {
-            let (ids, message, last_good, choosing) = (
-                jump_ids.clone(),
-                jump_message.clone(),
-                last_good.clone(),
-                choosing.clone(),
-            );
-            let peers = peers.to_vec();
-            jump.connect_notify_local(Some("selected"), move |dropdown, _| {
-                if choosing.get() {
-                    return;
-                }
-                let desired = ids.get(dropdown.selected() as usize).copied().flatten();
-                match jump_error(&peers, self_id, desired) {
-                    None => {
-                        message.set_visible(false);
-                        message.set_text("");
-                        last_good.set(dropdown.selected());
-                    }
-                    Some(reason) => {
-                        message.set_text(&reason);
-                        message.set_visible(true);
-                        choosing.set(true);
-                        dropdown.set_selected(last_good.get());
-                        choosing.set(false);
-                    }
-                }
-            });
-        }
+        let jump = JumpField::add_to(&mut ssh, peers, config.id, config.jump_session_id);
 
         // Forward rules (doc 04 §Port forwarding): the same drafts the
         // Tunnels dialog edits for a connected session.
@@ -655,8 +603,6 @@ impl SessionDialog {
             tmux_name,
             compression,
             jump,
-            jump_ids,
-            jump_message,
             forward_rules,
             forward_error,
             serial_device,
