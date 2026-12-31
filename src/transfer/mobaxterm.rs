@@ -128,11 +128,11 @@ fn sections(text: &str) -> Vec<Section> {
             });
             continue;
         }
-        let split = line.split_once('=').and_then(|(key, value)| {
+        let split = line.split_once('=').map(|(key, value)| {
             let section_key = SECTION_KEYS.contains(&key.trim().to_ascii_lowercase().as_str());
             match line.find("=#") {
-                Some(at) if bookmark && !section_key => Some((&line[..at], &line[at + 1..])),
-                _ => Some((key, value)),
+                Some(at) if bookmark && !section_key => (&line[..at], &line[at + 1..]),
+                _ => (key, value),
             }
         });
         if let (Some(section), Some((key, value))) = (sections.last_mut(), split) {
