@@ -241,7 +241,7 @@ impl SftpSidebar {
     /// reply comes, so dropping the last handle alone would let a transfer
     /// run on unseen. The local copies of files opened in an editor go
     /// too, unless another sidebar took them over first
-    /// ([`adopt_open_files`](Self::adopt_open_files)).
+    /// ([`hand_over`](Self::hand_over)).
     pub fn detach(&self) {
         self.inner.deferred.take();
         self.inner.open_files.clear();
