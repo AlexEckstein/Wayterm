@@ -67,7 +67,8 @@ pub enum TransportError { ConnectionFailed(String), HostKeyRejected(String),
 
 - There is no `read()`. Each transport's **reader task** pushes
   `DataReceived` for every chunk and, on close, `SessionEnded` if the
-  shell exited or `ConnectionLost` if not.
+  shell exited or `ConnectionLost` if not. The SSH reader sends `Error`
+  instead when the server refuses the shell or tmux (doc 04 §SSHTransport).
 - A transport owns one channel, never the SSH session: that is a shared
   `SshConnection` (doc 04 §Connection supervisor).
 - `HostKeyRejected` is distinct from `AuthFailed`. `Cancelled` means the
@@ -115,14 +116,23 @@ before reading its rows and columns, never a hardcoded 80×24.
 
 ## Connect flow
 
-`start_connect` (`src/ui/tabs/mod.rs`) runs for a new tab, Retry, and every
-reconnect:
+`start_connect` (`src/ui/tabs/mod.rs`) runs for a new tab, Retry, `r`, and
+every reconnect:
 
 1. It bumps the page's **generation**. Each attempt is tagged with it, so
    a cancelled or superseded attempt (Cancel, Retry, close) drops its
    result, and an SSH one also ends its dial (doc 04 §Connect timeout).
 2. It stops the old forward engine and closes the old terminal.
-3. It hands the page to its type's flow (§Tab kinds).
+3. It reads the session's row again and the page keeps that copy, so an
+   edit made while the tab was open applies to this connect, and the status
+   bar, the alerts and the forwards go by it. A live connection is not
+   touched by an edit. A row that was deleted or cannot be read leaves the
+   page its copy; the "+" shell has no row. A page is built for its
+   session's type, so a session whose type was changed is not connected:
+   the error view says to open it again, and a reconnect run ends there.
+   The tab's label stays, and a tab opened without tmux stays without it
+   (doc 04 §Tmux session persistence).
+4. It hands the page to its type's flow (§Tab kinds).
 
 A terminal flow ends in `finish_connect` (`src/ui/tabs/terminal.rs`):
 create the backend (doc 02 §Backend selection) and apply its color scheme,
@@ -177,10 +187,14 @@ caught by keepalives, doc 04 §Keepalives) and a tray alert is posted
 (§Tray). The drop starts a reconnect run. With `reconnect_on_drop` on
 (the default) it retries on its own; off, it asks before each attempt
 ("Reconnect to `host`? (attempt N)", No / Reconnect), the first time once
-the first backoff is over. The dialog sits over the window and names the
-tab's host, or a serial line's `device@baud`, as several tabs can drop at
-once. Every attempt is a fresh connect through the supervisor, so a tmux
-session reattaches.
+the first backoff is over. The question comes unasked, maybe while the user
+types, so No is its default button and has the focus: neither Enter nor
+Space accepts it, and Escape means No too. The dialog sits over the window
+and names where the attempt would go by the session as saved when it asks
+(the host, a serial line's `device@baud` or a local shell's path), as
+several tabs can drop at once. Every attempt is a fresh connect through the
+supervisor, so a tmux session reattaches, and goes by the session as saved
+then (§Connect flow).
 
 - **Backoff:** 1 s, 2 s, 5 s, 10 s, then every 60 s, applied before every
   attempt, the first included. Attempts go on while the tab is open, up

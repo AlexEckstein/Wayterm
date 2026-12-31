@@ -32,7 +32,10 @@ direct-tcpip channels for jump hosts and local forwards. It is a module
 boundary (AGENTS.md). Channels open independently of one another: one the
 server is slow to answer (a forward to a target that drops packets is
 answered only when the server gives up on it) holds up no other use of the
-connection.
+connection. Whoever asked may give up first (a stopped forward, a cancelled
+or timed-out dial), so each open runs in a task of its own, which closes a
+channel the server confirms after that. The task holds the russh handle,
+not the `SshConnection`, and ends when the connection is let go.
 
 `ConnectionSupervisor` (one per window) shares one connection per
 (host, port, username), kept apart by whether its host key was checked,
@@ -91,8 +94,9 @@ that task and closes the socket or channel.
 An attempt that is cancelled, superseded or whose tab closes (doc 03
 §Connect flow) drops its dial at once. If the user is then being asked
 about a host key, the dial is dropped after they answer, so that a key
-they accept is still saved. A password prompt blocks the dial's own
-thread, so its dial ends after the answer too.
+they accept is still saved. A password prompt, and the desktop's prompt to
+unlock the keyring (doc 05 §Keyring), block the dial's own thread, so the
+dial ends after the answer too.
 
 ## SSHTransport
 
@@ -103,10 +107,13 @@ the login shell or tmux (§Tmux session persistence), and splits the
 channel: the reader task owns the read half, `write`/`resize` use the write
 half. stderr is shown inline with stdout.
 
-The PTY request asks for a reply, which `connect` does not wait for, so a
-server that never sends one holds nothing up. A refusal (a `no-pty` key,
-say) is noted in the terminal as it arrives, and the session goes on
-without a PTY, as OpenSSH's does.
+The PTY request and the one that starts the shell or tmux each ask for a
+reply, which `connect` does not wait for, so a server that never sends one
+holds nothing up. Replies come in the order of the requests, which is how
+the two are told apart. A refused PTY (a `no-pty` key, say) is noted in
+the terminal as it arrives, and the session goes on without one, as
+OpenSSH's does. Without its shell, or tmux, there is no session: the
+refusal ends the tab with an `Error` that says so, and nothing redials it.
 
 The `sftp` subsystem (doc 07) is asked for before its channel is handed
 out: a refusal is an error at once and closes the channel. A server that
@@ -701,8 +708,9 @@ offer to forget the saved password.
 The saved password stays in the keyring as the way back. **Forget Saved
 Password** on the last page removes it at once, and the page says whether
 that worked, and when a password that another tool saved under the session's
-name is left (doc 05 §Limitations); closing the window removes nothing. Tabs that are open keep
-their connection and method; the next one opened uses the key.
+name is left (doc 05 §Limitations); closing the window removes nothing. A
+tab that is open keeps its connection and method until it next connects;
+from then on it uses the key, as new tabs do.
 
 ### The offer after a password sign-in
 
@@ -740,9 +748,12 @@ Two tabs attaching to one tmux name would mirror each other, so only one
 tab of a session uses tmux at a time: a tab opened while another of the
 session uses it connects with a plain shell, and a notice says so ("tmux
 disabled for this tab") unless the user ticked its "Do not show me again"
-(`duplicate_tmux_notice`). A tab keeps what it was opened with, reconnects
-included. Once the tab using tmux is closed, the next tab opened uses it
-again. Restored tabs follow the same rule without the notice.
+(`duplicate_tmux_notice`). A Retry or reconnect reads the session again
+(doc 03 §Connect flow), but a tab opened that way stays without tmux,
+whatever the session says by then, and a tab that finds tmux switched on
+takes it only while no other tab of the session uses it. Once the tab using
+tmux is closed, the next tab opened uses it again. Restored tabs follow the
+same rule without the notice.
 
 Disconnecting or closing a tab never kills the tmux session: persistence
 is the point, so it is left for the user to end. tmux scrollback persists
@@ -760,15 +771,20 @@ and run the target's SSH session over that stream.
   both hops, and a changed key accepted on either is saved to that hop's
   session.
 - Depth > 1 and self-jump are connect errors
-  (`transport::jump::check_jump_chain`), also refused in the session
-  dialog, as is giving a session that another jumps through a type other
-  than SSH.
+  (`transport::jump::check_jump_chain`), and so is a jump host that is not
+  an SSH session. The session dialog refuses all three, and also refuses to
+  give a session that another jumps through a type other than SSH.
 - The jump hop comes from the supervisor like any connection. The target
   connection is never pooled — the pool key describes a TCP endpoint, not
   a connection backed by a jump channel — and the tab holds only the
   target. The target holds the jump hop's `Arc` for its whole life, so the
   supervisor's monitor releases the bastion only after the last target
   over it is dropped.
+- A jump host that closes the channel ends the target's session, also while
+  the session waits for window to send more. russh tells a waiting writer
+  nothing about a close, and the session's keepalives do not run while it
+  waits, so the stream over the channel watches for the end itself
+  (`transport::jump`).
 - Each hop has its own connect timeout (§Connect timeout).
 - No SFTP task runs over a jumped connection; the sidebar says so instead
   of attaching.
@@ -807,7 +823,8 @@ The SSH tab's connect flow owns one `ForwardEngine` per live connection
 - `set_enabled` toggles one rule live; `stop` closes listeners and aborts
   the per-connection tasks. Both close the rule's listening sockets before
   they return and report `Stopped`, so the next engine can bind the same
-  port.
+  port. A stopped engine takes no more toggles, so a Tunnels dialog still
+  open over a dropped connection cannot bring a listener back.
 - Status flows as `ForwardEvent`s — `Listening`, `Active { conns }`,
   `LastFailed { error }`, `Stopped` — one per transition.
 - Listeners close when their tab closes or lets go of its connection
@@ -819,14 +836,27 @@ The SSH tab's connect flow owns one `ForwardEngine` per live connection
 ### Tunnels dialog
 
 The header bar's **Tunnels…** button opens the current session tab's
-Tunnels dialog (`src/ui/dialogs/tunnels.rs`): one row per rule with its
-kind, bind, remote, Enabled toggle and live status. While the tab is
-connected, toggling Enabled applies to the engine at once; offline, the
-dialog still opens for editing and every status reads "no active
-connection". Add rule and Remove edit the list; OK validates (ports
-1–65535, required fields) and saves the rules to the session row; a help
-popover explains each control. The session dialog's SSH group embeds the
-same rule editor, so both accept exactly the same input.
+Tunnels dialog (`src/ui/dialogs/tunnels.rs`). It is greyed unless that tab
+is an SSH session from the store: on Home, a "+" shell, and local, serial,
+VNC and RDP tabs it is off. The dialog has one row per rule with its kind,
+bind, remote, Enabled toggle and live status. While the tab is connected, a
+row stands for the running forward with its kind, bind and remote, one row
+to a forward: the status and the Enabled box show that forward's, and
+toggling Enabled applies to it at once. A row that describes none, because
+it was added or changed since the connect, reads "Not running"
+and its Enabled box reaches no forward: new or changed rules take effect at
+the tab's next connect, a reconnect included. OK saves a box's setting only
+where it was clicked; otherwise the rule keeps the one it had, which a
+tooltip points out where the two differ. Offline, the dialog still opens for
+editing and every status reads "no active connection". Add rule and Remove
+edit the list; OK validates (ports 1–65535, required fields) and saves the
+rules to the session row, and a save that fails keeps the dialog open with
+the reason. A rule whose fields were left as loaded is saved as it was, so a
+stored Remote or Dynamic rule, or an empty bind address, does not hold up a
+save; newly choosing Remote or Dynamic is refused. A help popover explains
+each control. The session dialog's SSH group embeds the same rule editor,
+so both accept exactly the same input. The dialog holds the tab's engine,
+and so its connection, only while it is open.
 
 ## Version anchors
 
@@ -943,6 +973,14 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   connections), and have no SFTP sidebar.
 - Tunnels exist only while a tab is open; there are no tunnel-only
   sessions.
+- A running forward whose rule was removed or changed since the connect has
+  no row in the Tunnels dialog, so it cannot be stopped there: it runs until
+  the tab reconnects or closes.
+- A Tunnels dialog left open while the connection drops stays with that
+  connection: open it again to see and toggle the forwards of the next one.
+- The Tunnels button follows tab switches, not the store: a session deleted
+  or given another type while its tab is shown is noticed at the next switch,
+  or by a click, which then only greys the button.
 - Plain (non-tmux) shells on one shared connection cannot be told apart
   by the SFTP sidebar's directory probe (doc 07 §Limitations).
 - Server figures need a POSIX `sh`: a Windows OpenSSH server, or a

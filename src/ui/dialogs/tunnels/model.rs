@@ -11,6 +11,7 @@
 
 use super::status_source::{ForwardEvent, ForwardState, RuleId};
 use crate::store::model::{ForwardKind, ForwardRule};
+use crate::transport::forward::bind_address;
 
 /// `DropDown` positions for the kind selector, in [`ForwardKind`] order.
 pub const KIND_INDEX_LOCAL: u32 = 0;
@@ -37,8 +38,9 @@ pub const HELP_ENTRIES: [(&str, &str); 9] = [
     ),
     (
         "Bind address",
-        "The local address the listener binds to. Keep 127.0.0.1 so only this \
-         computer can connect; 0.0.0.0 opens the port to your whole network.",
+        "The local address the listener binds to. Keep 127.0.0.1 (empty means \
+         the same) so only this computer can connect; 0.0.0.0 opens the port \
+         to your whole network.",
     ),
     (
         "Bind port",
@@ -56,27 +58,41 @@ pub const HELP_ENTRIES: [(&str, &str); 9] = [
     ),
     (
         "Enabled",
-        "Whether the rule runs with the connection. While connected, toggling \
-         it starts or stops the listener immediately.",
+        "Whether the rule runs with the connection. While connected, the box \
+         shows the running forward, and clicking it starts or stops that at \
+         once. OK keeps the saved setting of a box you did not click.",
     ),
     (
         "Status",
         "Live state of the listener: Stopped, Listening, the number of open \
-         connections, or an error. Reads \"no active connection\" when the \
+         connections, or an error. Reads \"Not running\" for a rule the \
+         connection does not run, and \"no active connection\" when the \
          session is not connected.",
     ),
     ("Remove", "Deletes the rule."),
     (
         "Saving",
         "OK saves the rules; Cancel discards edits. New or changed rules take \
-         effect the next time the session is opened in a tab. Tunnels close \
+         effect at the tab's next connect, a reconnect included. Tunnels close \
          with their tab.",
     ),
 ];
 
-/// The status cell when the dialog has no engine to ask (offline or a
-/// non-SSH session): editing still works, live state does not.
+/// The status cell when the dialog has no engine to ask (offline): editing
+/// still works, live state does not.
 pub const OFFLINE_STATUS: &str = "no active connection";
+
+/// The status cell of a row whose forward the connection does not run.
+pub const NOT_RUNNING_STATUS: &str = "Not running";
+
+/// The tooltip beside [`NOT_RUNNING_STATUS`].
+pub const NEXT_CONNECT_NOTE: &str =
+    "New or changed rules take effect at the tab's next connect, a reconnect included.";
+
+/// The tooltip of an Enabled box that shows its running forward, where the
+/// saved rule says the opposite.
+pub const SAVED_OTHERWISE_NOTE: &str =
+    "Shows the running forward. OK keeps the saved setting unless you click here.";
 
 /// One editable forward-rule row. Ports are text: [`validate_draft`]
 /// reports non-numeric input as an inline error.
@@ -88,6 +104,8 @@ pub struct ForwardRuleDraft {
     pub remote_host: String,
     pub remote_port: String,
     pub enabled: bool,
+    /// The rule the row was loaded from; `None` for one added here.
+    pub stored: Option<ForwardRule>,
 }
 
 impl Default for ForwardRuleDraft {
@@ -99,6 +117,7 @@ impl Default for ForwardRuleDraft {
             remote_host: String::new(),
             remote_port: String::new(),
             enabled: true,
+            stored: None,
         }
     }
 }
@@ -129,6 +148,7 @@ pub fn draft_from_rule(rule: &ForwardRule) -> ForwardRuleDraft {
         remote_host: rule.remote_host.clone(),
         remote_port: rule.remote_port.to_string(),
         enabled: rule.enabled,
+        stored: Some(rule.clone()),
     }
 }
 
@@ -145,15 +165,33 @@ fn parse_port(text: &str, what: &str) -> Result<u16, String> {
     if port == 0 { Err(err()) } else { Ok(port) }
 }
 
-/// The stored rule a draft describes. Only Local converts: Remote/Dynamic
-/// rows are viewable but refused with [`V2_NOTE`].
+/// The stored rule `draft` was loaded from, if none of its fields were
+/// edited since. Enabled is not one of them.
+fn unedited(draft: &ForwardRuleDraft) -> Option<&ForwardRule> {
+    draft.stored.as_ref().filter(|rule| {
+        let loaded = ForwardRuleDraft {
+            enabled: draft.enabled,
+            ..draft_from_rule(rule)
+        };
+        loaded == *draft
+    })
+}
+
+/// The rule to store for a draft. A loaded rule left unedited is stored as it
+/// was, whatever it holds. Otherwise the fields are checked, and a kind that
+/// never starts (Remote, Dynamic) is refused with [`V2_NOTE`] unless the rule
+/// already had it. An empty bind address means loopback.
 pub fn validate_draft(draft: &ForwardRuleDraft) -> Result<ForwardRule, String> {
-    let kind = kind_from_index(draft.kind_index);
-    if kind != ForwardKind::Local {
-        return Err(V2_NOTE.to_string());
+    if let Some(rule) = unedited(draft) {
+        return Ok(ForwardRule {
+            enabled: draft.enabled,
+            ..rule.clone()
+        });
     }
-    if draft.bind_addr.trim().is_empty() {
-        return Err("bind address must not be empty for a Local rule".to_string());
+    let kind = kind_from_index(draft.kind_index);
+    let kept = draft.stored.as_ref().is_some_and(|rule| rule.kind == kind);
+    if kind != ForwardKind::Local && !kept {
+        return Err(V2_NOTE.to_string());
     }
     let bind_port = parse_port(&draft.bind_port, "bind port")?;
     if draft.remote_host.trim().is_empty() {
@@ -188,6 +226,48 @@ pub fn rules_from_drafts(
         }
     }
     if failed { Err(errors) } else { Ok(rules) }
+}
+
+/// Which of the `running` rules each row stands for: the one with its kind,
+/// bind and remote, taken by one row at most. A row is `None` once removed.
+/// `held` is what each row stood for before, which it keeps while that still
+/// fits, so that editing one of two identical rows does not move the other.
+pub fn bind_rows(
+    rows: &[Option<ForwardRuleDraft>],
+    held: &[Option<RuleId>],
+    running: &[ForwardRule],
+) -> Vec<Option<RuleId>> {
+    let mut taken = vec![false; running.len()];
+    let mut bound: Vec<Option<RuleId>> = rows
+        .iter()
+        .zip(held)
+        .map(|(row, &held)| {
+            let row = row.as_ref()?;
+            let id = held.filter(|&id| running.get(id).is_some_and(|r| describes(row, r)))?;
+            (!std::mem::replace(&mut taken[id], true)).then_some(id)
+        })
+        .collect();
+    for (row, bound) in rows.iter().zip(&mut bound) {
+        let (Some(row), None) = (row, *bound) else {
+            continue;
+        };
+        *bound = (0..running.len()).find(|&id| !taken[id] && describes(row, &running[id]));
+        if let Some(id) = *bound {
+            taken[id] = true;
+        }
+    }
+    bound
+}
+
+/// Whether the row's fields are those of `rule`: the same forward, whatever
+/// Enabled says.
+fn describes(row: &ForwardRuleDraft, rule: &ForwardRule) -> bool {
+    let port = |text: &str| text.trim().parse::<u16>().ok();
+    kind_from_index(row.kind_index) == rule.kind
+        && bind_address(&row.bind_addr) == bind_address(&rule.bind_addr)
+        && port(&row.bind_port) == Some(rule.bind_port)
+        && row.remote_host.trim() == rule.remote_host.trim()
+        && port(&row.remote_port) == Some(rule.remote_port)
 }
 
 /// The state of one rule by id; missing means the engine never reported

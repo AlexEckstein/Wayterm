@@ -19,7 +19,8 @@ use vte4::prelude::*;
 use super::views::{set_terminal_area, show_error_view};
 use super::{
     RedialReply, SessionTab, TabType, bump_gen, close_tab, current_gen, current_page, filled,
-    key_offer, local, publish_page_state, publish_status, settle_redial, ssh, start_connect, state,
+    key_offer, local, publish_page_state, saved_session, set_endpoint, settle_redial, ssh,
+    start_connect, state,
 };
 use crate::macros::InputTap;
 use crate::store::model::SessionConfig;
@@ -27,6 +28,7 @@ use crate::store::model::SessionConfig;
 use crate::terminal::ghostty::view::GhosttyView;
 use crate::terminal::{BackendKind, TerminalBackend, backend_preference, create_terminal_for};
 use crate::transport::connection::SshConnection;
+use crate::transport::factory::create_transport;
 use crate::transport::reconnect::{ConnectFn, ConnectFuture};
 use crate::transport::types::{TransportError, TransportEvent, TransportState};
 use crate::ui::appearance;
@@ -190,7 +192,8 @@ pub(super) async fn finish_connect(
     terminal_state(page).retired.replace(None);
     let tab_id = state(page).tab_id.get();
     let cancel = resilience::register_connected_tab(tab_id, redial_fn(notebook, page, tab_id));
-    let prompt = resilience::reconnect_prompt(host.clone(), window_of(page).as_ref());
+    let asks_about = reconnect_target(page, host.clone());
+    let prompt = resilience::reconnect_prompt(asks_about, window_of(page).as_ref());
     resilience::set_reconnect_prompt(tab_id, prompt);
     let events = page_events(notebook, page, session, host, port);
     resilience::set_state_channel(tab_id, &events);
@@ -275,9 +278,36 @@ fn status_endpoint(session: &SessionConfig, description: &str) -> (String, u16) 
     }
 }
 
+/// The host the reconnect question names, read when it is asked: the
+/// session's as saved then, else `connected`, the one last connected to.
+fn reconnect_target(
+    page: &gtk4::Widget,
+    connected: String,
+) -> impl Fn() -> String + Send + Sync + 'static {
+    let page = glib::SendWeakRef::from(page.downgrade());
+    move || {
+        let saved = page.upgrade().and_then(|page| saved_host(&page));
+        saved.unwrap_or_else(|| connected.clone())
+    }
+}
+
+/// [`status_endpoint`]'s host for a connect of `page` made now.
+fn saved_host(page: &gtk4::Widget) -> Option<String> {
+    let session = saved_session(page, &*state(page).session()?)?;
+    let description = match TabType::of(&session.session_type) {
+        // A local shell's and a serial line's names are their transports'.
+        TabType::Local => create_transport(&session, None, mpsc::channel(1).0, 24, 80)
+            .ok()?
+            .description(),
+        _ => String::new(),
+    };
+    Some(status_endpoint(&session, &description).0)
+}
+
 /// The page's state channel, created with its drain on first use: every
 /// attempt's forwarder feeds it, and so does the reconnect driver
-/// (`Reconnecting { attempt }`), so it outlives any one attempt.
+/// (`Reconnecting { attempt }`), so it outlives any one attempt. `host` and
+/// `port` are the endpoint of the attempt asking, which the status bar names.
 pub(super) fn page_events(
     notebook: &gtk4::Notebook,
     page: &gtk4::Widget,
@@ -285,6 +315,7 @@ pub(super) fn page_events(
     host: String,
     port: u16,
 ) -> UnboundedSender<TransportEvent> {
+    set_endpoint(page, host, port);
     let state = terminal_state(page);
     if let Some(events) = state.events.borrow().clone() {
         return events;
@@ -293,7 +324,7 @@ pub(super) fn page_events(
     // The page holds the only lasting sender: the drain ends with the page.
     state.events.replace(Some(events.clone()));
     let downgraded = events.downgrade();
-    spawn_state_drain(notebook, page, session, host, port, downgraded, rx);
+    spawn_state_drain(notebook, page, session, downgraded, rx);
     events
 }
 
@@ -343,17 +374,19 @@ fn spawn_state_drain(
     notebook: &gtk4::Notebook,
     page: &gtk4::Widget,
     session: &Rc<SessionConfig>,
-    host: String,
-    port: u16,
     events: WeakUnboundedSender<TransportEvent>,
     mut rx: UnboundedReceiver<TransportEvent>,
 ) {
     let app = window_of(page).and_then(|window| window.application());
     let tab_id = state(page).tab_id.get();
-    let (notebook, session, page) = (notebook.clone(), session.clone(), page.downgrade());
+    let (notebook, first, page) = (notebook.clone(), session.clone(), page.downgrade());
     glib::MainContext::default().spawn_local(async move {
         while let Some(event) = rx.recv().await {
             let Some(page) = page.upgrade() else { break };
+            // A later connect may have read the session anew.
+            let session = super::state(&page)
+                .session()
+                .unwrap_or_else(|| first.clone());
             match event {
                 TransportEvent::StateChanged(state) => {
                     if state == TransportState::Connected {
@@ -361,7 +394,7 @@ fn spawn_state_drain(
                         super::state(&page).newly_opened.set(false);
                     }
                     resilience::set_tab_state(tab_id, state.clone());
-                    publish_status(&page, state, &host, port);
+                    publish_page_state(&page, state);
                 }
                 TransportEvent::Error(message) => {
                     let state = TransportState::Error(message.clone());
@@ -369,10 +402,10 @@ fn spawn_state_drain(
                     // The page was wired before its transport failed.
                     release_connection(&notebook, &page);
                     show_error_view(&notebook, &page, &session, &message);
-                    publish_status(&page, state, &host, port);
+                    publish_page_state(&page, state);
                 }
                 TransportEvent::ConnectionLost => {
-                    publish_status(&page, TransportState::Disconnected, &host, port);
+                    publish_page_state(&page, TransportState::Disconnected);
                     if let Some(app) = &app {
                         tray::send_disconnect_notification(app, &session.name);
                     }
@@ -385,7 +418,7 @@ fn spawn_state_drain(
                 }
                 TransportEvent::SessionEnded => {
                     resilience::set_tab_state(tab_id, TransportState::Disconnected);
-                    publish_status(&page, TransportState::Disconnected, &host, port);
+                    publish_page_state(&page, TransportState::Disconnected);
                     show_session_ended(&notebook, &page);
                 }
                 TransportEvent::DataReceived(_) => {}
@@ -472,7 +505,7 @@ fn redial_fn(notebook: &gtk4::Notebook, page: &gtk4::Widget, tab_id: i64) -> Con
 /// Main thread: rewire `page` for a driver attempt; `reply` gets the verdict.
 fn redial(notebook: &gtk4::Notebook, page: &gtk4::Widget, reply: RedialReply) {
     let state = state(page);
-    let Some(session) = state.session.get().cloned() else {
+    let Some(session) = state.session() else {
         return;
     };
     if notebook.page_num(page).is_none() {
@@ -551,7 +584,7 @@ pub(super) fn show_session_ended(notebook: &gtk4::Notebook, page: &gtk4::Widget)
         };
         match choice {
             EndedChoice::Reconnect => {
-                if let Some(session) = state(&page).session.get().cloned() {
+                if let Some(session) = state(&page).session() {
                     start_connect(&notebook, &page, &session);
                 }
             }

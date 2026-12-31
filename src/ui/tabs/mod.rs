@@ -10,9 +10,10 @@
 //! the core lives in that type's own struct on the page (`ssh`, `terminal`).
 //!
 //! Connecting: `start_connect` bumps a per-page generation, so a
-//! cancelled or superseded attempt discards its result, and hands the page
-//! to its `TabType`'s flow: `ssh` dials through the window's supervisor,
-//! `local` starts the terminal directly, and both finish in `terminal`.
+//! cancelled or superseded attempt discards its result, reads the session's
+//! row again, and hands the page to its `TabType`'s flow: `ssh` dials
+//! through the window's supervisor, `local` starts the terminal directly,
+//! and both finish in `terminal`.
 //!
 //! Reconnecting (doc 03 §Lifecycle): every streaming tab registers as a
 //! [`LiveTab`](resilience::LiveTab) whose connect closure redials
@@ -133,8 +134,12 @@ type RedialReply = oneshot::Sender<Result<(), TransportError>>;
 /// ([`state`]). Main thread only.
 #[derive(Default)]
 struct PageState {
-    /// The session the tab shows ([`page_content`]).
-    session: OnceCell<Rc<SessionConfig>>,
+    /// The session the tab shows, as its latest connect read it
+    /// ([`start_connect`]).
+    session: RefCell<Option<Rc<SessionConfig>>>,
+    /// Another tab of the session held tmux when this one was opened, so
+    /// this one runs without it.
+    tmux_dropped: Cell<bool>,
     /// Unique per page, unlike the session id: one session can have
     /// several tabs open. The resilience registry's key.
     tab_id: Cell<i64>,
@@ -161,6 +166,12 @@ struct PageState {
     /// connection (doc 04 §Server figures), or this machine's for a local
     /// shell (doc 06 §Local shell). Only the uptime outlives the monitor.
     host: RefCell<Option<HostFigures>>,
+}
+
+impl PageState {
+    fn session(&self) -> Option<Rc<SessionConfig>> {
+        self.session.borrow().clone()
+    }
 }
 
 /// `page`'s state, created on first use.
@@ -212,18 +223,15 @@ impl SessionTab {
         session: &SessionConfig,
         store: &Rc<SessionStore>,
     ) -> (gtk4::Widget, bool) {
-        // A tab that itself connects without tmux holds nothing.
-        let tmux_held = (0..notebook.n_pages())
-            .filter_map(|page_num| existing_state(&notebook.nth_page(Some(page_num))?))
-            .filter_map(|state| state.session.get().cloned())
-            .any(|open| open.id == session.id && open.tmux_enabled);
-        let (session, dropped_tmux) = duplicate::tab_config(session, tmux_held);
+        let held = tmux_held(notebook, session.id, None);
+        let (session, dropped_tmux) = duplicate::tab_config(session, held);
         let session = Rc::new(session);
         let page = page_content(&session);
         let tab_label = build_tab_label(notebook, &page, &session);
         let page_num = notebook.append_page(&page, Some(&tab_label));
         notebook.set_current_page(Some(page_num));
         let state = state(&page);
+        state.tmux_dropped.set(dropped_tmux);
         let _ = state.store.set(store.clone());
         install_teardown_on_remove(notebook);
         start_connect(notebook, &page, &session);
@@ -264,7 +272,7 @@ impl SessionTab {
             return None;
         }
         let state = existing_state(page)?;
-        match state.session.get()?.session_type {
+        match state.session()?.session_type {
             SessionType::SSH => {
                 let connection = state.connection.borrow().clone();
                 Some(HostMonitor::server(page, connection, wanted))
@@ -277,7 +285,7 @@ impl SessionTab {
     /// The session `page` shows, for the status bar's endpoint tooltip.
     pub(crate) fn status_session(page: &gtk4::Widget) -> Option<SessionInfo> {
         let state = existing_state(page)?;
-        let session = state.session.get()?;
+        let session = state.session()?;
         let jump = session
             .jump_session_id
             .filter(|_| TabType::of(&session.session_type) == TabType::Ssh)
@@ -292,7 +300,7 @@ impl SessionTab {
     }
 
     /// The current tab's live forward status source, while its engine is
-    /// armed. Tabs without one (offline, non-SSH, never connected) get the
+    /// armed. An SSH tab without one (offline, never connected) gets the
     /// Tunnels dialog's offline fallback instead.
     pub(crate) fn current_forward_source(
         notebook: &gtk4::Notebook,
@@ -328,7 +336,7 @@ impl SessionTab {
             .terminal
             .borrow()
             .clone()?;
-        let session = existing_state(page)?.session.get()?.clone();
+        let session = existing_state(page)?.session()?;
         Some((terminal, session))
     }
 
@@ -356,7 +364,7 @@ pub(crate) fn current_session_id(notebook: &gtk4::Notebook) -> Option<i64> {
 /// The id of the session `page` shows, if it is a session tab (read back
 /// by tab persistence).
 pub(crate) fn session_id_of(page: &gtk4::Widget) -> Option<i64> {
-    Some(existing_state(page)?.session.get()?.id)
+    Some(existing_state(page)?.session()?.id)
 }
 
 /// The current page's tab id, if it is a session tab (the `reconnect` and
@@ -368,7 +376,7 @@ pub(crate) fn current_tab_id(notebook: &gtk4::Notebook) -> Option<i64> {
 /// `page`'s tab id ([`PageState::tab_id`]), if it is a session tab.
 fn tab_id_of(page: &gtk4::Widget) -> Option<i64> {
     let state = existing_state(page)?;
-    state.session.get()?;
+    state.session()?;
     Some(state.tab_id.get())
 }
 
@@ -377,6 +385,8 @@ fn tab_id_of(page: &gtk4::Widget) -> Option<i64> {
 // ---------------------------------------------------------------------------
 
 /// Start (or retry) connecting `page`, invalidating any attempt in flight.
+/// The attempt goes by the session as saved now ([`saved_session`]), and the
+/// page keeps that copy; `session` is for a page that has none yet.
 fn start_connect(notebook: &gtk4::Notebook, page: &gtk4::Widget, session: &Rc<SessionConfig>) {
     let generation = bump_gen(page);
     // Only a driver's redial leaves a verdict waiting on the new generation.
@@ -388,20 +398,72 @@ fn start_connect(notebook: &gtk4::Notebook, page: &gtk4::Widget, session: &Rc<Se
     }
     ssh::stop_forward_engine(page);
     close_terminal(page);
+    let state = state(page);
     // Every caller but the reconnect driver is the user asking for this
     // tab; `redial` clears it again.
-    state(page).focus_on_connect.set(true);
+    state.focus_on_connect.set(true);
+
+    let held = state.session().unwrap_or_else(|| session.clone());
+    let Some(saved) = saved_session(page, &held) else {
+        return refuse_changed_type(notebook, page, &held);
+    };
+    // A tab opened without tmux stays so, and no two tabs of a session run
+    // it (doc 04 §Tmux session persistence).
+    let without_tmux = state.tmux_dropped.get() || tmux_held(notebook, saved.id, Some(page));
+    let session = Rc::new(duplicate::tab_config(&saved, without_tmux).0);
+    state.session.replace(Some(session.clone()));
 
     match TabType::of(&session.session_type) {
-        TabType::Ssh => ssh::start(notebook, page, session, generation),
-        TabType::Local => local::start(notebook, page, session, generation),
+        TabType::Ssh => ssh::start(notebook, page, &session, generation),
+        TabType::Local => local::start(notebook, page, &session, generation),
         // VNC has no byte stream: its own dial (with the password prompt)
         // and engine, no supervisor or terminal (doc 08 §VNC).
-        TabType::Vnc => vnc::start(notebook, page, session, generation),
+        TabType::Vnc => vnc::start(notebook, page, &session, generation),
         // RDP likewise owns its subprocess dial (doc 08 §RDP).
-        TabType::Rdp => rdp::start(notebook, page, session, generation),
+        TabType::Rdp => rdp::start(notebook, page, &session, generation),
     }
 }
+
+/// Whether a page of `notebook`, `except` aside, runs session `id` with tmux.
+fn tmux_held(notebook: &gtk4::Notebook, id: i64, except: Option<&gtk4::Widget>) -> bool {
+    // A tab that itself connects without tmux holds nothing.
+    (0..notebook.n_pages())
+        .filter_map(|page_num| notebook.nth_page(Some(page_num)))
+        .filter(|page| Some(page) != except)
+        .filter_map(|page| existing_state(&page)?.session())
+        .any(|open| open.id == id && open.tmux_enabled)
+}
+
+/// What the next connect of `page` goes by (doc 03 §Connect flow): the row of
+/// `held`, the page's copy, as saved now; `held` itself when the row is gone
+/// or cannot be read (the "+" shell has none). `None` when the row's type
+/// changed: the page was built for the other one.
+fn saved_session(page: &gtk4::Widget, held: &SessionConfig) -> Option<SessionConfig> {
+    let row = match page_store(page).map(|store| store.get_session(held.id)) {
+        Some(Ok(row)) => row,
+        None | Some(Err(rusqlite::Error::QueryReturnedNoRows)) => return Some(held.clone()),
+        Some(Err(err)) => {
+            tracing::warn!(session = held.id, error = %err, "failed to load session");
+            return Some(held.clone());
+        }
+    };
+    (row.session_type == held.session_type).then_some(row)
+}
+
+/// In place of connecting a session whose type changed: say so.
+fn refuse_changed_type(
+    notebook: &gtk4::Notebook,
+    page: &gtk4::Widget,
+    session: &Rc<SessionConfig>,
+) {
+    // Ends a reconnect run: no later attempt could connect either.
+    settle_redial(page, Err(TransportError::Cancelled));
+    let PageStatus { host, port, .. } = state(page).status.borrow().clone();
+    show_failure(notebook, page, session, TYPE_CHANGED, &host, port);
+}
+
+const TYPE_CHANGED: &str =
+    "This session's type has changed since the tab was opened. Open the session again to connect.";
 
 /// The error views for a row missing what its dial needs.
 // used by ui::tabs::vnc and ui::tabs::rdp
@@ -482,10 +544,19 @@ pub(crate) fn publish_status(page: &gtk4::Widget, state: TransportState, host: &
     }
 }
 
-/// [`publish_status`] with the endpoint the page last published.
+/// [`publish_status`] with the endpoint the page last published, or was last
+/// given ([`set_endpoint`]).
 fn publish_page_state(page: &gtk4::Widget, state: TransportState) {
     let PageStatus { host, port, .. } = self::state(page).status.borrow().clone();
     publish_status(page, state, &host, port);
+}
+
+/// Name `host` and `port` in the page's status from the next publish on.
+fn set_endpoint(page: &gtk4::Widget, host: String, port: u16) {
+    let state = self::state(page);
+    let mut status = state.status.borrow_mut();
+    status.host = host;
+    status.port = port;
 }
 
 /// Invalidate and cancel any attempt in flight; returns the new generation.
@@ -532,7 +603,7 @@ fn page_content(session: &Rc<SessionConfig>) -> gtk4::Widget {
         &centered_label(&format!("{}\nnot connected", session.name)),
     );
     let state = state(&page);
-    let _ = state.session.set(session.clone());
+    state.session.replace(Some(session.clone()));
     state
         .tab_id
         .set(NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed));

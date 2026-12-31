@@ -253,6 +253,31 @@ async fn set_enabled_toggles_a_rule_live() {
     engine.stop();
 }
 
+/// A Tunnels dialog can outlive the connection it was opened on, and still
+/// flip a toggle: the stopped engine must not bind again.
+#[tokio::test]
+async fn a_stopped_engine_never_listens_again() {
+    let (engine, mut rx) = engine_with(echo_opener(Arc::new(AtomicU32::new(0))));
+    let port = free_port().await;
+    engine.start(vec![local_rule(port, "remote.test", 80, true)]);
+    assert_eq!(next_event(&mut rx).await.state, ForwardState::Listening);
+    engine.stop();
+    assert_eq!(next_event(&mut rx).await.state, ForwardState::Stopped);
+
+    engine.set_enabled(0, false);
+    engine.set_enabled(0, true);
+    // A restarted listener would report itself once the runtime ran it.
+    let event = timeout(Duration::from_millis(200), rx.recv()).await;
+    assert!(
+        event.is_err(),
+        "a stopped engine took the toggle: {event:?}"
+    );
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+        "a stopped engine listens again"
+    );
+}
+
 /// A reconnect binds the same ports right after `stop`, so they must be
 /// free by the time it returns. Nothing here awaits between the two: on
 /// this current-thread runtime an aborted task has not run yet. The copy of

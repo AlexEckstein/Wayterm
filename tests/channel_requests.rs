@@ -1,5 +1,5 @@
 //! The requests that set a channel up (RFC 4254 §6): what they ask for, and
-//! that a refused `sftp` subsystem or terminal is reported at once. Runs
+//! that a refused `sftp` subsystem, terminal or shell is reported. Runs
 //! against an in-process russh server; needs no sshd.
 
 mod common;
@@ -16,12 +16,12 @@ use tokio::time::timeout;
 use wayterm::transport::connection::SshConnection;
 use wayterm::transport::ssh::SSHTransport;
 use wayterm::transport::supervisor::{ConnectParams, ConnectionSupervisor};
-use wayterm::transport::types::{Transport, TransportEvent};
+use wayterm::transport::types::{Transport, TransportEvent, TransportState};
 
 /// Far more than any answer in here takes.
 const LIMIT: Duration = Duration::from_secs(5);
 
-/// What the server says to a subsystem or terminal request.
+/// What the server says to a subsystem, terminal, shell or command request.
 #[derive(Clone, Copy)]
 enum Answer {
     Grant,
@@ -42,7 +42,10 @@ enum Seen {
 /// Accepts any password and session channel and runs a "shell" that prints a
 /// prompt.
 struct Server {
+    /// To a subsystem or terminal request.
     answer: Answer,
+    /// To a shell or command request.
+    shell: Answer,
     channels: Vec<Channel<Msg>>,
     seen: mpsc::UnboundedSender<Seen>,
 }
@@ -54,6 +57,16 @@ impl Server {
             Answer::Refuse => session.channel_failure(channel),
             Answer::Silence => Ok(()),
         }
+    }
+
+    /// The shell, or the command in its place: a prompt unless refused.
+    fn run(&self, channel: ChannelId, session: &mut Session) -> Result<(), russh::Error> {
+        match self.shell {
+            Answer::Grant => session.channel_success(channel)?,
+            Answer::Refuse => return session.channel_failure(channel),
+            Answer::Silence => {}
+        }
+        session.data(channel, b"$ ".as_slice())
     }
 }
 
@@ -116,12 +129,30 @@ impl server::Handler for Server {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        session.data(channel, b"$ ".as_slice())
+        self.run(channel, session)
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        _command: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.run(channel, session)
     }
 }
 
-/// A connection to a server giving `answer`, and what it sees.
+/// A connection to a server giving `answer`, which grants shells and
+/// commands, and what it sees.
 async fn connect(answer: Answer) -> (Arc<SshConnection>, mpsc::UnboundedReceiver<Seen>) {
+    connect_with(answer, Answer::Grant).await
+}
+
+/// The same, with `shell` for its answer to a shell or command.
+async fn connect_with(
+    answer: Answer,
+    shell: Answer,
+) -> (Arc<SshConnection>, mpsc::UnboundedReceiver<Seen>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut config = server::Config::default();
@@ -133,6 +164,7 @@ async fn connect(answer: Answer) -> (Arc<SshConnection>, mpsc::UnboundedReceiver
             let config = Arc::clone(&config);
             let handler = Server {
                 answer,
+                shell,
                 channels: Vec::new(),
                 seen: seen.clone(),
             };
@@ -193,10 +225,10 @@ async fn an_unanswered_subsystem_request_is_not_waited_for_forever() {
     opened.expect("the channel");
 }
 
-/// A terminal tab on a server giving `answer`: its output up to the shell's
-/// prompt.
-async fn terminal_output(answer: Answer) -> String {
-    let (conn, _seen) = connect(answer).await;
+/// A terminal tab on a server giving `answer` to the terminal request and
+/// `shell` to the shell's: its output up to the shell's prompt.
+async fn terminal_output(answer: Answer, shell: Answer) -> String {
+    let (conn, _seen) = connect_with(answer, shell).await;
     let (tx, mut rx) = mpsc::channel::<TransportEvent>(16);
     let mut transport = SSHTransport::new(conn, tx, 24, 80);
     timeout(LIMIT, transport.connect())
@@ -210,7 +242,7 @@ async fn terminal_output(answer: Answer) -> String {
 /// forced command behind a `no-pty` key still runs.
 #[tokio::test]
 async fn a_refused_terminal_is_reported_in_the_output() {
-    let output = terminal_output(Answer::Refuse).await;
+    let output = terminal_output(Answer::Refuse, Answer::Grant).await;
     assert!(
         output.starts_with("motd\r\n"),
         "output was lost: {output:?}"
@@ -224,7 +256,60 @@ async fn a_refused_terminal_is_reported_in_the_output() {
 #[tokio::test]
 async fn a_granted_or_unanswered_terminal_adds_nothing_to_the_output() {
     for answer in [Answer::Grant, Answer::Silence] {
-        assert_eq!(terminal_output(answer).await, "motd\r\n$ ");
+        assert_eq!(terminal_output(answer, answer).await, "motd\r\n$ ");
+    }
+}
+
+/// Without its shell, or tmux, there is no session: the tab ends with the
+/// reason, and not as a lost connection, which would be dialed again.
+#[tokio::test]
+async fn a_refused_shell_or_tmux_ends_the_terminal_with_the_reason() {
+    for (pty, tmux, refused) in [
+        (Answer::Grant, false, "a shell"),
+        (Answer::Grant, true, "tmux"),
+        (Answer::Refuse, false, "a shell"),
+    ] {
+        let (conn, _seen) = connect_with(pty, Answer::Refuse).await;
+        let (tx, mut rx) = mpsc::channel::<TransportEvent>(16);
+        let mut transport = SSHTransport::new(conn, tx, 24, 80);
+        transport.set_tmux_enabled(tmux, "tab".into());
+        timeout(LIMIT, transport.connect())
+            .await
+            .expect("the terminal waited for the answer")
+            .expect("connected");
+
+        let mut output = String::new();
+        let reason = timeout(LIMIT, async {
+            loop {
+                match rx.recv().await.expect("an event") {
+                    TransportEvent::DataReceived(bytes) => {
+                        output.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                    TransportEvent::Error(reason) => break reason,
+                    TransportEvent::StateChanged(_) => {}
+                    ending => panic!("ended without a reason: {ending:?}"),
+                }
+            }
+        })
+        .await
+        .expect("nothing says that the server refused");
+        assert!(reason.contains(refused), "{reason}");
+        // The first refusal is the terminal's, and only the first.
+        assert_eq!(
+            output.contains("refused a terminal"),
+            matches!(pty, Answer::Refuse),
+            "{output:?}"
+        );
+        assert_eq!(transport.state(), TransportState::Disconnected);
+
+        transport.disconnect().await.expect("disconnected");
+        drop(transport);
+        while let Some(event) = rx.recv().await {
+            assert!(
+                matches!(event, TransportEvent::StateChanged(_)),
+                "{event:?}"
+            );
+        }
     }
 }
 

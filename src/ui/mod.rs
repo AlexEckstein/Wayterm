@@ -88,6 +88,12 @@ mod gtk_tests {
         super::dialogs::key_setup::gtk_tests::cancelling_goes_back_and_closing_ends_the_setup();
         super::dialogs::key_setup::gtk_tests::the_action_explains_a_refusal();
         super::dialogs::tunnels::gtk_tests::rows_status_and_toggle();
+        super::dialogs::tunnels::gtk_tests::a_gone_dialog_lets_its_status_source_go();
+        super::dialogs::tunnels::gtk_tests::a_row_controls_only_the_forward_it_describes();
+        super::dialogs::tunnels::gtk_tests::the_box_shows_the_running_forward();
+        super::dialogs::tunnels::gtk_tests::untouched_rules_are_saved_as_they_were();
+        super::dialogs::tunnels::gtk_tests::a_failed_save_keeps_the_dialog_open();
+        super::dialogs::tunnels::gtk_tests::the_action_is_on_only_for_a_stored_ssh_tab();
         super::panels::session_tree::gtk_tests::the_menu_offers_key_login_where_it_can_be_set_up();
         super::panels::session_tree::gtk_tests::context_menu_is_reused_and_parented_cleanly();
         super::panels::session_tree::gtk_tests::rows_nest_expand_and_select();
@@ -170,9 +176,15 @@ mod gtk_tests {
         super::tabs::gtk_tests::a_dropped_connection_asks_before_reconnecting();
         super::tabs::gtk_tests::a_user_connect_ends_the_reconnect_run();
         super::tabs::gtk_tests::a_refused_redial_reaches_its_run_as_a_refusal();
+        super::tabs::gtk_tests::retry_dials_the_session_as_saved_now();
+        super::tabs::gtk_tests::a_reconnect_leaves_tmux_to_one_tab();
+        super::tabs::gtk_tests::a_changed_session_type_is_not_connected();
+        super::tabs::gtk_tests::a_reconnect_run_connects_the_session_as_saved_now();
+        super::tabs::gtk_tests::the_reconnect_question_names_the_saved_session();
         super::tabs::gtk_tests::a_superseded_attempt_is_cancelled();
         super::tabs::gtk_tests::a_failed_transport_ends_the_connection();
         super::tabs::gtk_tests::a_status_view_leaves_no_terminal_to_act_on();
+        super::tabs::gtk_tests::a_narrow_notice_stacks_its_buttons();
         super::tabs::gtk_tests::closing_a_tab_ends_its_forwards_and_sftp();
         super::tabs::gtk_tests::a_local_shell_tab_connects_and_closes();
         super::tabs::gtk_tests::a_local_shell_tabs_sidebar_follows_its_shell();

@@ -17,11 +17,11 @@ pub use bitwarden::{
 };
 mod chain;
 pub use chain::{
-    KEYRING_UNAVAILABLE_HINT, credential_sources, prompt_instructions, prompt_label, prompt_source,
-    saved_sources,
+    KEYRING_LOCKED_HINT, KEYRING_UNAVAILABLE_HINT, credential_sources, prompt_instructions,
+    prompt_label, prompt_source, saved_sources,
 };
 mod keyring;
-pub use keyring::KeyringSource;
+pub use keyring::{KeyringSource, KeyringTrouble, UnlockOnce};
 mod saved;
 pub use saved::{SavedCredential, SavedCredentials};
 
