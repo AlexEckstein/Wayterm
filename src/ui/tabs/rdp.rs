@@ -49,7 +49,7 @@ use crate::ui::dialogs::auth::run_on_gtk_main_thread;
 use crate::ui::tabs::{
     NO_HOST, NO_USERNAME, bump_gen, connecting_view, credential_manager, current_gen, current_page,
     filled, notice_view, page_store, publish_status, set_terminal_area, show_disconnected,
-    show_error_view, show_failure, start_connect, state,
+    show_failure, start_connect, state,
 };
 use crate::ui::widgets::{centered_label, data_or_default, set_data};
 
@@ -470,15 +470,16 @@ pub(crate) fn start(
     generation: u64,
 ) {
     retire_slot(page);
+    let port = session.port.unwrap_or(DEFAULT_PORT);
     let Some(host) = filled(&session.host) else {
-        return show_error_view(notebook, page, session, NO_HOST);
+        return show_failure(notebook, page, session, NO_HOST, "", port);
     };
     if filled(&session.username).is_none() {
-        return show_error_view(notebook, page, session, NO_USERNAME);
+        return show_failure(notebook, page, session, NO_USERNAME, host, port);
     };
     let (_, version) = match usable_freerdp() {
         Ok(probe) => probe,
-        Err(message) => return show_error_view(notebook, page, session, &message),
+        Err(message) => return show_failure(notebook, page, session, &message, host, port),
     };
     let attempt = Attempt::new(notebook, page, session, host, generation);
     if separate_window(page).get() {

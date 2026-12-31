@@ -15,7 +15,7 @@ use tokio::sync::mpsc::{self, Receiver, UnboundedReceiver, UnboundedSender, Weak
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::views::{set_terminal_area, show_error_view};
+use super::views::{set_terminal_area, show_error_view, show_failure};
 use super::{
     RedialReply, SessionTab, TabType, bump_gen, close_tab, current_gen, current_page, filled,
     key_offer, local, publish_page_state, saved_session, set_endpoint, settle_redial, ssh,
@@ -172,7 +172,10 @@ pub(super) async fn finish_connect(
     );
     let (terminal_tab, state_rx) = match wired {
         Ok(wired) => wired,
-        Err(err) => return show_error_view(notebook, page, session, &err.to_string()),
+        Err(err) => {
+            let (host, port) = status_endpoint(session, "");
+            return show_failure(notebook, page, session, &err.to_string(), &host, port);
+        }
     };
     let (host, port) = status_endpoint(session, terminal_tab.description());
     terminal_state(page)

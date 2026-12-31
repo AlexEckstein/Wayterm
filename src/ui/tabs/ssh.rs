@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use super::dial::{Dial, save_accepted_keys, spawn_dial};
 use super::terminal::finish_connect;
-use super::views::{show_connecting_view, show_disconnected, show_error_view, show_failure};
+use super::views::{show_connecting_view, show_disconnected, show_failure};
 use super::{
     NO_HOST, NO_USERNAME, SessionTab, current_gen, filled, page_store, publish_status,
     settle_redial, state,
@@ -100,21 +100,30 @@ pub(super) fn start(
     generation: u64,
 ) {
     let Some(host) = filled(&session.host).map(str::to_string) else {
-        return show_error_view(notebook, page, session, NO_HOST);
+        return show_failure(
+            notebook,
+            page,
+            session,
+            NO_HOST,
+            "",
+            session.port.unwrap_or(22),
+        );
     };
-    if filled(&session.username).is_none() {
-        return show_error_view(notebook, page, session, NO_USERNAME);
-    }
     let port = session.port.unwrap_or(22);
+    if filled(&session.username).is_none() {
+        return show_failure(notebook, page, session, NO_USERNAME, &host, port);
+    }
     let Some(window) = window_of(page) else {
         return;
     };
     let Some(supervisor) = data::<Arc<ConnectionSupervisor>>(&window, SUPERVISOR_KEY) else {
-        return show_error_view(
+        return show_failure(
             notebook,
             page,
             session,
             "Connection supervisor unavailable.",
+            &host,
+            port,
         );
     };
 

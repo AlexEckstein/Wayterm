@@ -1128,6 +1128,54 @@ pub(in crate::ui) fn a_changed_session_type_is_not_connected() {
         "the run was told {verdict:?}"
     );
     close_tab(&notebook, &page);
+
+    refusals_before_dialing_publish_their_error();
+}
+
+/// A connect refused before it dials (no host) puts its error on the
+/// page's status for the status bar, and still answers a waiting run.
+fn refusals_before_dialing_publish_their_error() {
+    let notebook = gtk4::Notebook::new();
+    let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+    for session_type in [SessionType::SSH, SessionType::VNC, SessionType::RDP] {
+        let session = stored(
+            &store,
+            SessionConfig {
+                name: "no-host".into(),
+                session_type: session_type.clone(),
+                port: Some(1234),
+                host: None,
+                ..Default::default()
+            },
+        );
+        let page = SessionTab::open(&notebook, &session, &store);
+        publish_status(&page, TransportState::Disconnected, "last.example", 22);
+        let (reply, mut verdict) = oneshot::channel();
+        let next = current_gen(&page).wrapping_add(1);
+        state(&page).redial.replace(Some((next, reply)));
+        start_connect(&notebook, &page, &Rc::new(session.clone()));
+        let verdict = verdict.try_recv();
+        assert!(
+            matches!(
+                verdict,
+                Ok(Err(TransportError::ConnectionFailed(ref message))) if message == NO_HOST
+            ),
+            "{session_type:?}: the run was told {verdict:?}"
+        );
+        let status = SessionTab::page_status(&page).expect("a session page");
+        assert!(
+            matches!(&status.state, TransportState::Error(message) if message == NO_HOST),
+            "{session_type:?}: {:?}",
+            status.state
+        );
+        assert_eq!(
+            (status.host.as_str(), status.port),
+            ("", 1234),
+            "{session_type:?}"
+        );
+        assert!(texts(&page).contains(NO_HOST), "{session_type:?}");
+        close_tab(&notebook, &page);
+    }
 }
 
 /// A tab of a saved local shell, connected, in a window of its own.
