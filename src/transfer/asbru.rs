@@ -27,7 +27,7 @@ pub(super) const MAX_DEPTH: usize = 1024;
 pub(super) const MAX_NODES: usize = 3_000_000;
 
 /// The most bytes of values and tags in those nodes, copies included. At both
-/// limits, reading a file takes about 1 GB.
+/// limits, the reader and the sessions made from it take about 1 GB.
 pub(super) const MAX_TEXT: usize = 64 << 20;
 
 /// Fields read here (or deliberately structural). `passphrase user` is a
