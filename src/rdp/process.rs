@@ -240,13 +240,22 @@ fn is_executable(path: &std::path::Path) -> bool {
 /// across FreeRDP releases.
 pub fn probe_binary() -> Option<(String, String)> {
     let name = find_binary_in(std::env::var_os("PATH").as_deref())?;
-    let output = std::process::Command::new(&name)
+    let text = version_output(&name).ok()?;
+    parse_version(&text).map(|version| (name, version))
+}
+
+/// What `program --version` prints, on either stream. It runs with the
+/// environment a session gets ([`minimal_env`]): the rest of ours, a
+/// Bitwarden session key say, is none of its business.
+fn version_output(program: &str) -> io::Result<String> {
+    let output = std::process::Command::new(program)
         .arg("--version")
-        .output()
-        .ok()?;
+        .env_clear()
+        .envs(minimal_env())
+        .output()?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
-    parse_version(&text).map(|version| (name, version))
+    Ok(text)
 }
 
 /// Minimal child environment: `ALLOWED_ENV` entries copied from our own

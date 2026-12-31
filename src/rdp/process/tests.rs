@@ -311,6 +311,43 @@ fn make_executable(path: &std::path::Path) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// What a shell script's interpreter adds to the environment it was given.
+const INTERPRETER_ADDED: [&str; 3] = ["PWD", "SHLVL", "_"];
+
+#[test]
+fn the_version_probe_gets_the_environment_a_session_gets() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = fake_binary(&dir, "env");
+    // Just written: another test's fork can still hold it open.
+    let mut seen = version_output(&bin);
+    for _ in 0..SPAWN_RETRIES {
+        match &seen {
+            Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(SPAWN_RETRY_DELAY);
+                seen = version_output(&bin);
+            }
+            _ => break,
+        }
+    }
+    let seen = seen.expect("the probe ran");
+    // Names only in the messages: the values are whoever runs the tests'.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    for line in seen.lines() {
+        let key = line.split('=').next().unwrap_or("");
+        assert!(
+            ALLOWED_ENV.contains(&key) || INTERPRETER_ADDED.contains(&key),
+            "unexpected env key in the probe: {key}"
+        );
+    }
+    for (key, value) in minimal_env() {
+        let entry = format!("{key}={value}");
+        assert!(
+            seen.lines().any(|line| line == entry),
+            "{key} did not reach it"
+        );
+    }
+}
+
 /// Write an executable sh script; returns its path.
 fn fake_binary(dir: &tempfile::TempDir, body: &str) -> String {
     let path = dir.path().join("fake-xfreerdp");
@@ -485,7 +522,6 @@ async fn child_sees_minimal_env_and_never_the_password() {
     // The fake binary is a shebang script, so its interpreter adds
     // PWD/SHLVL/_ itself — those are not leaks. Everything else the
     // child sees must come from the allowlist.
-    const INTERPRETER_ADDED: [&str; 3] = ["PWD", "SHLVL", "_"];
     assert!(!dumped.contains(secret), "password leaked into env");
     for (key, _) in std::env::vars() {
         if ALLOWED_ENV.contains(&key.as_str()) || INTERPRETER_ADDED.contains(&key.as_str()) {
