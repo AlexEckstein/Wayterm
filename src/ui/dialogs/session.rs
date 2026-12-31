@@ -1541,6 +1541,69 @@ pub(in crate::ui) mod gtk_tests {
         let dialog = SessionDialog::edit(&parent, &rdp, &[], &[]);
         assert!(!dialog.groups.terminal.reveals_child());
         dialog.modal.window.close();
+
+        stored_serial_rdp_and_local_rows_read_back();
+    }
+
+    /// What fills the serial, RDP and local widgets reads back as the stored
+    /// row, so none of them can take or hand back another's column. Each row
+    /// has every column of its type, none at its default.
+    fn stored_serial_rdp_and_local_rows_read_back() {
+        use crate::store::model::RdpOptions;
+
+        let row = |session_type, name: &str| SessionConfig {
+            id: 11,
+            name: name.into(),
+            session_type,
+            tmux_enabled: true,
+            tmux_session_name: Some(format!("{name}-tmux")),
+            ..Default::default()
+        };
+        let serial = SessionConfig {
+            serial_device: Some("/dev/ttyS7".into()),
+            serial_baud_rate: Some(9600),
+            serial_data_bits: Some(5),
+            serial_parity: Some("mark".into()),
+            serial_stop_bits: Some(2),
+            serial_flow_control: Some("software".into()),
+            preferred_backend: Some("ghostty".into()),
+            color_scheme: Some("Dark".into()),
+            ..row(SessionType::Serial, "console")
+        };
+        let rdp = SessionConfig {
+            host: Some("desk.lan".into()),
+            port: Some(3390),
+            username: Some("admin".into()),
+            rdp_domain: Some("CORP".into()),
+            rdp_width: Some(1920),
+            rdp_height: Some(1200),
+            rdp_color_depth: Some(16),
+            rdp_compression: false,
+            rdp_options: Some(RdpOptions {
+                audio: true,
+                clipboard: false,
+                fonts: true,
+                printer: false,
+            }),
+            ..row(SessionType::RDP, "desk")
+        };
+        let local = SessionConfig {
+            local_shell: Some("/bin/zsh".into()),
+            local_working_dir: Some("/srv".into()),
+            preferred_backend: Some("vte".into()),
+            color_scheme: Some("Light".into()),
+            ..row(SessionType::LocalShell, "shell")
+        };
+        let parent = gtk4::Window::new();
+        for stored in [serial, rdp, local] {
+            let dialog = SessionDialog::edit(&parent, &stored, &[], &[]);
+            let read = config_from_fields(&dialog.widgets.fields(&dialog.base), &[], &[]);
+            assert_eq!(
+                serde_json::to_value(&read).expect("json"),
+                serde_json::to_value(&stored).expect("json")
+            );
+            dialog.modal.window.close();
+        }
     }
 
     /// The jump picker lists SSH peers only, refuses depth>1 with a message
