@@ -517,6 +517,532 @@ pub(in crate::ui) fn the_progress_row_shows_only_while_transferring() {
     settle();
 }
 
+/// Show `entries` as the listing of `path`.
+fn show_listing(inner: &SidebarInner, path: &str, entries: &[DirEntry]) {
+    inner.state.borrow_mut().set_listing(path, entries);
+    inner.render();
+}
+
+/// The first widget of type `W` under `root` that `wanted` takes.
+fn descendant<W: IsA<gtk4::Widget>>(root: &gtk4::Widget, wanted: &dyn Fn(&W) -> bool) -> Option<W> {
+    if let Some(found) = root.downcast_ref::<W>().filter(|found| wanted(found)) {
+        return Some(found.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(node) = child {
+        if let Some(found) = descendant(&node, wanted) {
+            return Some(found);
+        }
+        child = node.next_sibling();
+    }
+    None
+}
+
+/// Once the prompt titled `title` is up, run `meanwhile`, type `typed`
+/// into it, if anything, and press OK.
+fn answer_prompt(
+    title: &'static str,
+    typed: Option<&'static str>,
+    meanwhile: impl FnOnce() + 'static,
+) {
+    glib::idle_add_local_once(move || {
+        let prompt = gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|toplevel| toplevel.downcast::<gtk4::Window>().ok())
+            .find(|window| window.is_visible() && window.title().as_deref() == Some(title))
+            .expect("the prompt is up");
+        meanwhile();
+        let prompt = prompt.upcast_ref::<gtk4::Widget>();
+        if let Some(typed) = typed {
+            let entry = descendant::<gtk4::Entry>(prompt, &|_| true).expect("an entry");
+            entry.set_text(typed);
+        }
+        let ok = |button: &gtk4::Button| button.label().as_deref() == Some("OK");
+        descendant(prompt, &ok).expect("OK").emit_clicked();
+    });
+}
+
+/// Rename, New folder, Upload and the row menu act in the directory
+/// they were started in, though a listing replaces it meanwhile.
+pub(in crate::ui) fn an_operation_stays_in_the_directory_it_was_started_in() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let sidebar = SftpSidebar::new();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    sidebar.attach_client(SftpClient::from_parts(tx, shutdown));
+    let window = gtk4::Window::new();
+    window.set_child(Some(sidebar.widget()));
+    window.present();
+    let inner = &sidebar.inner;
+    inner.state.borrow_mut().attach();
+    let in_a = |is_dir| {
+        show_listing(inner, "/a", &[entry("x", is_dir)]);
+        inner.widgets.selection.set_selected(1);
+    };
+    let move_to_b = || {
+        let inner = Rc::clone(inner);
+        move || show_listing(&inner, "/b", &[entry("x", false)])
+    };
+    let mut sent = Vec::new();
+
+    in_a(false);
+    answer_prompt("Rename", Some("y"), move_to_b());
+    inner.rename_selected();
+    let SftpCommand::Rename { from, to, .. } = next_command(&mut rx) else {
+        panic!("no rename was sent");
+    };
+    sent.push(format!("rename {from} to {to}"));
+
+    in_a(false);
+    answer_prompt("New Folder", Some("y"), move_to_b());
+    inner.mkdir();
+    let SftpCommand::Mkdir { path, .. } = next_command(&mut rx) else {
+        panic!("no folder was asked for");
+    };
+    sent.push(format!("mkdir {path}"));
+
+    in_a(false);
+    let picked = inner.upload_answer();
+    move_to_b()();
+    let files = gio::ListStore::new::<gio::File>();
+    files.append(&gio::File::for_path("/local/notes.txt"));
+    picked(Ok(files.upcast()));
+    let (_, remote, _) = expect_upload(&mut rx);
+    sent.push(format!("upload to {remote}"));
+
+    // The menu of a directory: Open lists it.
+    // The unanswered commands above render once more, which would drop
+    // the selection.
+    settle();
+    in_a(true);
+    inner.show_row_menu(1.0, 1.0);
+    move_to_b()();
+    // The one that hangs off the listing; the column headers have their own.
+    let row_menu = |menu: &gtk4::PopoverMenu| {
+        let parent = menu.parent();
+        parent.is_some_and(|parent| parent.is::<gtk4::ScrolledWindow>())
+    };
+    let menu = descendant(sidebar.widget(), &row_menu).expect("the menu");
+    menu.activate_action("row.open", None).expect("Open");
+    let path = loop {
+        // The failed rename and folder above may have asked for listings.
+        if let SftpCommand::Cd { path, .. } = next_command(&mut rx) {
+            break path;
+        }
+    };
+    sent.push(format!("open {path}"));
+
+    assert_eq!(
+        sent,
+        [
+            "rename /a/x to /a/y",
+            "mkdir /a/y",
+            "upload to /a/notes.txt",
+            "open /a/x",
+        ]
+    );
+    window.destroy();
+    sidebar.detach();
+    settle();
+}
+
+/// The next command that is not a listing.
+fn next_transfer(rx: &mut mpsc::Receiver<SftpCommand>) -> SftpCommand {
+    loop {
+        match next_command(rx) {
+            SftpCommand::Cd { .. } => {}
+            command => return command,
+        }
+    }
+}
+
+/// A transfer into a file that another one is writing waits for it: two
+/// at once would each truncate it and mix their blocks.
+pub(in crate::ui) fn one_transfer_at_a_time_writes_a_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    inner.state.borrow_mut().attach();
+    let paths = ["/x/config.yml", "/y/config.yml", "/x/other.yml"].map(String::from);
+    inner.queue_uploads("/srv", paths.to_vec());
+    inner.download("/srv/a".into(), "/tmp/t".into());
+    inner.download("/srv/b".into(), "/tmp/t".into());
+
+    let (first, _, first_reply) = expect_upload(&mut rx);
+    assert_eq!(first, Path::new("/x/config.yml"));
+    let (second, _, second_reply) = expect_upload(&mut rx);
+    assert_eq!(second, Path::new("/x/other.yml"));
+    let (_, download_reply) = expect_download(&mut rx);
+    assert!(rx.try_recv().is_err(), "a second writer was started");
+
+    // The waiting one goes once the writer ends, however it ends.
+    first_reply.send(Ok(1)).unwrap();
+    let SftpCommand::Upload {
+        local_path,
+        remote_path,
+        reply: waited_reply,
+        ..
+    } = next_transfer(&mut rx)
+    else {
+        panic!("the waiting upload was not sent");
+    };
+    assert_eq!(
+        (local_path.as_str(), remote_path.as_str()),
+        ("/y/config.yml", "/srv/config.yml")
+    );
+    download_reply.send(Err("cancelled".into())).unwrap();
+    let SftpCommand::Download {
+        remote_path, reply, ..
+    } = next_transfer(&mut rx)
+    else {
+        panic!("the waiting download was not sent");
+    };
+    assert_eq!(remote_path, "/srv/b");
+
+    // With the session gone, what still waits ends without being sent.
+    inner.download("/srv/c".into(), "/tmp/t".into());
+    sidebar.detach();
+    drop((second_reply, waited_reply, reply));
+    settle();
+    assert_eq!(inner.state.borrow().error.as_deref(), Some(NOT_CONNECTED));
+    assert!(inner.writers.borrow().is_empty(), "a file stayed taken");
+}
+
+type Listing = oneshot::Sender<Result<Vec<DirEntry>, String>>;
+
+fn expect_listing(rx: &mut mpsc::Receiver<SftpCommand>) -> (String, Listing) {
+    match next_command(rx) {
+        SftpCommand::Cd { path, reply } => (path, reply),
+        _ => panic!("no listing was asked for"),
+    }
+}
+
+/// A listing that answers while a path is being typed leaves the path
+/// bar alone. Enter, or going by the listing, hands it back.
+pub(in crate::ui) fn a_listing_leaves_a_typed_path_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    let bar = &inner.widgets.path_entry;
+    let docs = || vec![entry("docs", true)];
+    inner.cd("/srv".into());
+    expect_listing(&mut rx).1.send(Ok(docs())).unwrap();
+    settle();
+    assert_eq!(bar.text(), "/srv");
+
+    inner.refresh();
+    let (_, pending) = expect_listing(&mut rx);
+    bar.set_text("/srv/do");
+    pending.send(Ok(docs())).unwrap();
+    settle();
+    assert_eq!(bar.text(), "/srv/do", "the typed path was replaced");
+
+    bar.emit_by_name::<()>("activate", &[]);
+    let (path, reply) = expect_listing(&mut rx);
+    assert_eq!(path, "/srv/do");
+    reply.send(Err("no such file".into())).unwrap();
+    settle();
+    assert_eq!(bar.text(), "/srv", "back to the directory shown");
+
+    bar.set_text("/half");
+    inner
+        .widgets
+        .column_view
+        .emit_by_name::<()>("activate", &[&1u32]);
+    expect_listing(&mut rx).1.send(Ok(docs())).unwrap();
+    settle();
+    assert_eq!(bar.text(), "/srv/docs");
+    sidebar.detach();
+    settle();
+}
+
+/// OK on a name left as it was renames nothing, spaces at its ends and
+/// all; nor does a name that only gained some.
+pub(in crate::ui) fn an_unedited_name_is_not_renamed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    inner.state.borrow_mut().attach();
+    for (name, typed) in [(" notes ", None), ("plain", Some("plain "))] {
+        show_listing(inner, "/srv", &[entry(name, false)]);
+        inner.widgets.selection.set_selected(1);
+        answer_prompt("Rename", typed, || {});
+        inner.rename_selected();
+        settle();
+        if let Ok(SftpCommand::Rename { from, to, .. }) = rx.try_recv() {
+            panic!("renamed {from:?} to {to:?}");
+        }
+    }
+    sidebar.detach();
+    settle();
+}
+
+/// Drop `uris` on the listing as text, as some file managers do.
+fn drop_uris(inner: &SidebarInner, uris: &str) -> bool {
+    let controllers = inner.widgets.column_view.observe_controllers();
+    let takes_text = |target: &gtk4::DropTarget| {
+        let formats = target.formats();
+        formats.is_some_and(|formats| formats.contains_type(glib::Type::STRING))
+    };
+    let target = controllers
+        .iter::<glib::Object>()
+        .flatten()
+        .filter_map(|controller| controller.downcast::<gtk4::DropTarget>().ok())
+        .find(takes_text)
+        .expect("a target for text");
+    let value = glib::BoxedValue(uris.to_value());
+    target.emit_by_name("drop", &[&value, &0.0_f64, &0.0_f64])
+}
+
+/// On a jumped tab the panel keeps saying why there is no SFTP, whatever
+/// is typed into its path bar or dropped on it.
+pub(in crate::ui) fn a_jumped_tab_keeps_its_notice() {
+    let sidebar = SftpSidebar::new();
+    let inner = &sidebar.inner;
+    sidebar.show_jump_placeholder();
+    let notice = || inner.widgets.error_label.text().to_string();
+    assert_eq!(notice(), JUMPED_UNAVAILABLE);
+
+    inner.widgets.path_entry.set_text("/srv");
+    inner.widgets.path_entry.emit_by_name::<()>("activate", &[]);
+    assert_eq!(notice(), JUMPED_UNAVAILABLE, "after a path");
+
+    drop_uris(inner, "file:///x/notes.txt\r\n");
+    settle();
+    assert_eq!(notice(), JUMPED_UNAVAILABLE, "after a drop");
+}
+
+/// Once the panel knows where `.` is, a file opened under a second
+/// spelling of its path goes into the copy it has, and saves go to the
+/// spelling the copy was last read from.
+pub(in crate::ui) fn one_file_has_one_copy_however_it_is_spelled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    inner.start_dir.replace(Some(StartDir {
+        path: "/home/u".into(),
+        link: None,
+    }));
+    let serve = |rx: &mut mpsc::Receiver<SftpCommand>, content: &str| {
+        let (staged, reply) = expect_download(rx);
+        std::fs::write(&staged, content).unwrap();
+        reply.send(Ok(content.len() as u64)).unwrap();
+        settle();
+        staged
+    };
+    inner.open_file("./a".into(), false);
+    let first = serve(&mut rx, "one");
+    inner.open_file("/home/u/a".into(), false);
+    let second = serve(&mut rx, "two");
+    assert_eq!(second, first, "a second copy was made");
+
+    let local = inner.open_files.launched.borrow()[1].0.clone();
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "two");
+    std::fs::write(&local, "edited").unwrap();
+    let (_, remote, reply) = expect_upload(&mut rx);
+    assert_eq!(remote, "/home/u/a");
+    drop(reply);
+
+    // Nor do two transfers write one file under two spellings.
+    settle();
+    inner.queue_uploads(".", vec!["/x/b".into()]);
+    inner.queue_uploads("/home/u", vec!["/y/b".into()]);
+    let (sent, _, _reply) = expect_upload(&mut rx);
+    assert_eq!(sent, Path::new("/x/b"));
+    assert!(rx.try_recv().is_err(), "a second writer of b");
+    sidebar.detach();
+    settle();
+}
+
+/// A server that starts SFTP elsewhere than the login's directory has two
+/// files where the names alone say one.
+pub(in crate::ui) fn the_server_says_where_relative_paths_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    inner.start_dir.replace(Some(StartDir {
+        path: "/home/u".into(),
+        link: None,
+    }));
+    inner.client().unwrap().tell_start_dir("/srv/data");
+    let mut open = |path: &str| {
+        inner.open_file(path.into(), false);
+        let (staged, reply) = expect_download(&mut rx);
+        std::fs::write(&staged, "text").unwrap();
+        reply.send(Ok(4)).unwrap();
+        settle();
+        staged
+    };
+    let relative = open("./a");
+    assert_ne!(open("/home/u/a"), relative, "two files share a copy");
+    assert_eq!(open("/srv/data/a"), relative, "one file got a second copy");
+    sidebar.detach();
+    settle();
+}
+
+/// A copy that cannot be watched once a new sidebar takes it over is
+/// kept, and the panel says its saves are no longer uploaded until the
+/// file is opened again and can be watched.
+pub(in crate::ui) fn a_copy_that_cannot_be_watched_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, mut rx) = editing_sidebar(tmp.path());
+    let local = open_notes(&old, &mut rx, b"from the server");
+    std::fs::write(&local, b"not yet uploaded").unwrap();
+    // Two reconnects in a row, neither able to watch.
+    let takes_over = |old: &SftpSidebar| {
+        let next = SftpSidebar::new();
+        next.inner.open_files.unwatchable.set(true);
+        next.adopt_open_files(old);
+        old.detach();
+        assert!(local.exists(), "the copy was removed");
+        next
+    };
+    let next = takes_over(&takes_over(&old));
+    let inner = &next.inner;
+    let said = || {
+        let label = &inner.widgets.error_label;
+        let text = label.text();
+        label.is_visible() && text.contains("notes.txt") && text.contains("no longer uploaded")
+    };
+    assert!(said(), "nothing says the saves are not uploaded");
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    next.attach_client(SftpClient::from_parts(tx, shutdown));
+    let listed = |rx: &mut mpsc::Receiver<SftpCommand>| {
+        let entries = vec![entry("notes.txt", false)];
+        expect_listing(rx).1.send(Ok(entries)).unwrap();
+        settle();
+    };
+    // What was saved before is still sent, and the notice stays.
+    inner.send_unsent_edits();
+    let (_, remote, reply) = expect_upload(&mut rx);
+    assert_eq!(remote, "/srv/notes.txt");
+    reply.send(Ok(16)).unwrap();
+    listed(&mut rx);
+    assert!(said());
+
+    // Opened again, a save that lands during the download is sent, and
+    // the copy stays though it still cannot be watched.
+    inner.open_file("/srv/notes.txt".into(), false);
+    let (staged, reply) = expect_download(&mut rx);
+    std::fs::write(&staged, b"from the server").unwrap();
+    std::fs::write(&local, b"saved meanwhile").unwrap();
+    reply.send(Ok(15)).unwrap();
+    let (sent, _, reply) = expect_upload(&mut rx);
+    assert_eq!(std::fs::read(&sent).unwrap(), b"saved meanwhile");
+    reply.send(Ok(15)).unwrap();
+    listed(&mut rx);
+    assert!(said());
+
+    // Once it can be watched, saves are uploaded again.
+    inner.open_files.unwatchable.set(false);
+    inner.open_file("/srv/notes.txt".into(), false);
+    let (staged, reply) = expect_download(&mut rx);
+    std::fs::write(&staged, b"from the server").unwrap();
+    reply.send(Ok(15)).unwrap();
+    settle();
+    assert!(!inner.widgets.error_label.is_visible());
+    std::fs::write(&local, b"saved and watched").unwrap();
+    let (_, _, reply) = expect_upload(&mut rx);
+    drop(reply);
+
+    next.detach();
+    assert!(!local.exists(), "the copy outlived the tab");
+    settle();
+}
+
+/// The transfers of a drop end one by one. While a listing is on its way
+/// they ask for no more than one more between them.
+pub(in crate::ui) fn finished_transfers_share_a_listing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    show_listing(inner, "/srv", &[]);
+    inner.refresh();
+    let (_, pending) = expect_listing(&mut rx);
+    // Upload `count` files and answer each; what was listed meanwhile.
+    let upload = |count: usize, rx: &mut mpsc::Receiver<SftpCommand>| {
+        let files = (0..count).map(|n| format!("/local/f{n}")).collect();
+        inner.queue_uploads("/srv", files);
+        let mut listings = Vec::new();
+        let mut uploaded = 0;
+        while uploaded < count {
+            match next_command(rx) {
+                SftpCommand::Upload { reply, .. } => {
+                    reply.send(Ok(1)).unwrap();
+                    uploaded += 1;
+                }
+                SftpCommand::Cd { path, reply } => listings.push((path, reply)),
+                _ => panic!("neither an upload nor a listing"),
+            }
+            settle();
+        }
+        while let Ok(command) = rx.try_recv() {
+            match command {
+                SftpCommand::Cd { path, reply } => listings.push((path, reply)),
+                _ => panic!("not a listing"),
+            }
+            settle();
+        }
+        listings
+    };
+
+    let asked = upload(20, &mut rx).len();
+    assert_eq!(asked, 0, "listings asked for while one was pending");
+    pending.send(Ok(Vec::new())).unwrap();
+    let (path, pending) = expect_listing(&mut rx);
+    assert_eq!(path, "/srv");
+    // Transfers that end while that one is pending need one more after it.
+    let asked = upload(2, &mut rx).len();
+    assert_eq!(asked, 0, "listings asked for while one was pending");
+    pending.send(Ok(Vec::new())).unwrap();
+    let (_, pending) = expect_listing(&mut rx);
+    pending.send(Ok(Vec::new())).unwrap();
+    settle();
+    assert!(rx.try_recv().is_err(), "nothing ended since that listing");
+    // With none pending, a transfer that ends is listed at once.
+    assert_eq!(upload(1, &mut rx).len(), 1);
+}
+
+/// With several transfers running, Cancel stops the one the bar names.
+pub(in crate::ui) fn cancel_stops_the_transfer_the_bar_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let inner = &sidebar.inner;
+    show_listing(inner, "/srv", &[]);
+    inner.queue_uploads("/srv", vec!["/local/a".into(), "/local/b".into()]);
+    let mut upload = || match next_transfer(&mut rx) {
+        SftpCommand::Upload {
+            transfer_id,
+            progress,
+            reply,
+            ..
+        } => (transfer_id, progress, reply),
+        _ => panic!("not an upload"),
+    };
+    let (a, b) = (upload(), upload());
+    // Samples from each in turn, as two running together send them.
+    for progress in [&a.1, &b.1, &a.1] {
+        let sample = Progress {
+            transferred: 1,
+            total: 2,
+        };
+        progress.try_send(sample).expect("room for a sample");
+        settle();
+    }
+
+    let shown = inner.widgets.progress_bar.text().expect("a bar");
+    assert!(shown.starts_with("Upload a"), "the bar says {shown}");
+    inner.widgets.buttons.cancel.emit_clicked();
+    match next_command(&mut rx) {
+        SftpCommand::Cancel { transfer_id } => {
+            assert_eq!(transfer_id, a.0, "not the one the bar names");
+        }
+        _ => panic!("no cancel"),
+    }
+    assert!(a.0 < b.0, "it is not the newest");
+}
+
 /// Dropping the last handle frees the sidebar, and with it the SFTP
 /// task's command sender, so the task ends (doc 07 §Connection model).
 pub(in crate::ui) fn a_dropped_sidebar_is_freed() {

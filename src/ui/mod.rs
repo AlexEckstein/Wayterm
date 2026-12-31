@@ -105,6 +105,16 @@ mod gtk_tests {
         super::panels::sftp_sidebar::gtk_tests::a_local_sidebar_browses_this_machines_files();
         super::panels::sftp_sidebar::gtk_tests::detaching_mid_transfer_ends_the_task();
         super::panels::sftp_sidebar::gtk_tests::the_progress_row_shows_only_while_transferring();
+        super::panels::sftp_sidebar::gtk_tests::an_operation_stays_in_the_directory_it_was_started_in();
+        super::panels::sftp_sidebar::gtk_tests::one_transfer_at_a_time_writes_a_file();
+        super::panels::sftp_sidebar::gtk_tests::a_listing_leaves_a_typed_path_alone();
+        super::panels::sftp_sidebar::gtk_tests::an_unedited_name_is_not_renamed();
+        super::panels::sftp_sidebar::gtk_tests::a_jumped_tab_keeps_its_notice();
+        super::panels::sftp_sidebar::gtk_tests::one_file_has_one_copy_however_it_is_spelled();
+        super::panels::sftp_sidebar::gtk_tests::the_server_says_where_relative_paths_start();
+        super::panels::sftp_sidebar::gtk_tests::a_copy_that_cannot_be_watched_is_kept();
+        super::panels::sftp_sidebar::gtk_tests::finished_transfers_share_a_listing();
+        super::panels::sftp_sidebar::gtk_tests::cancel_stops_the_transfer_the_bar_names();
         super::panels::sftp_sidebar::gtk_tests::a_dropped_sidebar_is_freed();
         super::status_bar::gtk_tests::segments_follow_the_state_with_tooltips();
         super::status_bar::gtk_tests::hidden_items_are_not_shown();
@@ -121,6 +131,7 @@ mod gtk_tests {
         super::panels::macros_panel::gtk_tests::playing_moves_the_focus_to_the_terminal();
         super::panels::macros_panel::gtk_tests::a_macro_that_cannot_be_saved_stays_in_the_editor();
         super::icons::gtk_tests::custom_svg_resolves_and_picker_round_trips();
+        super::icons::gtk_tests::an_icon_imported_during_the_run_is_found();
         super::dialogs::folder::gtk_tests::edit_folder_prefills_name_and_icon();
         super::settings::gtk_tests::pages_and_general_switches();
         super::settings::gtk_tests::settings_opens_once();

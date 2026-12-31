@@ -76,7 +76,7 @@ impl Widgets {
         }
         buttons
             .cancel
-            .set_tooltip_text(Some("Cancel the running transfer"));
+            .set_tooltip_text(Some("Cancel the transfer shown"));
         buttons.cancel.set_sensitive(false);
 
         // Hidden while there is no error.

@@ -39,7 +39,9 @@ sidebar detaches the same way (doc 03 §Closing a tab).
 
 The sidebar, top to bottom:
 
-- a path bar (Enter navigates);
+- a path bar (Enter navigates). It shows the directory listed, except
+  while it holds a path typed and not yet entered: a listing that answers
+  then leaves it, until Enter or a directory opened from the listing;
 - a toolbar: Upload, Download, Delete, Rename, Refresh, New folder;
 - an inline error line, shown only while there is an error;
 - the listing (§Listing);
@@ -56,8 +58,13 @@ to the panel it came from; a panel hidden by `toggle_session_tree` comes
 back on SFTP. While focus is in the panel (not its path bar), the
 `sftp_*` shortcuts press the toolbar's Upload, Download, Rename and Delete
 buttons, enabled or not as clicks are (doc 11 §Handlers). Download and
-Upload use file choosers; Rename and New folder ask for a name; Delete
-asks for confirmation.
+Upload use file choosers; one that fails, as without a working portal, says
+why in the error line, and a dismissed one says nothing. Rename and New
+folder ask for a name, which is trimmed of surrounding spaces (a name left
+as it was renames nothing);
+Delete asks for confirmation. A listing can arrive, or the shell move, while
+one of these or a row's menu is open; what the user then confirms still
+applies in the directory it was started in.
 
 ## Listing
 
@@ -65,10 +72,11 @@ Directories first, then files, case-insensitive; a `..` row except at `/`.
 A symbolic link shows as what it points to, so a linked directory opens,
 and one that cannot be followed shows as itself; Delete removes the link,
 never what it points to. An SFTP server lists the link itself, so each
-one costs a `STAT`, 32 at a time. A `STAT` still unanswered at the time
-limit (§Transfers) ends this: links not yet followed show as themselves,
-and the next command opens a new session, since the server may be stuck
-on that target. Four columns:
+one costs a `STAT`, 32 at a time. When 10 s pass without an answer to any
+of them, or one reaches the time limit of a request (§Transfers), this
+ends: links not yet followed show as themselves, and the next command
+opens a new session, since the server may be stuck on that target. A slow
+server that keeps answering has every link followed. Four columns:
 
 | Column | Shows |
 |---|---|
@@ -120,17 +128,31 @@ the progress bar), so saving in the editor saves to the server:
   never downloaded over: if the copy holds a version the server lacks,
   that version is uploaded and shown instead, and a save that lands
   while the download runs is kept and uploaded, the download dropped.
+- One file has one copy however its path is spelled: `./notes.txt` from
+  the first listing is the `/home/u/notes.txt` the shell leads to, and
+  saves go to the path the copy was last read from. Where `.` is, the
+  SFTP server itself says when a session opens (`REALPATH .`). The
+  sidebar also asks the connection once when it attaches: `pwd -P`, by
+  `sh` on an exec channel, as the probe runs (§Following the shell), and
+  `$HOME` where that is a link to the same directory. Where the two
+  answers differ (`sftp-server -d`), the server's counts. Transfers are
+  told apart the same way (§Transfers).
 - When the tab lets go of its connection (§Layout) the sidebar that
   replaces the old one takes the opened files over and keeps watching
   them. A save made with no session shows "SFTP needs a live SSH
   connection" and is uploaded when the tab connects again, as is one
-  whose upload the lost connection cut off.
+  whose upload the lost connection cut off. A copy that cannot be watched
+  again is kept too, and the error line says that its saves are no longer
+  uploaded; opening the file again sends what it holds, or, with nothing
+  left to send, downloads it and tries the watch again.
 
 Copies live in `$XDG_CACHE_HOME/wayterm/sftp-edit/<pid>-<n>/<name>` (the
 staging file is `<pid>-<n>.part` beside the directory), one directory per
 opened file. `sftp-edit` must be the user's own directory with no access
-for anyone else, or nothing is opened; without `XDG_CACHE_HOME` or `HOME`
-there is no such place, and a shared temporary directory is never used.
+for anyone else, or nothing is opened. An empty or relative
+`XDG_CACHE_HOME` counts as unset, and `~/.cache` is used; without that or
+an absolute `HOME` there is no such place, and a shared temporary directory
+is never used.
 The copies are removed when the tab closes, or its session turns out to
 be a jumped one: a later save has nowhere to go, and fails in the editor
 rather than landing in a file nobody uploads. Whatever is left is removed
@@ -211,11 +233,19 @@ sync iterator; `remove_file`/`remove_dir`; async `File::close`.
 
 Downloads and uploads run as their own tasks, registered by a
 `transfer_id` the client pre-generates, so `Cancel` and browsing stay
-responsive mid-transfer. They copy in 32 KiB chunks; progress samples go
-out with `try_send` (a stale-but-moving bar is fine, a stalled transfer is
-not). The bar shows whichever transfer updated last, named and with its
-byte counts (`Upload notes.txt — 1.2 KB / 4.0 MB`), and Cancel targets the
-newest; both go when the last transfer ends. A transfer's result shows
+responsive mid-transfer. A file has one writer at a time: a transfer into
+a file that another is writing waits in the sidebar until that one ends,
+since two would each truncate it and mix their blocks, and until then it
+is not shown and Cancel does not reach it. Transfers copy in 32 KiB
+chunks; progress samples go out with `try_send` (a stale-but-moving bar
+is fine, a stalled transfer is not). The bar names one transfer, with its
+byte counts (`Upload notes.txt — 1.2 KB / 4.0 MB`), and Cancel stops that
+one. It keeps to the first that sends a sample until it ends, then to the
+oldest other one that has sent one; while none has, it names the oldest,
+which gives way to the first that does, since a free place goes to the
+newest waiting (below) and the oldest may be the last to move. Starting a
+transfer does not move it. The bar and Cancel go when the last transfer
+ends. A transfer's result shows
 in the status line: a success for 5 seconds, a failure until the next
 transfer starts, and a success never replaces a failure still shown. An
 upload's final flush and close must succeed or the transfer fails, since
@@ -232,8 +262,12 @@ the owner can always read and write the new file, whatever the source's
 mode, since a retry has to reopen it and an editor to save it (§Opening
 files). Setuid, setgid and sticky bits are not taken over. A file already
 there is replaced in place and keeps its own mode. Every successful
-operation refreshes the listing. Cancel takes effect at whatever step a
-transfer is on, even one waiting on a stalled server. Ending the tab's
+operation refreshes the listing. A drop of many files ends many transfers,
+so while a listing is unanswered the ones that end only note that another
+is due: it is sent once, when no listing is left on its way. Refresh, a
+change of folder, and the listing after Delete, Rename and New folder are
+sent at once. Cancel takes effect at whatever step a transfer is on, even
+one waiting on a stalled server. Ending the tab's
 session, or closing the tab, cancels every running transfer, as Cancel
 does (§Layout).
 
@@ -284,8 +318,12 @@ It learns that two ways:
   foreground process. A tmux tab's terminal is known by its command,
   `tmux new -A -s wayterm-…`. A shell running tmux by hand is a plain
   shell like any other, and gets no answer: tmux's client is not where the
-  pane is. Attaching and ticking the check box probe once too. Probing
-  stops once the shell sends an OSC 7 report.
+  pane is. A removed directory reads, from `/proc` and from tmux alike, as
+  its old name with ` (deleted)` added: that is no answer, while a
+  directory really named so is one. Where only the foreground process's
+  directory is gone, a plain tab answers with the shell's own, as for a
+  process it cannot read. Attaching and ticking the check box probe once
+  too. Probing stops once the shell sends an OSC 7 report.
 
 Rules both sources share:
 
@@ -365,19 +403,28 @@ system to browse. On their tabs the SFTP panel shows its placeholder and
 ## Limitations
 
 - Jumped sessions have no SFTP task (doc 04 §Jump hosts): the sidebar shows
-  "SFTP is not available for jumped sessions yet", and nothing follows the
-  shell.
+  "SFTP is not available for jumped sessions yet", which a typed path or
+  dropped files do not replace, and nothing follows the shell.
 - The row menu has only Open and Open With…; the toolbar's operations
   are not in it. No dragging files out of the listing.
 - A cancelled transfer leaves its partial file behind, local or remote.
 - A transfer fails when a request waits more than 120 s: below about
   17 KiB/s for a download and 4 KiB/s for an upload, and up to four times
   those rates while four run at once. A server that stops answering leaves
-  a listing pending that long before it shows as an error. A link whose
-  target hangs the server, such as a dead network mount, delays a listing
-  of its directory as long.
+  a listing pending that long before it shows as an error.
+- A link whose target hangs the server, such as a dead network mount,
+  delays a listing of its directory by 10 s, and that link and those not
+  yet followed show as themselves. The same happens without a hang when no
+  `STAT` is answered for that long: a target that is slow to wake, or a slow
+  link on which running transfers have data queued ahead of the answers.
+  Refresh then asks on a new session.
 - While four transfers run, an opened file's download or save waits for
   one of them to end, however large they are.
+- Two paths are known to be one file only by their spelling and the
+  directory SFTP starts in (§Opening files): through a link, or a `..`
+  after a name, one file can have two copies and two writers. The one
+  link known is a `$HOME` that names that directory, and only where the
+  connection runs commands.
 - Opened files: a save overwrites the remote file as it is then, without
   checking whether it changed on the server since it was opened, and
   writes it in place, so a failed upload can leave it incomplete until

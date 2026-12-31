@@ -24,7 +24,7 @@
 //! machine's files through the same commands (doc 07 §Local tabs): paths
 //! are absolute, a file opens where it is, and nothing is probed.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -33,7 +33,7 @@ use gtk4::{gdk, gio, glib};
 use tokio::sync::oneshot;
 
 use crate::backpressure::IdleSender;
-use crate::sftp::{SftpClient, SftpCommand, ShellCwdProbe};
+use crate::sftp::{SftpClient, SftpCommand, ShellCwdProbe, StartDir};
 use crate::transport::connection::SshConnection;
 use crate::ui::widgets::{confirm, prompt_text, window_of};
 
@@ -53,6 +53,7 @@ pub use settings::*;
 
 use follow::ShellProbe;
 use open_files::OpenFiles;
+use transfers::Writers;
 use widgets::Widgets;
 
 /// Widgets plus state, shared by the callbacks and reply futures.
@@ -61,13 +62,25 @@ struct SidebarInner {
     local: bool,
     widgets: Widgets,
     state: RefCell<SftpView>,
+    /// What the path bar was last set to, or entered with: while it holds
+    /// anything else, someone is typing there.
+    path_shown: RefCell<String>,
     /// The live SFTP task, once [`SftpSidebar::attach`] has been called.
     attached: RefCell<Option<Attached>>,
     /// What to attach to on the first show (`sftp_on_connect` off, or a
     /// local tab).
     deferred: RefCell<Option<Files>>,
     shell_probe: ShellProbe,
+    /// Where the connection's logins start, once asked (doc 07 §Opening
+    /// files). The SFTP server's own answer overrides it.
+    start_dir: RefCell<Option<StartDir>>,
     open_files: OpenFiles,
+    writers: Writers,
+    /// Listings asked for and not answered yet.
+    listings_pending: Cell<usize>,
+    /// A transfer ended while one was: the directory is listed once more
+    /// when the last of them has answered.
+    relist_wanted: Cell<bool>,
 }
 
 /// One attached SFTP task: its client, and the never-blocking sender its
@@ -141,10 +154,15 @@ impl SftpSidebar {
             local,
             widgets: Widgets::new(local),
             state: RefCell::new(state),
+            path_shown: RefCell::new(START_PATH.to_string()),
             attached: RefCell::new(None),
             deferred: RefCell::new(None),
             shell_probe: ShellProbe::default(),
+            start_dir: RefCell::new(None),
             open_files: OpenFiles::new(),
+            writers: Writers::default(),
+            listings_pending: Cell::new(0),
+            relist_wanted: Cell::new(false),
         });
         inner.connect_signals();
         inner.connect_drops();
@@ -184,6 +202,7 @@ impl SftpSidebar {
         inner.send_unsent_edits();
         // A reattached tmux session may be anywhere already.
         inner.probe_shell();
+        inner.learn_start_dir();
     }
 
     /// Attach the newly connected tab's sidebar now, or keep the
@@ -350,7 +369,10 @@ impl SidebarInner {
         let widgets = &self.widgets;
 
         // Enter in the path bar navigates to what is typed.
-        let go = self.weakly(|inner, path: String| inner.cd(path));
+        let go = self.weakly(|inner, path: String| {
+            inner.release_path_entry();
+            inner.cd(path)
+        });
         widgets
             .path_entry
             .connect_activate(move |entry| _ = go(entry.text().into()));
@@ -359,7 +381,7 @@ impl SidebarInner {
         // file opens.
         let open = self.weakly(|inner, position: u32| {
             if let Some(row) = inner.widgets.row_at(position) {
-                inner.open_row(&row, false);
+                inner.open_row(&inner.current_dir(), &row, false);
             }
         });
         widgets
@@ -431,13 +453,15 @@ impl SidebarInner {
         let Some(row) = self.widgets.selected_row() else {
             return;
         };
+        // The menu acts where it was opened, whatever is listed by then.
+        let dir = self.current_dir();
         let menu = gio::Menu::new();
         let actions = gio::SimpleActionGroup::new();
         let open_with = (!row.is_dir).then_some(("Open With…", "open-with", true));
         for (label, name, ask) in [("Open", "open", false)].into_iter().chain(open_with) {
             menu.append(Some(label), Some(&format!("row.{name}")));
-            let row = row.clone();
-            let open = self.weakly(move |inner, ()| inner.open_row(&row, ask));
+            let (dir, row) = (dir.clone(), row.clone());
+            let open = self.weakly(move |inner, ()| inner.open_row(&dir, &row, ask));
             let action = gio::SimpleAction::new(name, None);
             action.connect_activate(move |_, _| _ = open(()));
             actions.add_action(&action);
@@ -445,19 +469,20 @@ impl SidebarInner {
         self.widgets.popup_row_menu(&menu, &actions, x, y);
     }
 
-    /// Open `row`: go into a directory, up from `..`, or open a file in
-    /// its application (`ask` to pick one).
-    fn open_row(self: &Rc<Self>, row: &RowView, ask: bool) {
-        let target = {
-            let state = self.state.borrow();
-            if row.is_parent {
-                parent_path(state.current_path())
-            } else {
-                Some(join_path(state.current_path(), &row.name))
-            }
+    /// Open `row` of the listing of `dir`: go into a directory, up from
+    /// `..`, or open a file in its application (`ask` to pick one).
+    fn open_row(self: &Rc<Self>, dir: &str, row: &RowView, ask: bool) {
+        let target = if row.is_parent {
+            parent_path(dir)
+        } else {
+            Some(join_path(dir, &row.name))
         };
         match target {
-            Some(target) if row.is_dir => self.cd(target),
+            Some(target) if row.is_dir => {
+                // Going by the listing drops a path typed but not entered.
+                self.release_path_entry();
+                self.cd(target)
+            }
             Some(target) => self.open_file(target, ask),
             None => {}
         }
@@ -478,14 +503,25 @@ impl SidebarInner {
             .collect();
         widgets.rows.splice(0, widgets.rows.n_items(), &rows);
 
+        self.render_error();
         let state = self.state.borrow();
-        let error = state.error.as_deref();
-        widgets.error_label.set_text(error.unwrap_or_default());
-        widgets.error_label.set_visible(error.is_some());
         widgets.follow_check.set_active(state.following);
         widgets.container.set_visible(state.shown);
         drop(state);
         self.render_transfers();
+    }
+
+    /// The error line: the latest error, else what holds for as long as
+    /// an opened file's copy goes unwatched.
+    fn render_error(&self) {
+        let state = self.state.borrow();
+        let notice = self.open_files.notice();
+        let error = state.error.as_deref().or(notice.as_deref());
+        let label = &self.widgets.error_label;
+        label.set_text(error.unwrap_or_default());
+        // Cut short in a narrow dock; hovering shows it all.
+        label.set_tooltip_text(error);
+        label.set_visible(error.is_some());
     }
 
     /// Only the bar, the status line and the toolbar: a progress sample or
@@ -525,10 +561,22 @@ impl SidebarInner {
         buttons.cancel.set_sensitive(toolbar.cancel);
     }
 
-    /// Reset the path bar to the directory actually shown.
+    /// Reset the path bar to the directory actually shown, unless it
+    /// holds a path still being typed.
     fn sync_path_entry(&self) {
+        let entry = &self.widgets.path_entry;
+        if entry.text() != self.path_shown.borrow().as_str() {
+            return;
+        }
         let text = self.state.borrow().path_text.clone();
-        self.widgets.path_entry.set_text(&text);
+        self.path_shown.replace(text.clone());
+        entry.set_text(&text);
+    }
+
+    /// Let the next listing replace what the path bar holds.
+    fn release_path_entry(&self) {
+        let text = self.widgets.path_entry.text();
+        self.path_shown.replace(text.into());
     }
 
     fn client(&self) -> Option<SftpClient> {
@@ -602,7 +650,8 @@ impl SidebarInner {
             path
         };
         let listed = path.clone();
-        self.request(
+        self.listings_pending.set(self.listings_pending.get() + 1);
+        let unsent = self.request(
             |reply| SftpCommand::Cd { path, reply },
             move |sidebar, listing| {
                 let mut state = sidebar.state.borrow_mut();
@@ -613,8 +662,22 @@ impl SidebarInner {
                 drop(state);
                 sidebar.sync_path_entry();
                 sidebar.render();
+                sidebar.listing_ended();
             },
         );
+        if unsent.is_some() {
+            self.listings_pending.set(self.listings_pending.get() - 1);
+        }
+    }
+
+    /// A listing answered. With none left on its way, send the one that
+    /// transfers ending meanwhile called for.
+    fn listing_ended(self: &Rc<Self>) {
+        self.listings_pending.set(self.listings_pending.get() - 1);
+        if self.listings_pending.get() == 0 && self.relist_wanted.take() && self.client().is_some()
+        {
+            self.refresh();
+        }
     }
 
     /// A file operation answering `()`; refresh on success.
@@ -652,25 +715,36 @@ impl SidebarInner {
         let Some((from, name)) = self.selected_target() else {
             return;
         };
+        // The prompt runs the main loop, where another listing can arrive.
+        let dir = self.current_dir();
         let Some(new_name) = self.ask_name("Rename", &name).filter(|new| *new != name) else {
             return;
         };
-        let to = join_path(self.state.borrow().current_path(), &new_name);
+        let to = join_path(&dir, &new_name);
         self.run_simple(|reply| SftpCommand::Rename { from, to, reply });
     }
 
     fn mkdir(self: &Rc<Self>) {
+        let dir = self.current_dir();
         let Some(name) = self.ask_name("New Folder", "") else {
             return;
         };
-        let path = join_path(self.state.borrow().current_path(), &name);
+        let path = join_path(&dir, &name);
         self.run_simple(|reply| SftpCommand::Mkdir { path, reply });
     }
 
-    /// The name the user types into a prompt, trimmed; `None` for none.
+    /// The name the user types into a prompt, trimmed; `None` for none,
+    /// or for `initial` left as it was, spaces at its ends and all.
     fn ask_name(&self, title: &str, initial: &str) -> Option<String> {
         let typed = prompt_text(self.parent_window().as_ref(), title, initial)?;
-        Some(typed.trim().to_string()).filter(|name| !name.is_empty())
+        let name = typed.trim().to_string();
+        Some(name).filter(|name| typed != initial && !name.is_empty())
+    }
+
+    /// The directory listed now. An operation that waits for the user
+    /// reads it first.
+    fn current_dir(&self) -> String {
+        self.state.borrow().current_path().to_string()
     }
 
     /// The selected row's path and name (never `..`).

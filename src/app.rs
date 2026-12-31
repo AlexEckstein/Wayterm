@@ -201,7 +201,9 @@ fn build_ui(app: &gtk4::Application, db: &Path) {
         return;
     }
     if let Some(display) = gtk4::gdk::Display::default() {
-        crate::ui::icons::register_icons(&display);
+        // The database is in the data directory, and imported icons are too.
+        let data = db.parent().unwrap_or(db);
+        crate::ui::icons::register_icons(&display, data);
     }
     // Every window's title bar (and the compositor's, via the toplevel
     // icon) shows the app icon; `register_icons` embeds it.
@@ -405,6 +407,13 @@ pub(crate) mod gtk_tests {
 
         build_ui(&app, &db);
         let window = app.active_window().expect("the main window");
+        // The imported icons are those beside this database, not those of
+        // whoever runs the test.
+        let display = gtk4::gdk::Display::default().expect("display");
+        let icons = gtk4::IconTheme::for_display(&display).search_path();
+        let account = crate::ui::icons::custom_icon_dir();
+        assert!(!icons.contains(&account), "the account's icons are on it");
+        assert!(icons.contains(&data.path().join("icons")));
         build_ui(&app, &db);
         assert_eq!(
             app.windows(),

@@ -13,9 +13,10 @@ use gtk4::{gio, glib};
 
 use super::transfers::Transfer;
 use super::{
-    EditSync, FileStamp, Reopen, SidebarInner, create_edit_dir, edit_root, file_name,
+    EditSync, FileStamp, Reopen, SidebarInner, create_edit_dir, edit_root, file_key, file_name,
     is_plain_file_name, place_download,
 };
+use crate::sftp::StartDir;
 
 /// How long a local copy must stay untouched before it is looked at: an
 /// editor's save is several writes.
@@ -34,6 +35,9 @@ struct OpenFile {
     sync: EditSync,
     /// Watches `dir`, once the first download has ended.
     monitor: Option<gio::FileMonitor>,
+    /// The copy could not be watched again after a reconnect: it is kept,
+    /// but saves of it go unnoticed.
+    unwatched: bool,
     /// The look at the local copy due once the editor stops writing.
     settle: Option<glib::SourceId>,
 }
@@ -75,6 +79,10 @@ pub(super) struct OpenFiles {
     /// opening it.
     #[cfg(test)]
     pub(super) launched: RefCell<Vec<(PathBuf, bool)>>,
+    /// Makes [`watch`](SidebarInner::watch) fail: GIO takes a watch on
+    /// anything, so no directory can.
+    #[cfg(test)]
+    pub(super) unwatchable: Cell<bool>,
 }
 
 impl OpenFiles {
@@ -85,7 +93,23 @@ impl OpenFiles {
             root: RefCell::new(edit_root()),
             #[cfg(test)]
             launched: RefCell::default(),
+            #[cfg(test)]
+            unwatchable: Cell::new(false),
         }
+    }
+
+    /// What to say while copies go unwatched, if any do.
+    pub(super) fn notice(&self) -> Option<String> {
+        let files = self.files.borrow();
+        let unwatched = files.iter().filter(|file| file.unwatched);
+        let names: Vec<String> = unwatched.map(|file| file_name(&file.remote)).collect();
+        (!names.is_empty()).then(|| {
+            format!(
+                "Saves of {} are no longer uploaded (cannot watch for changes). \
+                 Open again to send them.",
+                names.join(", ")
+            )
+        })
     }
 
     /// Close them all: their local copies go.
@@ -121,6 +145,7 @@ impl OpenFiles {
             dir,
             sync: EditSync::fetching(),
             monitor: None,
+            unwatched: false,
             settle: None,
         });
         Ok(id)
@@ -128,6 +153,42 @@ impl OpenFiles {
 }
 
 impl SidebarInner {
+    /// Ask where the connection's logins start: two paths to one file are
+    /// told apart from two files by it.
+    pub(super) fn learn_start_dir(self: &Rc<Self>) {
+        let Some(probe) = self.shell_probe.probe.borrow().clone() else {
+            return;
+        };
+        let reply = probe.spawn_start();
+        let sidebar = Rc::clone(self);
+        glib::MainContext::default().spawn_local(async move {
+            if let Some(dir) = reply.await.ok().flatten() {
+                sidebar.start_dir.replace(Some(dir));
+            }
+        });
+    }
+
+    /// [`file_key`] of a path this sidebar browses.
+    pub(super) fn key_of(&self, path: &str) -> String {
+        file_key(path, self.server_start().as_ref())
+    }
+
+    /// Where the server's relative paths start. The SFTP server's own
+    /// answer wins over the login's, which still adds the name `$HOME`
+    /// has for the same directory.
+    fn server_start(&self) -> Option<StartDir> {
+        let login = self.start_dir.borrow().clone();
+        let client = self.client();
+        let Some(path) = client.as_ref().and_then(|client| client.start_dir()) else {
+            return login;
+        };
+        let agreed = login.filter(|login| login.path == path);
+        Some(agreed.unwrap_or_else(|| StartDir {
+            path: path.to_string(),
+            link: None,
+        }))
+    }
+
     /// Open the remote file in its application, or one the user picks
     /// (`ask`), from a local copy. A file opened before is downloaded
     /// again into the copy it has, unless that holds a version the server
@@ -141,9 +202,11 @@ impl SidebarInner {
             return self.launch(Path::new(&remote), ask);
         }
         let name = file_name(&remote);
+        let wanted = self.key_of(&remote);
         let known = {
             let mut files = self.open_files.files.borrow_mut();
-            let file = files.iter_mut().find(|file| file.remote == remote);
+            let mut all = files.iter_mut();
+            let file = all.find(|file| self.key_of(&file.remote) == wanted);
             file.map(|file| {
                 let reopen = file.sync.reopen(FileStamp::of(&file.local));
                 (file.id, reopen, file.local.clone())
@@ -165,20 +228,22 @@ impl SidebarInner {
         let Some(staged) = staged else {
             return;
         };
+        let from = remote.clone();
         let transfer = Transfer::Download {
             remote,
             local: staged.to_string_lossy().into_owned(),
         };
         self.run_transfer(format!("Open {name}"), transfer, move |inner, succeeded| {
-            inner.fetched(id, succeeded, ask)
+            inner.fetched(id, from, succeeded, ask)
         });
     }
 
-    /// The download of an opened file ended: move it over the local
-    /// copy, watch that and show it. A failed download leaves the copy as
-    /// it was, and so does one the editor overtook with a save, which is
-    /// sent instead. A first download that failed leaves nothing to show.
-    fn fetched(self: &Rc<Self>, id: u64, succeeded: bool, ask: bool) {
+    /// The download of an opened file, from the path `from`, ended: move
+    /// it over the local copy, watch that and show it. A failed download
+    /// leaves the copy as it was, and so does one the editor overtook with
+    /// a save, which is sent instead. A first download that failed leaves
+    /// nothing to show.
+    fn fetched(self: &Rc<Self>, id: u64, from: String, succeeded: bool, ask: bool) {
         let mut files = self.open_files.files.borrow_mut();
         let Some(index) = files.iter().position(|file| file.id == id) else {
             return;
@@ -190,6 +255,9 @@ impl SidebarInner {
             .flatten();
         if placed.is_none() {
             let _ = std::fs::remove_file(&file.staged);
+        } else {
+            // Saves go where the copy was read from.
+            file.remote = from;
         }
         let changed = file.sync.fetch_ended(placed) || overtaken;
         let name = file_name(&file.remote);
@@ -197,16 +265,21 @@ impl SidebarInner {
             .then(|| format!("Cannot open '{name}': its copy could not be written"));
         if file.monitor.is_none() && placed.is_some() {
             match self.watch(id, &file.dir) {
-                Ok(monitor) => file.monitor = Some(monitor),
+                Ok(monitor) => {
+                    file.monitor = Some(monitor);
+                    file.unwatched = false;
+                }
                 // Shown unwatched, its saves would go nowhere.
                 Err(err) => failure = Some(format!("Cannot watch '{name}' for changes: {err}")),
             }
         }
         let local = file.local.clone();
-        if file.monitor.is_none() {
+        // A copy already kept unwatched may hold a save nobody else has.
+        if file.monitor.is_none() && !file.unwatched {
             files.remove(index);
         }
         drop(files);
+        self.render_error();
         if let Some(failure) = failure {
             return self.set_error(&failure);
         }
@@ -224,18 +297,28 @@ impl SidebarInner {
     pub(super) fn adopt_open_files(self: &Rc<Self>, old: &SidebarInner) {
         let mut files = old.open_files.files.take();
         files.retain_mut(|file| {
-            let watched = file.monitor.is_some();
+            let kept = file.monitor.is_some() || file.unwatched;
             file.stop_watching();
             file.sync.interrupted();
-            if watched {
-                file.monitor = self.watch(file.id, &file.dir).ok();
+            if kept {
+                let monitor = self.watch(file.id, &file.dir);
+                if let Err(err) = &monitor {
+                    tracing::warn!(error = %err, "cannot watch an opened file's copy");
+                }
+                file.monitor = monitor.ok();
+                // Kept all the same: it may hold edits not yet uploaded.
+                file.unwatched = file.monitor.is_none();
             }
-            file.monitor.is_some()
+            kept
         });
+        // The same server account: what was learned of it holds until
+        // this sidebar has asked again.
+        self.start_dir.replace(old.start_dir.borrow().clone());
         let (mine, theirs) = (&self.open_files, &old.open_files);
         mine.next_id.set(theirs.next_id.get());
         mine.root.replace(theirs.root.borrow().clone());
         mine.files.replace(files);
+        self.render_error();
     }
 
     /// Upload whatever the opened files' copies hold that the server
@@ -252,6 +335,10 @@ impl SidebarInner {
     /// Watch an opened file's directory: editors save by writing the file
     /// in place, or by renaming a new one over it.
     fn watch(self: &Rc<Self>, id: u64, dir: &Path) -> Result<gio::FileMonitor, glib::Error> {
+        #[cfg(test)]
+        if self.open_files.unwatchable.get() {
+            return Err(glib::Error::new(gio::IOErrorEnum::Failed, "no watch"));
+        }
         let monitor = gio::File::for_path(dir)
             .monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)?;
         let touched = self.weakly(move |inner, ()| inner.local_touched(id));

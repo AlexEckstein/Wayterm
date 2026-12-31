@@ -2,8 +2,9 @@
 
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{Config, SftpSession};
@@ -30,6 +31,9 @@ const REQUEST_TIMEOUT_SECS: u64 = 120;
 const CONCURRENT_READS: usize = 8;
 /// STATs in flight while a listing's links are followed.
 const LINK_STATS: usize = 32;
+/// How long following a listing's links waits for the next answer. Not for
+/// all of them: a slow server that keeps answering is not cut short.
+const LINK_ANSWER_SECS: u64 = 10;
 
 /// Handle to one SFTP task; clones share it. When the last clone drops,
 /// or on [`shutdown`](Self::shutdown), the task cancels its transfers and
@@ -39,12 +43,44 @@ pub struct SftpClient {
     tx: mpsc::Sender<SftpCommand>,
     next_transfer_id: Arc<AtomicU64>,
     shutdown: CancellationToken,
+    /// See [`start_dir`](Self::start_dir).
+    start_dir: Arc<OnceLock<String>>,
 }
 
 impl SftpClient {
     /// Spawn the task on the current runtime. No I/O until the first command.
     pub fn new(connection: Arc<SshConnection>) -> Self {
-        Self::spawn(|rx, shutdown| sftp_task(rx, connection, shutdown))
+        Self::over(move || {
+            let connection = Arc::clone(&connection);
+            async move { open_session(&connection).await }
+        })
+    }
+
+    /// Spawn a task over the sessions `open` gives, which tests stub. A
+    /// session is asked where it starts before it serves, until one has
+    /// said.
+    fn over<Open, Fut>(mut open: Open) -> Self
+    where
+        Open: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<SftpSession, String>> + Send + 'static,
+    {
+        let start_dir = Arc::new(OnceLock::new());
+        let told = Arc::clone(&start_dir);
+        let client = Self::spawn(|rx, shutdown| {
+            run_sftp_task(rx, shutdown, move || {
+                let opening = open();
+                let told = Arc::clone(&told);
+                async move {
+                    let session = opening.await?;
+                    note_start_dir(&session, &told).await;
+                    Ok(session)
+                }
+            })
+        });
+        Self {
+            start_dir,
+            ..client
+        }
     }
 
     /// Spawn a task that answers from this machine's own files instead: a
@@ -72,7 +108,20 @@ impl SftpClient {
             tx,
             next_transfer_id: Arc::new(AtomicU64::new(1)),
             shutdown,
+            start_dir: Arc::default(),
         }
+    }
+
+    /// Where the server's relative paths start (`REALPATH .`), once a
+    /// session has opened and said.
+    pub fn start_dir(&self) -> Option<&str> {
+        self.start_dir.get().map(String::as_str)
+    }
+
+    /// Stand in for a server's answer, for a client over a fake task.
+    #[cfg(test)]
+    pub(crate) fn tell_start_dir(&self, path: &str) {
+        let _ = self.start_dir.set(path.to_string());
     }
 
     /// End the task now: the command in progress is dropped, queued ones
@@ -95,19 +144,6 @@ impl SftpClient {
     pub fn sender(&self) -> mpsc::Sender<SftpCommand> {
         self.tx.clone()
     }
-}
-
-/// Serve commands until every sender is gone or `shutdown` fires.
-pub async fn sftp_task(
-    rx: mpsc::Receiver<SftpCommand>,
-    connection: Arc<SshConnection>,
-    shutdown: CancellationToken,
-) {
-    run_sftp_task(rx, shutdown, move || {
-        let connection = Arc::clone(&connection);
-        async move { open_session(&connection).await }
-    })
-    .await
 }
 
 /// The session over `stream`, with time for a slow link: replies come in
@@ -141,8 +177,21 @@ async fn open_session(connection: &SshConnection) -> Result<SftpSession, String>
     Ok(session)
 }
 
-/// The command loop; `open` is the session opener (stubbed in tests).
-/// `shutdown` interrupts it anywhere, even inside a command's own await.
+/// Ask `session` where its relative paths start, which is elsewhere than
+/// the login's directory under `sftp-server -d`. A server that does not
+/// say leaves it unknown.
+async fn note_start_dir(session: &SftpSession, told: &OnceLock<String>) {
+    if told.get().is_none()
+        && let Ok(path) = session.canonicalize(".").await
+        && path.starts_with('/')
+    {
+        let _ = told.set(path);
+    }
+}
+
+/// Serve commands until every sender is gone or `shutdown` fires; `open`
+/// is the session opener (stubbed in tests). `shutdown` interrupts it
+/// anywhere, even inside a command's own await.
 async fn run_sftp_task<Open, Fut>(
     rx: mpsc::Receiver<SftpCommand>,
     shutdown: CancellationToken,
@@ -269,8 +318,8 @@ async fn dispatch(
 
 /// List `path`: directories first, then case-insensitive by name. A link
 /// shows as what it points to, so a linked directory opens; one that cannot
-/// be followed shows as itself. A link that goes unanswered ends the
-/// following and is noted in `failed`.
+/// be followed shows as itself. When the links in flight go unanswered for
+/// [`LINK_ANSWER_SECS`] the following ends, which is noted in `failed`.
 async fn list_dir(
     sftp: &Arc<SftpSession>,
     path: &str,
@@ -295,18 +344,17 @@ async fn list_dir(
             let sftp = Arc::clone(sftp);
             stats.spawn(async move { (index, sftp.metadata(link).await) });
         }
-        let Some(done) = stats.join_next().await else {
-            break;
-        };
-        match done {
-            Ok((index, Ok(target))) => entries[index].1 = target,
+        let limit = Duration::from_secs(LINK_ANSWER_SECS);
+        match tokio::time::timeout(limit, stats.join_next()).await {
+            Ok(None) => break,
+            Ok(Some(Ok((index, Ok(target))))) => entries[index].1 = target,
             // The server answers one request at a time, so a target that
             // hangs holds up every request behind it, in this session.
-            Ok((_, Err(SftpError::Timeout))) => {
+            Err(_) | Ok(Some(Ok((_, Err(SftpError::Timeout))))) => {
                 failed.store(true, Ordering::SeqCst);
                 break;
             }
-            _ => {}
+            Ok(Some(_)) => {}
         }
     }
 
