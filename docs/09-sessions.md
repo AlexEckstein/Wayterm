@@ -256,7 +256,8 @@ and is display-free; the GTK part only gathers `DialogFields`.
   back unchanged. Both columns store as picked whatever the type, like the
   tmux ones.
 - OK validates and saves; errors (an unparsable forward rule, a bad
-  resolution, a jump chain) show inline and keep the dialog open. That
+  resolution, a jump chain) show inline, scrolled into view, and keep the
+  dialog open. That
   includes a stored jump host that can no longer be one (it has a jump
   host of its own now, or is not SSH any more, which the picker says beside
   its name): OK waits for another, or for none. A deleted jump host is

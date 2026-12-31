@@ -292,6 +292,7 @@ impl Widgets {
         if let Some((label, message)) = &refusal {
             label.set_text(message);
             label.set_visible(true);
+            scroll_into_view(*label);
         }
         refusal.is_some()
     }
@@ -368,6 +369,14 @@ impl Widgets {
         self.local_shell.set_text(&text(&config.local_shell));
         self.local_working_dir
             .set_text(&text(&config.local_working_dir));
+    }
+}
+
+/// Scroll the dialog's fields so that `widget`, one of them, shows.
+fn scroll_into_view(widget: &impl IsA<gtk4::Widget>) {
+    let viewport = widget.ancestor(gtk4::Viewport::static_type());
+    if let Some(viewport) = viewport.and_downcast::<gtk4::Viewport>() {
+        viewport.scroll_to(widget, None);
     }
 }
 
@@ -1028,6 +1037,65 @@ pub(in crate::ui) mod gtk_tests {
         assert!(told, "the refusal names the session behind it");
         let types: Vec<_> = saved.iter().map(|c| c.session_type.clone()).collect();
         assert_eq!(types, [SessionType::SSH]);
+    }
+
+    /// Run the main loop for `time`, long enough for a layout or a reveal.
+    fn settle_for(time: Duration) {
+        let until = std::time::Instant::now() + time;
+        while std::time::Instant::now() < until {
+            while glib::MainContext::default().iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Whether all of `label` is in the part of the scrolled fields that shows.
+    fn in_view(label: &gtk4::Label) -> bool {
+        let scroller = label.ancestor(gtk4::ScrolledWindow::static_type());
+        let scroller = scroller.expect("the label is one of the fields");
+        label.compute_bounds(&scroller).is_some_and(|at| {
+            at.height() > 0.0 && at.y() >= 0.0 && at.y() + at.height() <= scroller.height() as f32
+        })
+    }
+
+    /// A refusal shows: the fields scroll to it, up or down.
+    pub(in crate::ui) fn a_refusal_scrolls_into_view() {
+        let ssh = |id, name: &str, jump| SessionConfig {
+            id,
+            name: name.into(),
+            jump_session_id: jump,
+            ..Default::default()
+        };
+        let peers = [ssh(1, "bastion", None), ssh(2, "web", Some(1))];
+        let parent = gtk4::Window::new();
+        let dialog = SessionDialog::edit(&parent, &peers[0], &[], &peers);
+        dialog.modal.window.set_default_size(560, 240);
+        let (shown, saved) = drive(
+            dialog,
+            |config| Ok(config.id),
+            |w, window| {
+                let wait = Duration::from_millis(500);
+                // A forward rule with nothing in it, its message far down.
+                w.forward_rules.add(&ForwardRuleDraft::default(), None);
+                settle_for(wait);
+                let before = in_view(&w.forward_error);
+                click_ok(window);
+                settle_for(wait);
+                let below = in_view(&w.forward_error);
+
+                // The type's message is near the top: start from the bottom.
+                w.session_type.set_selected(TYPE_INDEX_SERIAL);
+                settle_for(wait);
+                let scroller = w.name.ancestor(gtk4::ScrolledWindow::static_type());
+                let scroller = scroller.and_downcast::<gtk4::ScrolledWindow>();
+                let adjustment = scroller.expect("the fields scroll").vadjustment();
+                adjustment.set_value(adjustment.upper());
+                settle_for(wait);
+                click_ok(window);
+                settle_for(wait);
+                (before, below, in_view(&w.type_message))
+            },
+        );
+        assert_eq!(shown, (false, true, true), "saved as {saved:?}");
     }
 
     /// A resolution that cannot be read keeps the dialog open: saving would
