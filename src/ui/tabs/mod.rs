@@ -328,6 +328,15 @@ impl SessionTab {
         Some(state.input_tap.borrow().clone())
     }
 
+    /// Whether the current tab's terminal is connected. One whose connection
+    /// has ended stays on screen for its scrollback, and what is typed into
+    /// it goes nowhere.
+    pub fn has_live_terminal(notebook: &gtk4::Notebook) -> bool {
+        current_page(notebook)
+            .and_then(|page| terminal::existing_terminal_state(&page))
+            .is_some_and(|state| state.terminal_tab.borrow().is_some())
+    }
+
     /// `page`'s connected terminal and its session, if it has a terminal
     /// (the appearance push's targets).
     pub(in crate::ui) fn terminal_and_session(
@@ -350,6 +359,21 @@ impl SessionTab {
         let state = terminal::terminal_state(page);
         state.terminal.replace(Some(backend));
         state.input_tap.replace(tap);
+    }
+
+    /// [`Self::set_terminal_for_page`] on a check's page, wired as a
+    /// connected tab is, with no transport behind it.
+    #[cfg(test)]
+    pub(in crate::ui) fn set_live_terminal_for_page(
+        page: &gtk4::Widget,
+        backend: Arc<dyn TerminalBackend>,
+        tap: InputTap,
+    ) {
+        let (wiring, _) = terminal_tab::TerminalTab::idle();
+        terminal::terminal_state(page)
+            .terminal_tab
+            .replace(Some(wiring));
+        Self::set_terminal_for_page(page, backend, tap);
     }
 }
 

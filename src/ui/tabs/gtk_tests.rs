@@ -18,6 +18,7 @@ use super::terminal::{
 use super::terminal_tab::TerminalTab;
 use super::*;
 use crate::hotkeys::engine::focus_within;
+use crate::macros::{Macro, MacroStep};
 use crate::sftp::SftpClient;
 use crate::store::model::{AuthMethod, HostKeyPolicy};
 use crate::terminal::color_scheme::{Brightness, DARK, LIGHT, Rgb};
@@ -1221,6 +1222,50 @@ pub(in crate::ui) fn a_status_view_leaves_no_terminal_to_act_on() {
     wire();
     views::show_disconnected(&ssh.page, "box", 22);
     assert_eq!(in_reach(), (false, false), "under the disconnected view");
+}
+
+/// A tab whose connection has ended keeps its scrollback on screen, and what
+/// is typed there goes nowhere: Record and Play explain instead of acting.
+pub(in crate::ui) fn record_and_play_need_a_live_connection() {
+    let ssh = connected_ssh_page();
+    let handle = create_terminal();
+    let backend = handle.backend.clone();
+    let (_pump_end, tap) = InputTap::wrap(handle, &glib::MainContext::default());
+    set_terminal_area(&ssh.page, &backend.widget());
+    SessionTab::set_terminal_for_page(&ssh.page, backend, tap);
+    let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+    let slow = MacroStep {
+        delay_ms: 60_000,
+        keys: b"uptime\r".to_vec(),
+    };
+    let id = store
+        .insert_macro(&Macro {
+            id: 0,
+            name: "uptime".into(),
+            steps: vec![slow],
+        })
+        .expect("insert");
+    let panel = MacrosPanel::new(store, &ssh.notebook);
+    panel.refresh(Some(id));
+    assert!(panel.start_recording(), "a connected tab");
+    panel.stop_recording();
+
+    show_session_ended(&ssh.notebook, &ssh.page);
+    settle();
+    assert!(
+        SessionTab::active_terminal(&ssh.notebook).is_some(),
+        "the scrollback stays in reach"
+    );
+    panel.toggle_play();
+    let playing = texts(panel.widget()).contains("Playing");
+    let recording = panel.start_recording();
+    assert_eq!(
+        (playing, recording),
+        (false, false),
+        "(playing, recording) after the shell exited"
+    );
+    let shown = texts(panel.widget());
+    assert!(shown.contains("Open a connected terminal tab"), "{shown}");
 }
 
 /// A notice's buttons stand side by side where there is room and below each
