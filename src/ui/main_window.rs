@@ -304,14 +304,14 @@ impl MainWindow {
             );
         }
 
-        // Settings on one of its pages, in the window already open if there is
-        // one; an import there refreshes the tree.
+        // Settings in the window already open if there is one (on `page`, or
+        // keeping its page when `None`); an import there refreshes the tree.
         let show_settings = {
             let (store, parent) = (store.clone(), window.clone());
             let tree = session_tree.clone();
             let on_import: Rc<dyn Fn()> = Rc::new(move || tree.refresh());
             let open = gtk4::glib::WeakRef::new();
-            move |page: &str| {
+            move |page: Option<&str>| {
                 settings::show_settings(
                     &open,
                     hotkeys.clone(),
@@ -325,7 +325,7 @@ impl MainWindow {
         let show_settings = Rc::new(show_settings);
         let open_settings = gio::SimpleAction::new("settings", None);
         let for_action = show_settings.clone();
-        open_settings.connect_activate(move |_, _| for_action(settings::GENERAL_PAGE));
+        open_settings.connect_activate(move |_, _| for_action(None));
         window.add_action(&open_settings);
 
         // Restore before watching, so the restored tabs are not re-saved as
@@ -345,7 +345,7 @@ impl MainWindow {
         window.present();
         // After presenting, so the offer opens over a visible window.
         if settings::backup::take_first_run_offer(&store) {
-            show_settings(settings::BACKUP_PAGE);
+            show_settings(Some(settings::BACKUP_PAGE));
         }
         Self { window }
     }

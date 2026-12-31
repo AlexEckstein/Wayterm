@@ -70,24 +70,27 @@ pub fn create_settings_window(
     window
 }
 
-/// Present the settings window on the page named `page`: the one `open` still
-/// holds, else a new one (see [`create_settings_window`]), which `open` then
-/// holds.
+/// Present the settings window: the one `open` still holds, else a new one
+/// (see `create_settings_window`), which `open` then holds. An open window
+/// switches to `page` when one is named and otherwise keeps the page it
+/// shows; a new window opens on `page`, or on General when `page` is `None`.
 pub fn show_settings(
     open: &glib::WeakRef<gtk4::Window>,
     engine: Rc<RefCell<HotkeyEngine>>,
     store: Rc<SessionStore>,
     on_import: Rc<dyn Fn()>,
-    page: &str,
+    page: Option<&str>,
     parent: Option<&gtk4::Window>,
 ) {
     // A closed window can still be referenced; only a shown one is reused.
     if let Some(window) = open.upgrade().filter(|window| window.is_visible()) {
-        show_page(&window, page);
+        if let Some(page) = page {
+            show_page(&window, page);
+        }
         window.present();
         return;
     }
-    let window = create_settings_window(engine, store, on_import, page);
+    let window = create_settings_window(engine, store, on_import, page.unwrap_or(GENERAL_PAGE));
     if let Some(parent) = parent {
         window.set_transient_for(Some(parent));
     }
@@ -357,8 +360,8 @@ pub(super) mod gtk_tests {
     }
 
     /// The offer to import at a first start and every later press of
-    /// Settings share one window, which shows the page asked for; once it is
-    /// closed, the next press builds a new one.
+    /// Settings share one window, which the button and shortcut present as
+    /// it is; once it is closed, the next press builds a new one on General.
     pub(in crate::ui) fn settings_opens_once() {
         use gtk4::gio;
 
@@ -392,13 +395,37 @@ pub(super) mod gtk_tests {
         assert_eq!(page(&first[0]), BACKUP_PAGE);
         press();
         assert_eq!(open(), first, "a second Settings window");
-        assert_eq!(page(&first[0]), GENERAL_PAGE);
+        assert_eq!(
+            page(&first[0]),
+            BACKUP_PAGE,
+            "a press leaves the open window on its page"
+        );
+        show_page(&first[0], CUSTOMIZE_PAGE);
+        press();
+        assert_eq!(open(), first, "still one Settings window");
+        assert_eq!(page(&first[0]), CUSTOMIZE_PAGE, "keeps another page too");
+
+        // The import offer still asks for Backup / Restore in an open window.
+        show_settings(
+            &first[0].downgrade(),
+            Rc::new(RefCell::new(HotkeyEngine::new())),
+            Rc::new(SessionStore::in_memory().unwrap()),
+            Rc::new(|| {}),
+            Some(BACKUP_PAGE),
+            None,
+        );
+        assert_eq!(page(&first[0]), BACKUP_PAGE, "the offer names its page");
 
         first[0].close();
         press();
         let second = open();
         assert_eq!(second.len(), 1);
         assert_ne!(second, first, "the closed window came back");
+        assert_eq!(
+            page(&second[0]),
+            GENERAL_PAGE,
+            "a new window starts on General"
+        );
 
         second[0].destroy();
         window.destroy();
