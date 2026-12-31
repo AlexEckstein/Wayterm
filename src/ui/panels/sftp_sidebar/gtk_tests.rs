@@ -1087,6 +1087,53 @@ pub(in crate::ui) fn finished_transfers_share_a_listing() {
     assert!(rx.try_recv().is_err(), "nothing ended since that listing");
     // With none pending, a transfer that ends is listed at once.
     assert_eq!(upload(1, &mut rx).len(), 1);
+
+    chosen_files_without_a_local_path();
+}
+
+/// A chosen file with no local path (a network location) is named in the
+/// panel's error line, and the chosen files that have one are uploaded.
+fn chosen_files_without_a_local_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let local = tmp.path().join("kept.txt");
+    std::fs::write(&local, b"contents").unwrap();
+
+    let model = gio::ListStore::new::<gio::File>();
+    let pathless = gio::File::for_uri("wayterm-test://host/x");
+    assert!(pathless.path().is_none());
+    model.append(&pathless);
+    model.append(&gio::File::for_path(&local));
+
+    sidebar.inner.upload_answer()(Ok(model.upcast()));
+    settle();
+
+    let (sent, _, reply) = expect_upload(&mut rx);
+    assert_eq!(sent, local, "the file with a path was not uploaded");
+    drop(reply);
+    let label = &sidebar.inner.widgets.error_label;
+    let said = label.text().to_string();
+    assert!(label.is_visible(), "no error line for the skipped file");
+    assert!(
+        said.contains("wayterm-test://host/x") && said.contains("no local path"),
+        "the error line does not name the file and why: {said}"
+    );
+
+    // A download to a file with no local path is skipped and named too.
+    sidebar.inner.download_answer("/srv/remote.txt".into())(Ok(pathless));
+    settle();
+    let said = label.text().to_string();
+    assert!(
+        said.contains("wayterm-test://host/x") && said.contains("no local path"),
+        "download: {said}"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "a download went ahead without a path"
+    );
+
+    sidebar.detach();
+    settle();
 }
 
 /// With several transfers running, Cancel stops the one the bar names.

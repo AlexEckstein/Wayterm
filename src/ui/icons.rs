@@ -470,15 +470,24 @@ impl IconPicker {
         dialog.open(
             window_of(&self.root).as_ref(),
             gio::Cancellable::NONE,
-            move |answer: Result<gio::File, glib::Error>| match chooser_answer(answer) {
-                Ok(file) => {
-                    if let Some(path) = file.and_then(|file| file.path()) {
-                        picker.import(&path);
-                    }
-                }
-                Err(message) => picker.show_error(&message),
+            move |answer: Result<gio::File, glib::Error>| {
+                picker.svg_chosen(chooser_answer(answer));
             },
         );
+    }
+
+    fn svg_chosen(&self, answer: Result<Option<gio::File>, String>) {
+        match answer {
+            Ok(Some(file)) => match file.path() {
+                Some(path) => self.import(&path),
+                None => self.show_error(&format!(
+                    "{} has no local path, so it cannot be imported",
+                    file.uri()
+                )),
+            },
+            Ok(None) => {}
+            Err(message) => self.show_error(&message),
+        }
     }
 
     fn import(&self, path: &Path) {
@@ -571,6 +580,16 @@ pub(super) mod gtk_tests {
         assert_eq!(
             picker.preview.icon_name().as_deref(),
             Some("computer-symbolic")
+        );
+
+        let remote_only = gio::File::for_uri("wayterm-test://host/x");
+        assert!(remote_only.path().is_none());
+        picker.svg_chosen(Ok(Some(remote_only)));
+        assert!(picker.error.is_visible(), "no icon picker error shown");
+        let said = picker.error.text();
+        assert!(
+            said.contains("x") && said.contains("no local path"),
+            "the error does not name the file and why: {said}"
         );
     }
 }
