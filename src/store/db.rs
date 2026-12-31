@@ -20,6 +20,12 @@ use crate::ui::tabs::state::{OPEN_TABS_SETTING_KEY, TabState, tabs_from_json, ta
 /// The settings row holding the global host-key policy (doc 09).
 pub const HOST_KEY_POLICY_SETTING: &str = "host_key_policy";
 
+/// The folders and the sessions directly in folder `?1`, in listing order.
+const FOLDERS_IN: &str = "SELECT id, name, parent_id, sort_order, icon FROM folders \
+     WHERE parent_id IS ?1 ORDER BY sort_order ASC, name ASC";
+const SESSIONS_IN: &str =
+    "SELECT * FROM sessions WHERE folder_id IS ?1 ORDER BY sort_order ASC, name ASC";
+
 /// A SQLite-backed store of session folders and saved sessions. Not
 /// `Send`: the UI shares one through an `Rc` on the main thread.
 pub struct SessionStore {
@@ -88,11 +94,26 @@ impl SessionStore {
     /// Direct children of `parent_id` (`None` = root), by `sort_order` then
     /// name.
     pub fn list_folders(&self, parent_id: Option<i64>) -> rusqlite::Result<Vec<Folder>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, parent_id, sort_order, icon FROM folders \
-             WHERE parent_id IS ?1 ORDER BY sort_order ASC, name ASC",
-        )?;
+        let mut stmt = self.conn.prepare(FOLDERS_IN)?;
         let rows = stmt.query_map([parent_id], row_to_folder)?;
+        rows.collect()
+    }
+
+    /// [`Self::list_folders`] for a caller that shows what it can: a folder
+    /// that cannot be read is logged with its id and left out, and the error
+    /// of the first such one comes back beside the others.
+    pub fn list_readable_folders(
+        &self,
+        parent_id: Option<i64>,
+    ) -> rusqlite::Result<(Vec<Folder>, Option<rusqlite::Error>)> {
+        self.readable_rows(FOLDERS_IN, parent_id, "folder", row_to_folder)
+    }
+
+    /// The id of every folder directly in `parent_id`, in listing order,
+    /// whether or not the rest of its row can be read.
+    pub fn list_folder_ids(&self, parent_id: Option<i64>) -> rusqlite::Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(FOLDERS_IN)?;
+        let rows = stmt.query_map([parent_id], |row| row.get("id"))?;
         rows.collect()
     }
 
@@ -162,11 +183,43 @@ impl SessionStore {
     /// Sessions directly in `folder_id` (`None` = root), by `sort_order`
     /// then name.
     pub fn list_sessions(&self, folder_id: Option<i64>) -> rusqlite::Result<Vec<SessionConfig>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT * FROM sessions WHERE folder_id IS ?1 ORDER BY sort_order ASC, name ASC",
-        )?;
+        let mut stmt = self.conn.prepare(SESSIONS_IN)?;
         let rows = stmt.query_map([folder_id], row_to_session)?;
         rows.collect()
+    }
+
+    /// [`Self::list_sessions`] as [`Self::list_readable_folders`] lists
+    /// folders.
+    pub fn list_readable_sessions(
+        &self,
+        folder_id: Option<i64>,
+    ) -> rusqlite::Result<(Vec<SessionConfig>, Option<rusqlite::Error>)> {
+        self.readable_rows(SESSIONS_IN, folder_id, "session", row_to_session)
+    }
+
+    /// The rows `sql` finds in folder `parent` that `read` can decode, and
+    /// the error of the first it cannot.
+    fn readable_rows<T>(
+        &self,
+        sql: &str,
+        parent: Option<i64>,
+        what: &str,
+        read: fn(&rusqlite::Row) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<(Vec<T>, Option<rusqlite::Error>)> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query([parent])?;
+        let (mut readable, mut first_error) = (Vec::new(), None);
+        while let Some(row) = rows.next()? {
+            match read(row) {
+                Ok(value) => readable.push(value),
+                Err(err) => {
+                    let id: i64 = row.get("id")?;
+                    tracing::warn!(id, error = %err, "failed to read a {what}");
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        Ok((readable, first_error))
     }
 
     /// Persist `config` over the row with its id. `host_keys` is left

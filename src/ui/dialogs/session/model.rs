@@ -428,18 +428,26 @@ pub fn folder_labels(folders: &[Folder]) -> Vec<String> {
         .collect()
 }
 
-/// Every session in the store, across folders, in tree order: the jump
-/// picker's source. (The store only lists one folder at a time, so this
-/// walks the way the session tree does.)
+/// Every session in the store that can be read, across folders, in tree
+/// order: the jump picker's source. (The store only lists one folder at a
+/// time, so this walks the way the session tree does, into unreadable folders
+/// too: a session needs only its own row to be connected through.)
 pub fn collect_peer_sessions(store: &SessionStore) -> Vec<SessionConfig> {
     fn walk(store: &SessionStore, parent: Option<i64>, out: &mut Vec<SessionConfig>) {
-        if let Ok(folders) = store.list_folders(parent) {
-            for folder in folders {
-                walk(store, Some(folder.id), out);
+        let failed = |err: rusqlite::Error| {
+            tracing::warn!(folder = ?parent, error = %err, "failed to load part of a folder");
+        };
+        match store.list_folder_ids(parent) {
+            Ok(folders) => {
+                for folder in folders {
+                    walk(store, Some(folder), out);
+                }
             }
+            Err(err) => failed(err),
         }
-        if let Ok(sessions) = store.list_sessions(parent) {
-            out.extend(sessions);
+        match store.list_readable_sessions(parent) {
+            Ok((sessions, _)) => out.extend(sessions),
+            Err(err) => failed(err),
         }
     }
     let mut out = Vec::new();

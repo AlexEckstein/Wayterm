@@ -876,6 +876,33 @@ fn snapshot(store: &SessionStore) -> Vec<Row> {
     out
 }
 
+/// An export is a backup: it fails as a whole rather than leave a row out.
+#[test]
+fn json_export_fails_on_a_row_it_cannot_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wayterm.db");
+    let store = SessionStore::open(&path).unwrap();
+    let folder = store.insert_folder("prod", None).unwrap();
+    let web = SessionConfig {
+        name: "web".to_string(),
+        folder_id: Some(folder),
+        ..Default::default()
+    };
+    let web = store.insert_session(&web).unwrap();
+    let damage = |sql: &str| {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(sql, []).unwrap();
+    };
+
+    damage("UPDATE sessions SET type = 'floppy'");
+    assert!(export_json(&store).is_err());
+
+    store.delete_session(web).unwrap();
+    export_json(&store).unwrap();
+    damage("UPDATE folders SET sort_order = 'last'");
+    assert!(export_json(&store).is_err());
+}
+
 #[test]
 fn json_roundtrip_keeps_nesting_and_jumps() {
     let source = sample_store();
