@@ -4,7 +4,8 @@ use crate::store::SessionStore;
 use crate::store::model::{SessionConfig, SessionType};
 
 use super::{
-    SessionRow, cloned_session, collect_peer_sessions, collect_rows, folder_name, keep_jump_host,
+    SessionRow, cloned_session, collect_peer_sessions, collect_rows, delete_with_secrets,
+    folder_name, keep_jump_host,
 };
 
 #[test]
@@ -332,4 +333,32 @@ fn cloned_session_is_a_new_copy_in_the_same_folder() {
     assert_eq!(clone.username.as_deref(), Some("admin"));
     // The original is untouched.
     assert_eq!(store.get_session(original_id).unwrap().name, "web");
+}
+
+#[test]
+fn a_slow_keyring_does_not_hold_up_a_delete() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let store = SessionStore::in_memory().unwrap();
+    let id = store.insert_session(&SessionConfig::default()).unwrap();
+    let (unlock, locked) = mpsc::channel::<()>();
+    let (answer, answered) = mpsc::channel();
+    delete_with_secrets(&store, id, move |id| {
+        // A keyring that waits to be unlocked, which the test only gets
+        // to do once the delete has returned.
+        let unlocked = locked.recv_timeout(Duration::from_secs(5)).is_ok();
+        answer.send((id, unlocked)).unwrap();
+        0
+    })
+    .unwrap();
+    assert!(store.get_session(id).is_err());
+    // Nobody is left to receive this if the keyring already gave up.
+    let _ = unlock.send(());
+    assert_eq!(
+        answered.recv_timeout(Duration::from_secs(10)),
+        Ok((id, true))
+    );
 }

@@ -20,6 +20,8 @@ pub use chain::{
     KEYRING_LOCKED_HINT, KEYRING_UNAVAILABLE_HINT, credential_sources, prompt_instructions,
     prompt_label, prompt_source, saved_sources,
 };
+mod forget;
+pub use forget::forget_session_secrets;
 mod keyring;
 pub use keyring::{KeyringSource, KeyringTrouble, UnlockOnce};
 mod saved;

@@ -14,7 +14,7 @@ the chain), `src/transport/credentials/keyring.rs` (the keyring),
 (the Settings page) and `credentials/saved.rs` under it (the table),
 `src/ui/dialogs/session/secret.rs` (save and forget on OK),
 `src/ui/dialogs/key_setup/passphrase.rs` (the key setup's passphrases),
-`src/ui/panels/session_tree.rs` (delete with the session).
+`src/transport/credentials/forget.rs` (delete with the session).
 
 ## Credential chain
 
