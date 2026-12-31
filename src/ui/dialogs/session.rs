@@ -280,7 +280,7 @@ impl SessionDialog {
         folders: &[Folder],
         peers: &[SessionConfig],
     ) -> Self {
-        let mut dialog = Self::build(parent, folders, peers, config);
+        let dialog = Self::build(parent, folders, peers, config);
         // Fills the type before the port: a type change resets the port.
         dialog.widgets.fill(config, folders);
         // A pre-fill is not a user edit, but a stored name is the user's
@@ -291,7 +291,6 @@ impl SessionDialog {
         if config.tmux_session_name.is_some() {
             dialog.tmux_follow.overridden.set(true);
         }
-        dialog.base = config.clone();
         // `set_selected` only notifies on change, so apply SSH explicitly.
         dialog.groups.apply(type_index_for(&config.session_type));
         dialog.widgets.apply_auth();
@@ -590,7 +589,7 @@ impl SessionDialog {
             widgets,
             groups,
             tmux_follow,
-            base: SessionConfig::default(),
+            base: config.clone(),
             folders: folders.to_vec(),
             peers: peers.to_vec(),
             vbox,
