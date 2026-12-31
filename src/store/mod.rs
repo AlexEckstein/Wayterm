@@ -2,5 +2,6 @@
 
 pub mod db;
 pub mod model;
+pub mod open_tabs;
 
 pub use db::SessionStore;

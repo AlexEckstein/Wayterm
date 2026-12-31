@@ -283,7 +283,8 @@ The tab bar's "+" skips the picker and opens a local shell at once.
 ## Restoring tabs
 
 The open tabs are saved as one JSON array in the `open_tabs` settings row
-(`src/ui/tabs/state.rs`): per tab its session id (or none), label,
+(`src/store/open_tabs.rs` for the stored type and JSON,
+`src/ui/tabs/state.rs` for the ordering): per tab its session id (or none), label,
 whether the user gave it that name, creation time and position. Only
 identity is stored, never a credential or connection detail. Missing
 fields default and unknown ones are ignored, so lists from older and newer

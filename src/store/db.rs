@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::macros::model::{Macro, steps_from_json, steps_to_json};
 use crate::store::model::{Folder, HostKeyPolicy, SessionConfig, SessionHostKey};
-use crate::ui::tabs::state::{OPEN_TABS_SETTING_KEY, TabState, tabs_from_json, tabs_to_json};
+use crate::store::open_tabs::{OPEN_TABS_SETTING_KEY, TabState, tabs_from_json, tabs_to_json};
 
 /// The settings row holding the global host-key policy (doc 09).
 pub const HOST_KEY_POLICY_SETTING: &str = "host_key_policy";
