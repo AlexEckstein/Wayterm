@@ -69,10 +69,10 @@ orchestration decision.
 
 ## Backend selection
 
-`create_terminal_for(kind)` builds the backend and its event channel
-together and returns a `TerminalHandle { backend, events }`; the receiver
-goes to the transport pump (doc 03 §Wiring). `create_terminal()` builds the
-installed preference.
+`create_terminal_for(kind)` (`src/terminal/factory.rs`) builds the
+backend and its event channel together and returns a `TerminalHandle
+{ backend, events }`; the receiver goes to the transport pump (doc 03
+§Wiring). `create_terminal()` builds the installed preference.
 
 - VTE is the default and the fallback.
 - Settings' General page shows a "Ghostty terminal" check box that
