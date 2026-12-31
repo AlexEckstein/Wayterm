@@ -1391,6 +1391,75 @@ pub(in crate::ui) fn record_and_play_need_a_live_connection() {
     assert!(shown.contains("Open a connected terminal tab"), "{shown}");
 }
 
+/// A macro plays on while the tab it was started on is connected, in view or
+/// not, and ends before its next step once that connection has ended.
+pub(in crate::ui) fn a_playback_ends_with_its_tabs_connection() {
+    let ssh = connected_ssh_page();
+    let handle = create_terminal();
+    let backend = handle.backend.clone();
+    let (pump_end, tap) = InputTap::wrap(handle, &glib::MainContext::default());
+    set_terminal_area(&ssh.page, &backend.widget());
+    SessionTab::set_terminal_for_page(&ssh.page, backend, tap);
+    let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+    let step = |delay_ms, keys: &[u8]| MacroStep {
+        delay_ms,
+        keys: keys.to_vec(),
+    };
+    let id = store
+        .insert_macro(&Macro {
+            id: 0,
+            name: "uptime".into(),
+            steps: vec![
+                step(0, b"a"),
+                step(200, b"b"),
+                step(500, b"c"),
+                step(60_000, b"d"),
+            ],
+        })
+        .expect("insert");
+    let panel = MacrosPanel::new(store, &ssh.notebook);
+    panel.refresh(Some(id));
+    let pump_end = std::cell::RefCell::new(pump_end);
+    let typed = std::cell::RefCell::new(Vec::new());
+    let collect = || {
+        while let Ok(event) = pump_end.borrow_mut().events.try_recv() {
+            if let crate::terminal::TerminalEvent::DataOut(bytes) = event {
+                typed.borrow_mut().extend(bytes);
+            }
+        }
+    };
+    let playing = || texts(panel.widget()).contains("Playing");
+
+    panel.toggle_play();
+    assert!(playing(), "a connected tab");
+    // Another tab comes to the front, one with no terminal yet.
+    let other = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    ssh.notebook.append_page(&other, None::<&gtk4::Widget>);
+    ssh.notebook.set_current_page(Some(1));
+    assert!(SessionTab::active_terminal(&ssh.notebook).is_none());
+    run_until("the macro stopped with its tab out of view", || {
+        collect();
+        typed.borrow().as_slice() == b"ab"
+    });
+
+    // Now the tab in view is connected and the one played into is not.
+    let handle = create_terminal();
+    let backend = handle.backend.clone();
+    let (_other_end, tap) = InputTap::wrap(handle, &glib::MainContext::default());
+    SessionTab::set_live_terminal_for_page(other.upcast_ref(), backend, tap);
+    assert!(SessionTab::has_live_terminal(&ssh.notebook));
+    show_session_ended(&ssh.notebook, &ssh.page);
+    run_until("the macro played on after the shell exited", || !playing());
+    settle();
+    collect();
+    assert_eq!(typed.borrow().escape_ascii().to_string(), "ab");
+    let shown = texts(panel.widget());
+    assert!(
+        shown.contains("Playback ended: the terminal closed."),
+        "{shown}"
+    );
+}
+
 /// A notice's buttons stand side by side where there is room and below each
 /// other where there is none, so none is cut off in a narrow tab. Each is one
 /// stop for Tab, and one parent holds them.

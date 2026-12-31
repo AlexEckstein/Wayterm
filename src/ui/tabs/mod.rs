@@ -340,8 +340,12 @@ impl SessionTab {
     /// has ended stays on screen for its scrollback, and what is typed into
     /// it goes nowhere.
     pub fn has_live_terminal(notebook: &gtk4::Notebook) -> bool {
-        current_page(notebook)
-            .and_then(|page| terminal::existing_terminal_state(&page))
+        current_page(notebook).is_some_and(|page| Self::page_has_live_terminal(&page))
+    }
+
+    /// [`Self::has_live_terminal`] for `page`, in view or not.
+    pub(in crate::ui) fn page_has_live_terminal(page: &gtk4::Widget) -> bool {
+        terminal::existing_terminal_state(page)
             .is_some_and(|state| state.terminal_tab.borrow().is_some())
     }
 
