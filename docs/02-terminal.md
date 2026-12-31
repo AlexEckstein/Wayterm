@@ -285,8 +285,8 @@ mouse while typing.
 
 `GhosttyOptions`: text and background colors, cursor style and whether it
 blinks, the periods of the cursor's blink and of blinking text, rows per
-wheel notch, selection and search colors, and the Kitty image limit. Their
-defaults are the values §GhosttyBackend gives.
+wheel notch, audible bell, selection and search colors, and the Kitty
+image limit. Their defaults are the values §GhosttyBackend gives.
 
 They do not cross `TerminalBackend`: the trait carries what every backend
 takes per session. When the rows change, `install_terminal_defaults` hands
@@ -399,8 +399,8 @@ says so (§Backend selection).
   write to the view (§GhosttyBackend, Program clipboard), and a
   notification reaches the tray as `Notification` (doc 03 §Tray,
   Desktop notifications). For BEL the view also rings GTK's
-  `error_bell`, once for a chunk of output, which the desktop's own
-  switch for it silences.
+  `error_bell`, once for a chunk of output, unless `ghostty.audible_bell`
+  is off; the desktop's own switch for it silences it too.
 - **`GhosttyView`.** The GTK4 widget. Each frame snapshots the engine and
   paints it with `GtkSnapshot`: one background rectangle per run of equal
   color, and per run of equal style (bold, italic, strikethrough, faint;

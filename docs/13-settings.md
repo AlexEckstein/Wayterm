@@ -69,6 +69,7 @@ a session can name its own.
 | Blinking cursor | `ghostty.cursor_blinks` |
 | Cursor blink period, Text blink period | `ghostty.cursor_blink_ms`, `ghostty.text_blink_ms` (50–5000) |
 | Mouse wheel speed | `ghostty.wheel_rows` (0.5–30) |
+| Audible bell | `ghostty.audible_bell` |
 | Selection color, Selection text color | `ghostty.selection_bg`, `ghostty.selection_fg` |
 | Search match color, Current match color, Search text color | `ghostty.search_bg`, `ghostty.search_current_bg`, `ghostty.search_fg` |
 | Kitty image storage | `ghostty.image_limit_mb` (0–320) |

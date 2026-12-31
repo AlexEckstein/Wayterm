@@ -6,12 +6,12 @@ use super::{rows, scheme_row, terminal_defaults};
 use crate::store::SessionStore;
 use crate::terminal::GHOSTTY_COLOR_SCHEME_SETTING;
 use crate::terminal::options::{
-    BLINK_PERIOD, GHOSTTY_BACKGROUND_SETTING, GHOSTTY_CURSOR_BLINK_SETTING,
-    GHOSTTY_CURSOR_BLINKS_SETTING, GHOSTTY_CURSOR_STYLE_SETTING, GHOSTTY_FOREGROUND_SETTING,
-    GHOSTTY_IMAGE_LIMIT_SETTING, GHOSTTY_SEARCH_BG_SETTING, GHOSTTY_SEARCH_CURRENT_BG_SETTING,
-    GHOSTTY_SEARCH_FG_SETTING, GHOSTTY_SELECTION_BG_SETTING, GHOSTTY_SELECTION_FG_SETTING,
-    GHOSTTY_TEXT_BLINK_SETTING, GHOSTTY_WHEEL_ROWS_SETTING, GhosttyOptions, IMAGE_LIMIT,
-    WHEEL_ROWS,
+    BLINK_PERIOD, GHOSTTY_AUDIBLE_BELL_SETTING, GHOSTTY_BACKGROUND_SETTING,
+    GHOSTTY_CURSOR_BLINK_SETTING, GHOSTTY_CURSOR_BLINKS_SETTING, GHOSTTY_CURSOR_STYLE_SETTING,
+    GHOSTTY_FOREGROUND_SETTING, GHOSTTY_IMAGE_LIMIT_SETTING, GHOSTTY_SEARCH_BG_SETTING,
+    GHOSTTY_SEARCH_CURRENT_BG_SETTING, GHOSTTY_SEARCH_FG_SETTING, GHOSTTY_SELECTION_BG_SETTING,
+    GHOSTTY_SELECTION_FG_SETTING, GHOSTTY_TEXT_BLINK_SETTING, GHOSTTY_WHEEL_ROWS_SETTING,
+    GhosttyOptions, IMAGE_LIMIT, WHEEL_ROWS,
 };
 
 pub(super) fn section(store: &Rc<SessionStore>) -> gtk4::ListBox {
@@ -70,6 +70,12 @@ pub(super) fn section(store: &Rc<SessionStore>) -> gtk4::ListBox {
         (*WHEEL_ROWS.start(), *WHEEL_ROWS.end(), 0.5),
         current.wheel_rows,
         GHOSTTY_WHEEL_ROWS_SETTING,
+    ));
+    list.append(&rows::switch_row(
+        store,
+        ("Audible bell", "Sound the bell when a program rings it."),
+        current.audible_bell,
+        GHOSTTY_AUDIBLE_BELL_SETTING,
     ));
     list.append(&rows::color_row(
         store,

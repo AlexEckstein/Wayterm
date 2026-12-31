@@ -133,7 +133,7 @@ fn view_draws_sizes_and_types() {
     shell_marks(&backend, &view, &mut rx);
     input_method(&backend, &view, &mut rx);
     text_scale(&view);
-    bell_rings(&backend, &view);
+    bell_rings(&backend, &view, &mut rx);
     window.close();
 
     // The factory follows the installed preference; VTE is the default.
@@ -1346,20 +1346,79 @@ fn blinking_text(backend: &GhosttyBackend, view: &GhosttyView) {
     assert!(!timer() && !off(), "a blink-free frame toggled");
 }
 
-/// BEL rings the desktop's bell, once for a chunk of output; the BEL
-/// that ends an OSC string is none.
-fn bell_rings(backend: &GhosttyBackend, view: &GhosttyView) {
+/// BEL rings the desktop's bell unless the Audible bell row is `0`, once
+/// for a chunk of output; the BEL that ends an OSC string is none. Either
+/// way `TerminalEvent::Bell` leaves the backend.
+fn bell_rings(
+    backend: &GhosttyBackend,
+    view: &GhosttyView,
+    rx: &mut mpsc::Receiver<TerminalEvent>,
+) {
     let rings: Rc<std::cell::Cell<u32>> = Rc::default();
     let count = Rc::clone(&rings);
     let stub = Rc::new(move |_: &GhosttyView| count.set(count.get() + 1));
     let desktop = view.imp().ring.replace(Some(stub));
     assert!(desktop.is_some(), "GTK's bell is the default");
+
+    let install_row = |value: Option<&str>| {
+        install_terminal_defaults(TerminalDefaults {
+            ghostty: GhosttyOptions::from_rows(&|key| {
+                (key == "ghostty.audible_bell")
+                    .then(|| value.map(str::to_string))
+                    .flatten()
+            }),
+            ..Default::default()
+        });
+    };
+    let send_bel = |backend: &GhosttyBackend, rx: &mut mpsc::Receiver<TerminalEvent>| {
+        while rx.try_recv().is_ok() {}
+        backend.write(b"\x07");
+        let bells = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|event| matches!(event, TerminalEvent::Bell))
+            .count();
+        assert_eq!(bells, 1, "Bell leaves the backend even when silent");
+    };
+
+    install_row(None);
     backend.write(b"\x1b]0;title\x07");
     assert_eq!(rings.get(), 0);
-    backend.write(b"\x07");
+    send_bel(backend, rx);
     assert_eq!(rings.get(), 1);
     backend.write(b"\x07\x07\x07");
-    assert_eq!(rings.get(), 2);
+    assert_eq!(rings.get(), 2, "one ring for a chunk of BELs");
+    while rx.try_recv().is_ok() {}
+
+    install_row(Some("0"));
+    send_bel(backend, rx);
+    assert_eq!(rings.get(), 2, "switched off, an open view rings nothing");
+
+    install_row(Some("1"));
+    send_bel(backend, rx);
+    assert_eq!(
+        rings.get(),
+        3,
+        "switched back on, the open view rings again"
+    );
+
+    install_row(Some("0"));
+    let (later_tx, mut later_rx) = mpsc::channel(16);
+    let later = GhosttyBackend::new(later_tx).expect("engine");
+    let later_view = later.widget().downcast::<GhosttyView>().unwrap();
+    let later_rings: Rc<std::cell::Cell<u32>> = Rc::default();
+    let later_count = Rc::clone(&later_rings);
+    later_view
+        .imp()
+        .ring
+        .replace(Some(Rc::new(move |_: &GhosttyView| {
+            later_count.set(later_count.get() + 1);
+        })));
+    send_bel(&later, &mut later_rx);
+    assert_eq!(later_rings.get(), 0, "a view built while off is silent");
+    install_row(Some("1"));
+    send_bel(&later, &mut later_rx);
+    assert_eq!(later_rings.get(), 1, "and follows a change to on");
+
+    install_terminal_defaults(TerminalDefaults::default());
     view.imp().ring.replace(desktop);
 }
 

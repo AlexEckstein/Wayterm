@@ -25,6 +25,7 @@ pub const GHOSTTY_IMAGE_LIMIT_SETTING: &str = "ghostty.image_limit_mb";
 pub const GHOSTTY_WHEEL_ROWS_SETTING: &str = "ghostty.wheel_rows";
 pub const GHOSTTY_CURSOR_BLINK_SETTING: &str = "ghostty.cursor_blink_ms";
 pub const GHOSTTY_TEXT_BLINK_SETTING: &str = "ghostty.text_blink_ms";
+pub const GHOSTTY_AUDIBLE_BELL_SETTING: &str = "ghostty.audible_bell";
 pub const GHOSTTY_SELECTION_FG_SETTING: &str = "ghostty.selection_fg";
 pub const GHOSTTY_SELECTION_BG_SETTING: &str = "ghostty.selection_bg";
 pub const GHOSTTY_SEARCH_FG_SETTING: &str = "ghostty.search_fg";
@@ -192,6 +193,7 @@ pub struct GhosttyOptions {
     /// How long blinking text stays on, and off: one cycle a second, SGR 5's
     /// slow blink. SGR 6 blinks the same, as libghostty-vt keeps one flag.
     pub text_blink: Duration,
+    pub audible_bell: bool,
     pub selection: SelectionColors,
     pub search: SearchColors,
 }
@@ -231,6 +233,7 @@ impl Default for GhosttyOptions {
             wheel_rows: 3.0,
             cursor_blink: Duration::from_millis(600),
             text_blink: Duration::from_millis(500),
+            audible_bell: true,
             selection: SelectionColors::default(),
             search: SearchColors::default(),
         }
@@ -269,6 +272,7 @@ impl GhosttyOptions {
                 .unwrap_or(seed.wheel_rows),
             cursor_blink: period(row(GHOSTTY_CURSOR_BLINK_SETTING)).unwrap_or(seed.cursor_blink),
             text_blink: period(row(GHOSTTY_TEXT_BLINK_SETTING)).unwrap_or(seed.text_blink),
+            audible_bell: flag(row(GHOSTTY_AUDIBLE_BELL_SETTING)).unwrap_or(seed.audible_bell),
             selection: SelectionColors {
                 fg: color_setting(row, GHOSTTY_SELECTION_FG_SETTING),
                 bg: color_setting(row, GHOSTTY_SELECTION_BG_SETTING),
@@ -408,6 +412,7 @@ mod tests {
         assert_eq!(options.text_blink, Duration::from_millis(500));
         assert_eq!(options.search.bg, [0xff, 0xe0, 0x82]);
         assert_eq!(options.search.current_bg, [0xf2, 0xa5, 0x7e]);
+        assert!(options.audible_bell, "the bell is on by default");
     }
 
     #[test]
@@ -420,6 +425,7 @@ mod tests {
             (GHOSTTY_WHEEL_ROWS_SETTING, "1.5"),
             (GHOSTTY_CURSOR_BLINK_SETTING, "250"),
             (GHOSTTY_TEXT_BLINK_SETTING, " 1000 "),
+            (GHOSTTY_AUDIBLE_BELL_SETTING, "0"),
             (GHOSTTY_SELECTION_BG_SETTING, "#102030"),
             (GHOSTTY_SEARCH_FG_SETTING, "#010203"),
             (GHOSTTY_SEARCH_BG_SETTING, "#A0B0C0"),
@@ -438,6 +444,7 @@ mod tests {
                 wheel_rows: 1.5,
                 cursor_blink: Duration::from_millis(250),
                 text_blink: Duration::from_millis(1000),
+                audible_bell: false,
                 selection: SelectionColors {
                     fg: None,
                     bg: Some([0x10, 0x20, 0x30]),
@@ -461,6 +468,7 @@ mod tests {
             ),
             (GHOSTTY_CURSOR_BLINK_SETTING, &["0", "49", "5001", "-1", ""]),
             (GHOSTTY_TEXT_BLINK_SETTING, &["0", "1e3"]),
+            (GHOSTTY_AUDIBLE_BELL_SETTING, &["", "maybe", "true"]),
             (
                 GHOSTTY_SEARCH_BG_SETTING,
                 &["", "#", "ffffff", "#fff", "#gggggg", "#+1+2+3", "#ééé"],

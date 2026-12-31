@@ -637,8 +637,72 @@ pub(super) mod gtk_tests {
         wait_for(|| vte().line_height == 1.3);
         assert_eq!(row(VTE_LINE_HEIGHT_SETTING).as_deref(), Some("1.3"));
 
+        // Each backend has its own Audible bell switch, with the same title,
+        // subtitle and place, and writes only its own row.
+        let mut rows: Vec<gtk4::ListBoxRow> = Vec::new();
+        descendants(&page, &mut rows);
+        let title_of = |row: &gtk4::ListBoxRow| {
+            let mut labels: Vec<gtk4::Label> = Vec::new();
+            descendants(row.upcast_ref(), &mut labels);
+            labels.first().map(|label| label.text().to_string())
+        };
+        let bell_rows: Vec<&gtk4::ListBoxRow> = rows
+            .iter()
+            .filter(|row| title_of(row).as_deref() == Some("Audible bell"))
+            .collect();
+        assert_eq!(
+            bell_rows.len(),
+            if crate::terminal::GHOSTTY_COMPILED {
+                2
+            } else {
+                1
+            }
+        );
+        for bell_row in &bell_rows {
+            let mut labels: Vec<gtk4::Label> = Vec::new();
+            descendants(bell_row.upcast_ref(), &mut labels);
+            assert_eq!(
+                labels.get(1).map(|label| label.text()),
+                Some("Sound the bell when a program rings it.".into())
+            );
+            let next = bell_row.next_sibling().expect("a row after the bell");
+            let mut labels: Vec<gtk4::Label> = Vec::new();
+            descendants(&next, &mut labels);
+            assert!(
+                labels
+                    .first()
+                    .is_some_and(|label| label.text() == "Selection color")
+            );
+        }
+        assert_eq!(
+            row("ghostty.audible_bell").as_deref(),
+            None,
+            "the VTE switch leaves the Ghostty row alone"
+        );
+
         if crate::terminal::GHOSTTY_COMPILED {
             let ghostty = || customize::terminal_defaults(&store).ghostty;
+            let ghostty_bell = || {
+                let mut switches: Vec<gtk4::Switch> = Vec::new();
+                descendants(bell_rows[1].upcast_ref(), &mut switches);
+                switches.into_iter().next().expect("bell switch")
+            };
+            let switch = ghostty_bell();
+            assert!(switch.is_active(), "the Ghostty bell starts on");
+            switch.set_active(false);
+            assert!(!switch.is_active());
+            assert_eq!(row("ghostty.audible_bell").as_deref(), Some("0"));
+            assert_eq!(
+                row(VTE_AUDIBLE_BELL_SETTING).as_deref(),
+                Some("0"),
+                "the Ghostty switch leaves the VTE row alone"
+            );
+            toggles[0].set_active(true);
+            assert_eq!(row(VTE_AUDIBLE_BELL_SETTING).as_deref(), Some("1"));
+            assert_eq!(row("ghostty.audible_bell").as_deref(), Some("0"));
+            switch.set_active(true);
+            assert_eq!(row("ghostty.audible_bell").as_deref(), Some("1"));
+
             spins[3].set_value(250.0);
             wait_for(|| ghostty().cursor_blink.as_millis() == 250);
             let kitty = spins.last().unwrap();
