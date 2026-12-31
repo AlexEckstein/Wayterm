@@ -33,11 +33,13 @@ use crate::transport::keys::KeyFile;
 use crate::ui::dialogs::tunnels::editor::RuleEditor;
 use crate::ui::dialogs::tunnels::model::{ForwardRuleDraft, V2_NOTE, drafts_from_rules};
 use crate::ui::icons::{IconPicker, session_type_icon};
-use crate::ui::widgets::{Modal, button_row, dim_label, error_label, release_wheel, set_margins};
+use crate::ui::widgets::{Modal, button_row, dim_label, error_label, set_margins};
 
+mod form;
 mod key_file;
 mod model;
 mod secret;
+use form::FormGrid;
 pub(in crate::ui) use key_file::KeyFileField;
 pub use model::*;
 pub use secret::{ForgetSecretFn, SecretActions, SecretSavedFn, StoreSecretFn};
@@ -67,85 +69,6 @@ const SCHEME_TOOLTIP: &str = "This session's colors; Default follows the backend
 
 /// Persists the saved session: its id, or why saving failed.
 pub type SaveSessionFn = Box<dyn Fn(&SessionConfig) -> Result<i64, String>>;
-
-/// Labelled rows in a two-column grid.
-struct FormGrid {
-    grid: gtk4::Grid,
-    row: i32,
-}
-
-impl FormGrid {
-    fn new(margin: i32) -> Self {
-        let grid = gtk4::Grid::builder()
-            .row_spacing(6)
-            .column_spacing(12)
-            .build();
-        set_margins(&grid, margin);
-        Self { grid, row: 0 }
-    }
-
-    fn add(&mut self, label: &str, widget: &impl IsA<gtk4::Widget>) {
-        let label = gtk4::Label::builder()
-            .label(label)
-            .halign(gtk4::Align::End)
-            .build();
-        self.grid.attach(&label, 0, self.row, 1, 1);
-        self.grid.attach(widget, 1, self.row, 1, 1);
-        self.row += 1;
-    }
-
-    fn entry(&mut self, label: &str, placeholder: &str) -> gtk4::Entry {
-        let entry = gtk4::Entry::builder()
-            .hexpand(true)
-            .placeholder_text(placeholder)
-            .activates_default(true)
-            .build();
-        self.add(label, &entry);
-        entry
-    }
-
-    /// The dialog scrolls, so the spin leaves the wheel to it.
-    fn spin(&mut self, label: &str, min: f64, max: f64) -> gtk4::SpinButton {
-        let spin = gtk4::SpinButton::with_range(min, max, 1.0);
-        release_wheel(&spin);
-        self.add(label, &spin);
-        spin
-    }
-
-    fn dropdown<T: ToString>(&mut self, label: &str, values: &[T]) -> gtk4::DropDown {
-        let labels: Vec<String> = values.iter().map(ToString::to_string).collect();
-        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let dropdown = gtk4::DropDown::builder()
-            .model(&gtk4::StringList::new(&labels))
-            .hexpand(true)
-            .build();
-        self.add(label, &dropdown);
-        dropdown
-    }
-
-    /// A widget spanning both columns.
-    fn span(&mut self, widget: &impl IsA<gtk4::Widget>) {
-        self.grid.attach(widget, 0, self.row, 2, 1);
-        self.row += 1;
-    }
-
-    /// The rows under a title, in a revealer that starts hidden.
-    fn into_group(self, title: &str) -> gtk4::Revealer {
-        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        let title = gtk4::Label::builder()
-            .label(title)
-            .halign(gtk4::Align::Start)
-            .margin_start(6)
-            .margin_top(8)
-            .build();
-        content.append(&title);
-        content.append(&self.grid);
-        gtk4::Revealer::builder()
-            .child(&content)
-            .transition_type(gtk4::RevealerTransitionType::SlideDown)
-            .build()
-    }
-}
 
 /// The per-type groups, by type index, and the Terminal group.
 #[derive(Clone)]
