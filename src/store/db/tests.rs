@@ -640,6 +640,22 @@ fn update_session_persists() {
     assert_session_eq(&loaded, &config);
 }
 
+/// An edit of a session deleted meanwhile is lost, so it must not read as
+/// saved.
+#[test]
+fn update_session_of_a_deleted_row_is_an_error() {
+    let store = SessionStore::in_memory().unwrap();
+    let mut config = sample_ssh_config(None);
+    config.id = store.insert_session(&config).unwrap();
+    store.delete_session(config.id).unwrap();
+
+    let updated = store.update_session(&config);
+    assert!(
+        matches!(updated, Err(rusqlite::Error::QueryReturnedNoRows)),
+        "{updated:?}"
+    );
+}
+
 #[test]
 fn delete_session_removes_row() {
     let store = SessionStore::in_memory().unwrap();
