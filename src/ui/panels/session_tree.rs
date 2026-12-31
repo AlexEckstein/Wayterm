@@ -13,12 +13,11 @@ use rusqlite::OptionalExtension;
 
 use crate::store::SessionStore;
 use crate::store::model::{AuthMethod, SessionConfig, SessionType};
+use crate::store::tree::{collect_folders, collect_peer_sessions};
 use crate::transport::credentials::forget_session_secrets;
 use crate::ui::dialogs::folder::FolderDialog;
 use crate::ui::dialogs::key_setup;
-use crate::ui::dialogs::session::{
-    SecretActions, SessionDialog, collect_folders, collect_peer_sessions,
-};
+use crate::ui::dialogs::session::{SecretActions, SessionDialog};
 use crate::ui::icons::resolve_icon;
 use crate::ui::tabs::key_offer::KEY_SETUP_ACTION;
 use crate::ui::widgets::{confirm, data, prompt_text, set_data, window_of};
