@@ -8,6 +8,7 @@
 //! `Include` is read where it appears. Key files are never read.
 
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
 use super::{ImportReport, Parsed, read_source};
@@ -198,8 +199,8 @@ impl Scanner {
             "hostname" => values.host_name = Some(value.clone()),
             "user" => values.user = Some(value.clone()),
             "port" => match value.parse::<u16>() {
-                Ok(port) => values.port = Some(port),
-                Err(_) => self.ignored(block, format!("Port \"{value}\" is not a port number")),
+                Ok(port) if port > 0 => values.port = Some(port),
+                _ => self.ignored(block, format!("Port \"{value}\" is not a port number")),
             },
             "identityfile" if !value.eq_ignore_ascii_case("none") => {
                 values.identity_file = Some(expand_tilde(value, self.home.as_deref()));
@@ -246,7 +247,7 @@ impl Scanner {
             let Some(path) = self.resolve_include(arg) else {
                 continue;
             };
-            for file in self.expand_glob(&path) {
+            for file in self.expand_glob(arg, &path) {
                 self.include_file(&file, context);
             }
         }
@@ -280,17 +281,20 @@ impl Scanner {
         }
     }
 
-    /// The files `path` names: itself, or — when its file name holds `*`
-    /// or `?` — the matching entries of its directory, sorted. As in
-    /// OpenSSH, a matchless glob names nothing and a dot file only matches
-    /// a pattern that starts with a dot.
-    fn expand_glob(&mut self, path: &Path) -> Vec<PathBuf> {
+    /// The files `path`, written as `arg` in an `Include`, names: itself, or
+    /// — when its file name holds `*`, `?` or `[` — the matching entries of
+    /// its directory, sorted. As in OpenSSH, a matchless glob names nothing
+    /// and a dot file only matches a pattern that starts with a dot.
+    fn expand_glob(&mut self, arg: &str, path: &Path) -> Vec<PathBuf> {
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !file_name.contains(['*', '?']) {
+        if !file_name.contains(['*', '?', '[']) {
             return vec![path.to_path_buf()];
         }
         let dir = path.parent().unwrap_or(Path::new("."));
-        if dir.to_string_lossy().contains(['*', '?']) {
+        // Only a directory the line itself names can be a pattern: the folder
+        // a relative one starts in is a name, whatever it holds.
+        let named = Path::new(arg).parent().unwrap_or(Path::new(""));
+        if is_glob(&named.to_string_lossy()) {
             self.report.warn(format!(
                 "Include {}: wildcards in directory names are not supported, skipped",
                 path.display()
@@ -303,10 +307,9 @@ impl Scanner {
         let mut matches: Vec<PathBuf> = entries
             .filter_map(Result::ok)
             .filter(|e| {
-                e.file_name().to_str().is_some_and(|n| {
-                    let dot_matches = !n.starts_with('.') || file_name.starts_with('.');
-                    dot_matches && wildcard_match(file_name, n)
-                })
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| file_name_matches(file_name, n))
             })
             .map(|e| e.path())
             .collect();
@@ -380,10 +383,24 @@ impl Scanner {
             ));
         }
         let mut values = Values::default();
+        // ssh tries every `IdentityFile` that applies, and a session keeps
+        // one: the host's own, if a block that names it has one.
+        let mut own_identity_file = None;
         for (block, line) in &self.options {
             if applies[*block] {
                 values.fill(line);
+                if own_identity_file.is_none()
+                    && self.blocks[*block].patterns.iter().any(|p| p == name)
+                {
+                    own_identity_file.clone_from(&line.identity_file);
+                }
             }
+        }
+
+        if let Some(user) = values.user.as_deref().filter(|user| unexpanded(user)) {
+            self.report.warn(format!(
+                "{name}: User \"{user}\" holds a token or variable, kept as written"
+            ));
         }
 
         // As ssh does, an alias is its own host and logs in as the local
@@ -409,7 +426,7 @@ impl Scanner {
             host,
             username,
             port: values.port,
-            key_path: values.identity_file,
+            key_path: own_identity_file.or(values.identity_file),
             auth_method: (values.identities_only == Some(true)).then_some(AuthMethod::Key),
             ..SessionConfig::default()
         };
@@ -489,7 +506,8 @@ fn logical_lines(text: &str) -> Vec<String> {
     let mut pending = String::new();
     for raw in text.lines() {
         pending.push_str(raw.trim_end());
-        if pending.ends_with('\\') && !split_args(&pending).1 {
+        let backslashes = pending.len() - pending.trim_end_matches('\\').len();
+        if backslashes % 2 == 1 && !split_args(&pending).1 {
             pending.pop();
             pending.push(' ');
         } else {
@@ -520,14 +538,25 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
 
 /// Whitespace-separated arguments, and whether a comment ends them. `"…"`
 /// or `'…'` quote spaces; a `#` outside quotes that starts a word starts a
-/// comment.
+/// comment. As in ssh, a backslash escapes a quote, a backslash and, outside
+/// quotes, a space; before anything else it stands for itself.
 fn split_args(text: &str) -> (Vec<String>, bool) {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut in_arg = false;
     let mut comment = false;
     let mut quote: Option<char> = None;
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let escaped =
+            |next: &char| matches!(next, '"' | '\'' | '\\') || (*next == ' ' && quote.is_none());
+        if c == '\\'
+            && let Some(next) = chars.next_if(escaped)
+        {
+            current.push(next);
+            in_arg = true;
+            continue;
+        }
         match quote {
             Some(q) if c == q => quote = None,
             Some(_) => current.push(c),
@@ -602,10 +631,10 @@ fn expand_host_name(value: &str, alias: &str) -> Option<String> {
     Some(host)
 }
 
-/// Whether an `IdentityFile` path holds an OpenSSH `%` token or `${…}`
-/// variable: neither is expanded, so the file cannot be loaded.
-fn unexpanded(path: &str) -> bool {
-    path.contains('%') || path.contains("${")
+/// Whether a value holds an OpenSSH `%` token or `${…}` variable: neither is
+/// expanded, so an `IdentityFile` cannot be loaded and a `User` is no name.
+fn unexpanded(value: &str) -> bool {
+    value.contains('%') || value.contains("${")
 }
 
 /// Whether ssh applies a `Host` line with these patterns to `name`: one of
@@ -637,12 +666,12 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
     let (mut pi, mut ni) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        if pi < p.len() && p[pi] == '*' {
             star = Some((pi, ni));
             pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
         } else if let Some((sp, sn)) = star {
             pi = sp + 1;
             ni = sn + 1;
@@ -652,6 +681,27 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
         }
     }
     p[pi..].iter().all(|&c| c == '*')
+}
+
+/// Whether glob(7) reads `path` as a pattern rather than as a name.
+fn is_glob(path: &str) -> bool {
+    let set = path
+        .split_once('[')
+        .is_some_and(|(_, rest)| rest.contains(']'));
+    set || path.contains(['*', '?'])
+}
+
+/// Whether the file `name` matches `pattern` as for ssh's `Include`, which is
+/// glob(7): `*`, `?` and `[…]`, a leading dot only matching a dot.
+fn file_name_matches(pattern: &str, name: &str) -> bool {
+    // To glibc `[^` starts a set of all other characters; ssh's glob takes
+    // `^` for itself.
+    let pattern = pattern.replace("[^", "[\\^");
+    let (Ok(pattern), Ok(name)) = (CString::new(pattern), CString::new(name)) else {
+        return false;
+    };
+    // SAFETY: both are NUL-terminated strings that outlive the call.
+    unsafe { libc::fnmatch(pattern.as_ptr(), name.as_ptr(), libc::FNM_PERIOD) == 0 }
 }
 
 #[cfg(test)]
@@ -745,6 +795,8 @@ mod tests {
             ("h?st", "hst", false),
             ("a*b*c", "aXXbYYc", true),
             ("a*b*c", "aXXbYY", false),
+            ("*", "*s", true),
+            ("*.conf", "*s.conf", true),
         ];
         for (pattern, name, want) in cases {
             assert_eq!(wildcard_match(pattern, name), want, "{pattern} vs {name}");

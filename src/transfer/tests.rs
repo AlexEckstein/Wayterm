@@ -575,6 +575,171 @@ fn ssh_config_include_glob_skips_dot_files() {
     }
 }
 
+/// A backslash escapes a quote, another backslash and, outside quotes, a
+/// space, as ssh reads them; before anything else it stays.
+#[test]
+fn ssh_config_backslash_escapes() {
+    let text = r#"
+Host space
+  IdentityFile /k/my\ key
+Host quoted-space
+  IdentityFile "/k/q\ x"
+Host quotes
+  IdentityFile /k/a\"b\'c
+Host doubled
+  IdentityFile /k/a\\\\b
+Host single
+  User CORP\alice
+Host trailing
+  User odd\\
+  Port 2200
+"#;
+    let (_, sessions, _) = ssh(text, None);
+    let key = |name| find(&sessions, name).key_path.as_deref();
+    assert_eq!(key("space"), Some("/k/my key"));
+    assert_eq!(key("quoted-space"), Some(r"/k/q\ x"));
+    assert_eq!(key("quotes"), Some(r#"/k/a"b'c"#));
+    assert_eq!(key("doubled"), Some(r"/k/a\\b"));
+    let user = |name| find(&sessions, name).username.as_deref();
+    assert_eq!(user("single"), Some(r"CORP\alice"));
+    assert_eq!(user("trailing"), Some(r"odd\"));
+    assert_eq!(find(&sessions, "trailing").port, Some(2200));
+}
+
+/// In the file name of an `Include`, `[…]` is a set as in glob(7), with
+/// ranges and `!`; as for ssh, `^` in one stands for itself.
+#[test]
+fn ssh_config_include_glob_sets() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    fs::create_dir(base.join("conf.d")).unwrap();
+    for (file, host) in [
+        ("1a", "one"),
+        ("9b", "nine"),
+        ("ab", "a"),
+        ("bb", "b"),
+        ("cb", "c"),
+        ("^b", "caret"),
+        ("[x", "bracket"),
+        (".ab", "hidden"),
+    ] {
+        fs::write(base.join("conf.d").join(file), format!("Host {host}\n")).unwrap();
+    }
+    let cases: [(&str, &[&str]); 8] = [
+        ("[0-9]*", &["one", "nine"]),
+        ("[ab]b", &["a", "b"]),
+        ("[a-b]b", &["a", "b"]),
+        ("[!a]b", &["nine", "b", "c", "caret"]),
+        ("[^a]b", &["caret", "a"]),
+        ("[[]x", &["bracket"]),
+        ("[x", &["bracket"]),
+        ("[.]ab", &[]),
+    ];
+    for (pattern, hosts) in cases {
+        let (_, sessions, _) = ssh(&format!("Include conf.d/{pattern}\n"), Some(base));
+        let mut names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        let mut hosts = hosts.to_vec();
+        names.sort_unstable();
+        hosts.sort_unstable();
+        assert_eq!(names, hosts, "{pattern}");
+    }
+}
+
+/// ssh refuses port 0, so it is no port to import.
+#[test]
+fn ssh_config_port_zero_is_not_a_port() {
+    let (_, sessions, report) = ssh("Host zero\n  Port 0\n", None);
+    assert_eq!(find(&sessions, "zero").port, None);
+    assert!(
+        has_warning(&report, "zero: Port \"0\" is not a port number"),
+        "{:?}",
+        report.warnings
+    );
+}
+
+/// ssh expands `%` tokens and `${…}` variables in a `User`; an import keeps
+/// them as written and says so.
+#[test]
+fn ssh_config_user_with_a_token_is_warned_about() {
+    let text = "\
+Host token
+  User %u
+Host variable
+  User ${USER}
+Host *.lab
+  User %r
+Host plain
+  User ada
+";
+    let (_, sessions, report) = ssh(text, None);
+    let warned: Vec<_> = report.of_kind(WarningKind::Other).collect();
+    assert_eq!(warned.len(), 3, "{warned:?}");
+    for (name, user) in [("token", "%u"), ("variable", "${USER}"), ("*.lab", "%r")] {
+        assert_eq!(find(&sessions, name).username.as_deref(), Some(user));
+        let warning = format!("{name}: User \"{user}\" holds a token or variable");
+        assert!(has_warning(&report, &warning), "{warned:?}");
+    }
+}
+
+/// ssh tries every `IdentityFile` that applies; an import keeps one, and a
+/// host's own comes before a wildcard's, wherever they are in the file.
+#[test]
+fn ssh_config_a_hosts_own_identity_file_wins() {
+    let text = "\
+Host *
+  IdentityFile /keys/any
+Host web
+  IdentityFile /keys/web
+  IdentityFile /keys/web-second
+Host db mail
+  User x
+Host db
+  IdentityFile /keys/db
+";
+    let (_, sessions, _) = ssh(text, None);
+    let key = |name| find(&sessions, name).key_path.as_deref();
+    assert_eq!(key("web"), Some("/keys/web"));
+    assert_eq!(key("db"), Some("/keys/db"));
+    assert_eq!(key("mail"), Some("/keys/any"), "it has no key of its own");
+}
+
+/// A `*` in an `Include` is a wildcard also where the file's name holds one.
+#[test]
+fn ssh_config_include_glob_takes_a_file_named_with_a_star() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    fs::create_dir(base.join("conf.d")).unwrap();
+    fs::write(base.join("conf.d/*s.conf"), "Host star\n").unwrap();
+    fs::write(base.join("conf.d/a.conf"), "Host plain\n").unwrap();
+    for pattern in ["*", "*.conf"] {
+        let (_, sessions, _) = ssh(&format!("Include conf.d/{pattern}\n"), Some(base));
+        let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["star", "plain"], "{pattern}");
+    }
+}
+
+/// Only a directory an `Include` names itself can be a pattern: the folder
+/// of the chosen file is a name, whatever it holds.
+#[test]
+fn ssh_config_include_glob_below_a_folder_with_brackets() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("backup[1]");
+    fs::create_dir_all(base.join("conf.d")).unwrap();
+    fs::write(base.join("conf.d/web"), "Host web\n").unwrap();
+
+    let (_, sessions, report) = ssh("Include conf.d/*\n", Some(&base));
+    assert_eq!(sessions.len(), 1, "{:?}", report.warnings);
+    assert_eq!(sessions[0].name, "web");
+
+    let (_, sessions, report) = ssh("Include conf.[d]/*\n", Some(&base));
+    assert!(sessions.is_empty());
+    assert!(
+        has_warning(&report, "wildcards in directory names are not supported"),
+        "{:?}",
+        report.warnings
+    );
+}
+
 #[test]
 fn ssh_config_include_inside_host_applies_to_that_host() {
     let dir = tempfile::tempdir().unwrap();
