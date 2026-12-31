@@ -18,6 +18,7 @@ use super::terminal::{
 use super::terminal_tab::TerminalTab;
 use super::*;
 use crate::hotkeys::engine::focus_within;
+use crate::macros::{Macro, MacroStep};
 use crate::sftp::SftpClient;
 use crate::store::model::{AuthMethod, HostKeyPolicy};
 use crate::terminal::color_scheme::{Brightness, DARK, LIGHT, Rgb};
@@ -27,6 +28,7 @@ use crate::transport::reconnect::{ConnectFn, ConnectFuture};
 use crate::transport::supervisor::ConnectionSupervisor;
 use crate::transport::types::TransportEvent;
 use crate::ui::main_window::SUPERVISOR_KEY;
+use crate::ui::panels::macros_panel::MacrosPanel;
 use crate::ui::translucency::gtk_tests::pixel_at;
 use vte4::prelude::*;
 
@@ -732,6 +734,70 @@ pub(in crate::ui) fn a_user_connect_ends_the_reconnect_run() {
     resilience::teardown_tab(tab_id);
 }
 
+/// A connect the user starts ends the tab's reconnect run. When that connect
+/// fails, or is cancelled, closing the tab asks nothing.
+pub(in crate::ui) fn a_failed_or_cancelled_retry_leaves_nothing_to_warn_about() {
+    resilience::install_settings(true, true);
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    // One server turns the sign-in down, the other never answers.
+    let (refusing, _) = runtime.block_on(refusing_server());
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let silent_port = silent.local_addr().expect("its address").port();
+    let notebook = gtk4::Notebook::new();
+    let window = gtk4::ApplicationWindow::builder().build();
+    window.set_child(Some(&notebook));
+    set_data(
+        &window,
+        SUPERVISOR_KEY,
+        Arc::new(ConnectionSupervisor::<SshConnection>::new()),
+    );
+    // A tab whose run waits for its next attempt, the last one having
+    // failed.
+    let between_attempts = |port| {
+        let session = Rc::new(SessionConfig {
+            id: 1,
+            name: "db".into(),
+            session_type: SessionType::SSH,
+            host: Some("127.0.0.1".into()),
+            port: Some(port),
+            username: Some("ops".into()),
+            auth_method: Some(AuthMethod::None),
+            host_key_policy: Some(HostKeyPolicy::Off),
+            ..Default::default()
+        });
+        let page = page_content(&session);
+        notebook.append_page(&page, None::<&gtk4::Widget>);
+        let tab_id = state(&page).tab_id.get();
+        let never: ConnectFn = Arc::new(|| Box::pin(std::future::pending()) as ConnectFuture);
+        resilience::register_connected_tab(tab_id, never);
+        assert!(resilience::activate_reconnect(Some(tab_id), None, None).started());
+        resilience::set_tab_state(tab_id, TransportState::Reconnecting { attempt: 1 });
+        (page, tab_id, session)
+    };
+
+    let (page, tab_id, session) = between_attempts(refusing);
+    // As Retry does.
+    start_connect(&notebook, &page, &session);
+    wait_failed(&page);
+    assert!(
+        !resilience::should_show_close_warning(tab_id, None),
+        "after a failed Retry"
+    );
+    resilience::teardown_tab(tab_id);
+
+    let (page, tab_id, session) = between_attempts(silent_port);
+    start_connect(&notebook, &page, &session);
+    press(&page, "Cancel");
+    assert_eq!(page_state(&page), Some(TransportState::Disconnected));
+    assert!(
+        !resilience::should_show_close_warning(tab_id, None),
+        "after a cancelled Retry"
+    );
+    resilience::teardown_tab(tab_id);
+    window.destroy();
+}
+
 /// A server on loopback that turns every sign-in down, counting the
 /// connections it takes.
 async fn refusing_server() -> (u16, Arc<AtomicUsize>) {
@@ -818,6 +884,65 @@ pub(in crate::ui) fn a_refused_redial_reaches_its_run_as_a_refusal() {
         matches!(verdict, Err(TransportError::AuthFailed(_))),
         "the run was told {verdict:?}"
     );
+    window.destroy();
+}
+
+/// While a reconnect run's attempt is under way the tab reads as
+/// reconnecting; a connect the user starts reads as connecting.
+pub(in crate::ui) fn a_reconnect_attempt_reads_as_reconnecting() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    // Its connections are never answered, so a dial stays under way.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let port = silent.local_addr().expect("its address").port();
+    let notebook = gtk4::Notebook::new();
+    let window = gtk4::ApplicationWindow::builder().build();
+    window.set_child(Some(&notebook));
+    set_data(
+        &window,
+        SUPERVISOR_KEY,
+        Arc::new(ConnectionSupervisor::<SshConnection>::new()),
+    );
+    let session = Rc::new(SessionConfig {
+        id: 1,
+        name: "db".into(),
+        session_type: SessionType::SSH,
+        host: Some("127.0.0.1".into()),
+        port: Some(port),
+        username: Some("ops".into()),
+        auth_method: Some(AuthMethod::None),
+        host_key_policy: Some(HostKeyPolicy::Off),
+        ..Default::default()
+    });
+    let page = page_content(&session);
+    notebook.append_page(&page, None::<&gtk4::Widget>);
+    let events = page_events(&notebook, &page, &session, "127.0.0.1".into(), port);
+    let announce = |state| {
+        let event = TransportEvent::StateChanged(state);
+        events.send(event).expect("the tab's drain");
+        settle();
+    };
+
+    // What a run does for an attempt: announce it, then redial.
+    let second = TransportState::Reconnecting { attempt: 2 };
+    announce(second.clone());
+    let (reply, _verdict) = oneshot::channel();
+    let next = current_gen(&page).wrapping_add(1);
+    state(&page).redial.replace(Some((next, reply)));
+    start_connect(&notebook, &page, &session);
+    assert_eq!(page_state(&page), Some(second.clone()), "while it dials");
+    // A local shell's and a serial line's transports announce this
+    // themselves.
+    announce(TransportState::Connecting);
+    assert_eq!(page_state(&page), Some(second), "as a transport connects");
+
+    start_connect(&notebook, &page, &session);
+    assert_eq!(
+        page_state(&page),
+        Some(TransportState::Connecting),
+        "the user's own connect"
+    );
+    close_tab(&notebook, &page);
     window.destroy();
 }
 
@@ -1079,6 +1204,33 @@ pub(in crate::ui) fn a_reconnect_run_connects_the_session_as_saved_now() {
     tab.close();
 }
 
+/// A recording goes on through a reconnect: what is typed into the tab's new
+/// terminal is part of it too.
+pub(in crate::ui) fn a_recording_follows_its_tab_across_a_reconnect() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    let tab = ShellTab::open();
+    let panel = MacrosPanel::new(tab.store.clone(), &tab.notebook);
+    let terminal = || SessionTab::active_terminal(&tab.notebook).expect("a terminal");
+
+    assert!(panel.start_recording(), "a connected tab");
+    terminal().send_input(b"a");
+    settle();
+    let old = terminal().widget();
+    // As `r` and Retry do.
+    start_connect(&tab.notebook, &tab.page, &Rc::new(tab.session.clone()));
+    run_until("the new terminal never came", || {
+        SessionTab::active_terminal(&tab.notebook).is_some_and(|new| new.widget() != old)
+    });
+    terminal().send_input(b"b");
+    settle();
+
+    let steps = panel.stop_recording().expect("was recording");
+    let keys: Vec<u8> = steps.iter().flat_map(|step| step.keys.clone()).collect();
+    assert_eq!(keys.escape_ascii().to_string(), "ab");
+    tab.close();
+}
+
 /// The reconnect question names where an attempt goes: the session as it
 /// is saved when the question is asked.
 pub(in crate::ui) fn the_reconnect_question_names_the_saved_session() {
@@ -1193,6 +1345,50 @@ pub(in crate::ui) fn a_status_view_leaves_no_terminal_to_act_on() {
     wire();
     views::show_disconnected(&ssh.page, "box", 22);
     assert_eq!(in_reach(), (false, false), "under the disconnected view");
+}
+
+/// A tab whose connection has ended keeps its scrollback on screen, and what
+/// is typed there goes nowhere: Record and Play explain instead of acting.
+pub(in crate::ui) fn record_and_play_need_a_live_connection() {
+    let ssh = connected_ssh_page();
+    let handle = create_terminal();
+    let backend = handle.backend.clone();
+    let (_pump_end, tap) = InputTap::wrap(handle, &glib::MainContext::default());
+    set_terminal_area(&ssh.page, &backend.widget());
+    SessionTab::set_terminal_for_page(&ssh.page, backend, tap);
+    let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+    let slow = MacroStep {
+        delay_ms: 60_000,
+        keys: b"uptime\r".to_vec(),
+    };
+    let id = store
+        .insert_macro(&Macro {
+            id: 0,
+            name: "uptime".into(),
+            steps: vec![slow],
+        })
+        .expect("insert");
+    let panel = MacrosPanel::new(store, &ssh.notebook);
+    panel.refresh(Some(id));
+    assert!(panel.start_recording(), "a connected tab");
+    panel.stop_recording();
+
+    show_session_ended(&ssh.notebook, &ssh.page);
+    settle();
+    assert!(
+        SessionTab::active_terminal(&ssh.notebook).is_some(),
+        "the scrollback stays in reach"
+    );
+    panel.toggle_play();
+    let playing = texts(panel.widget()).contains("Playing");
+    let recording = panel.start_recording();
+    assert_eq!(
+        (playing, recording),
+        (false, false),
+        "(playing, recording) after the shell exited"
+    );
+    let shown = texts(panel.widget());
+    assert!(shown.contains("Open a connected terminal tab"), "{shown}");
 }
 
 /// A notice's buttons stand side by side where there is room and below each

@@ -16,8 +16,13 @@ pub const OPEN_TABS_SETTING_KEY: &str = "open_tabs";
 pub struct TabState {
     /// `None` for a tab without a saved session (it restores unconnected).
     pub session_id: Option<i64>,
-    /// As shown, so the tab reads the same even if the row was renamed.
+    /// As shown.
     pub label: String,
+    /// The user gave the tab this name with Rename Tab. A session's tab
+    /// restores under it; without this it takes its session's name as it is
+    /// by then. Written only when set.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub renamed: bool,
     /// Unix millis; restored tabs keep their age.
     pub created_at: i64,
     /// Notebook position among saved tabs, dense from 0.
@@ -29,6 +34,7 @@ impl TabState {
         Self {
             session_id: Some(session_id),
             label: label.into(),
+            renamed: false,
             created_at,
             order,
         }
@@ -38,6 +44,7 @@ impl TabState {
         Self {
             session_id: None,
             label: label.into(),
+            renamed: false,
             created_at,
             order,
         }
@@ -83,6 +90,7 @@ pub fn renumber(tabs: &mut [TabState]) {
 pub struct PageInfo {
     pub session_id: Option<i64>,
     pub label: String,
+    pub renamed: bool,
     pub created_at: i64,
 }
 
@@ -93,11 +101,12 @@ pub fn states_from_pages(pages: &[PageInfo], home_index: Option<usize>) -> Vec<T
         .iter()
         .enumerate()
         .filter(|(index, _)| Some(*index) != home_index)
-        .map(|(_, page)| match page.session_id {
-            Some(session_id) => {
-                TabState::session(session_id, page.label.clone(), page.created_at, 0)
-            }
-            None => TabState::detached(page.label.clone(), page.created_at, 0),
+        .map(|(_, page)| TabState {
+            session_id: page.session_id,
+            label: page.label.clone(),
+            renamed: page.renamed,
+            created_at: page.created_at,
+            order: 0,
         })
         .collect();
     renumber(&mut tabs);

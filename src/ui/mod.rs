@@ -130,6 +130,7 @@ mod gtk_tests {
         super::panels::side_dock::gtk_tests::icon_tabs_switch_the_panel();
         super::panels::side_dock::gtk_tests::the_panel_is_as_wide_as_its_page();
         super::panels::side_dock::gtk_tests::sftp_panel_follows_the_current_tab();
+        super::panels::side_dock::gtk_tests::hiding_the_panel_focuses_the_current_tab();
         super::dialogs::host_picker::gtk_tests::picker_opens_the_selected_host();
         super::panels::macro_editor::gtk_tests::editor_rows_follow_the_draft();
         super::panels::macro_editor::gtk_tests::pauses_ignore_the_wheel();
@@ -175,15 +176,19 @@ mod gtk_tests {
         super::tabs::gtk_tests::a_lost_connection_ends_it_without_auto_reconnect();
         super::tabs::gtk_tests::a_dropped_connection_asks_before_reconnecting();
         super::tabs::gtk_tests::a_user_connect_ends_the_reconnect_run();
+        super::tabs::gtk_tests::a_failed_or_cancelled_retry_leaves_nothing_to_warn_about();
         super::tabs::gtk_tests::a_refused_redial_reaches_its_run_as_a_refusal();
+        super::tabs::gtk_tests::a_reconnect_attempt_reads_as_reconnecting();
         super::tabs::gtk_tests::retry_dials_the_session_as_saved_now();
         super::tabs::gtk_tests::a_reconnect_leaves_tmux_to_one_tab();
         super::tabs::gtk_tests::a_changed_session_type_is_not_connected();
         super::tabs::gtk_tests::a_reconnect_run_connects_the_session_as_saved_now();
         super::tabs::gtk_tests::the_reconnect_question_names_the_saved_session();
+        super::tabs::gtk_tests::a_recording_follows_its_tab_across_a_reconnect();
         super::tabs::gtk_tests::a_superseded_attempt_is_cancelled();
         super::tabs::gtk_tests::a_failed_transport_ends_the_connection();
         super::tabs::gtk_tests::a_status_view_leaves_no_terminal_to_act_on();
+        super::tabs::gtk_tests::record_and_play_need_a_live_connection();
         super::tabs::gtk_tests::a_narrow_notice_stacks_its_buttons();
         super::tabs::gtk_tests::closing_a_tab_ends_its_forwards_and_sftp();
         super::tabs::gtk_tests::a_local_shell_tab_connects_and_closes();
@@ -219,6 +224,7 @@ mod gtk_tests {
         super::tabs::duplicate::gtk_tests::a_new_tab_takes_tmux_when_no_tab_holds_it();
         super::tabs::restore::gtk_tests::a_restored_tab_keeps_its_name();
         super::tabs::restore::gtk_tests::a_tab_outlasts_an_unreadable_session_row();
+        super::tabs::restore::gtk_tests::only_a_given_name_outlives_a_restart();
         super::main_window::gtk_tests::items_reach_the_bar_before_any_switch();
         super::main_window::gtk_tests::the_unencrypted_mark_follows_the_tab();
         super::main_window::gtk_tests::every_shortcut_has_an_action();

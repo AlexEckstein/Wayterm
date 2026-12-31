@@ -277,7 +277,9 @@ impl PanelInner {
     }
 
     fn start_recording(&self) -> bool {
-        let Some(tap) = SessionTab::active_input_tap(&self.notebook) else {
+        let Some(tap) = SessionTab::active_input_tap(&self.notebook)
+            .filter(|_| SessionTab::has_live_terminal(&self.notebook))
+        else {
             self.set_status(NEEDS_TERMINAL);
             return false;
         };
@@ -322,7 +324,9 @@ impl PanelInner {
         let Some(m) = self.selected() else {
             return;
         };
-        let Some(terminal) = SessionTab::active_terminal(&self.notebook) else {
+        let Some(terminal) = SessionTab::active_terminal(&self.notebook)
+            .filter(|_| SessionTab::has_live_terminal(&self.notebook))
+        else {
             self.set_status(NEEDS_TERMINAL);
             return;
         };
@@ -628,7 +632,7 @@ pub(in crate::ui) mod gtk_tests {
         let terminal = create_terminal();
         let backend: Arc<dyn TerminalBackend> = terminal.backend.clone();
         let (mut pump_end, tap) = InputTap::wrap(terminal, &glib::MainContext::default());
-        SessionTab::set_terminal_for_page(page.upcast_ref(), backend.clone(), tap);
+        SessionTab::set_live_terminal_for_page(page.upcast_ref(), backend.clone(), tap);
         let panel = MacrosPanel::new(store.clone(), &notebook);
         let window = gtk4::Window::new();
         window.set_child(Some(panel.widget()));
@@ -720,7 +724,7 @@ pub(in crate::ui) mod gtk_tests {
         let page = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         page.append(&shown);
         notebook.append_page(&page, None::<&gtk4::Widget>);
-        SessionTab::set_terminal_for_page(page.upcast_ref(), backend, tap);
+        SessionTab::set_live_terminal_for_page(page.upcast_ref(), backend, tap);
         let panel = MacrosPanel::new(store, &notebook);
         let both = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         both.append(panel.widget());
@@ -841,7 +845,7 @@ pub(in crate::ui) mod gtk_tests {
         let terminal = create_terminal();
         let backend: Arc<dyn TerminalBackend> = terminal.backend.clone();
         let (mut pump_end, tap) = InputTap::wrap(terminal, &glib::MainContext::default());
-        SessionTab::set_terminal_for_page(page.upcast_ref(), backend.clone(), tap);
+        SessionTab::set_live_terminal_for_page(page.upcast_ref(), backend.clone(), tap);
         let panel = MacrosPanel::new(store.clone(), &notebook);
 
         assert!(panel.start_recording());

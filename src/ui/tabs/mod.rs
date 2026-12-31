@@ -309,6 +309,14 @@ impl SessionTab {
         Some(bridge)
     }
 
+    /// Give the current tab the keyboard, as moving to it does: its terminal,
+    /// or a VNC tab's desktop.
+    pub(in crate::ui) fn focus_current(notebook: &gtk4::Notebook) {
+        if let Some(page) = current_page(notebook) {
+            terminal::focus_terminal(notebook, &page);
+        }
+    }
+
     /// The current tab's terminal, once connected (the terminal actions'
     /// target).
     pub fn active_terminal(notebook: &gtk4::Notebook) -> Option<Arc<dyn TerminalBackend>> {
@@ -321,10 +329,20 @@ impl SessionTab {
     /// The current tab's input tap, once connected (the macro recorder's
     /// target, doc 12).
     pub fn active_input_tap(notebook: &gtk4::Notebook) -> Option<InputTap> {
-        terminal::existing_terminal_state(&current_page(notebook)?)?
-            .input_tap
-            .borrow()
-            .clone()
+        let state = terminal::existing_terminal_state(&current_page(notebook)?)?;
+        // The tap outlasts the page's terminals: without one, none is typed
+        // into.
+        state.terminal.borrow().as_ref()?;
+        Some(state.input_tap.borrow().clone())
+    }
+
+    /// Whether the current tab's terminal is connected. One whose connection
+    /// has ended stays on screen for its scrollback, and what is typed into
+    /// it goes nowhere.
+    pub fn has_live_terminal(notebook: &gtk4::Notebook) -> bool {
+        current_page(notebook)
+            .and_then(|page| terminal::existing_terminal_state(&page))
+            .is_some_and(|state| state.terminal_tab.borrow().is_some())
     }
 
     /// `page`'s connected terminal and its session, if it has a terminal
@@ -348,7 +366,22 @@ impl SessionTab {
     ) {
         let state = terminal::terminal_state(page);
         state.terminal.replace(Some(backend));
-        state.input_tap.replace(Some(tap));
+        state.input_tap.replace(tap);
+    }
+
+    /// [`Self::set_terminal_for_page`] on a check's page, wired as a
+    /// connected tab is, with no transport behind it.
+    #[cfg(test)]
+    pub(in crate::ui) fn set_live_terminal_for_page(
+        page: &gtk4::Widget,
+        backend: Arc<dyn TerminalBackend>,
+        tap: InputTap,
+    ) {
+        let (wiring, _) = terminal_tab::TerminalTab::idle();
+        terminal::terminal_state(page)
+            .terminal_tab
+            .replace(Some(wiring));
+        Self::set_terminal_for_page(page, backend, tap);
     }
 }
 
@@ -521,10 +554,28 @@ fn close_tab(notebook: &gtk4::Notebook, page: &gtk4::Widget) {
     }
 }
 
-/// Record `state` on the page and show it if the page is current.
+/// Record `state` on the page and show it if the page is current. A page
+/// reading `Reconnecting` goes on doing so through the steps of its run's
+/// attempt.
 // used by ui::tabs::vnc and ui::tabs::rdp
 pub(crate) fn publish_status(page: &gtk4::Widget, state: TransportState, host: &str, port: u16) {
-    let cell = &self::state(page).status;
+    let page_state = self::state(page);
+    let cell = &page_state.status;
+    let connecting = matches!(
+        state,
+        TransportState::Connecting
+            | TransportState::VerifyingHostKey
+            | TransportState::Authenticating
+    );
+    // A redial waiting for its verdict makes the attempt under way a run's.
+    let state = match &cell.borrow().state {
+        run @ TransportState::Reconnecting { .. }
+            if connecting && page_state.redial.borrow().is_some() =>
+        {
+            run.clone()
+        }
+        _ => state,
+    };
     let since = (state == TransportState::Connected).then(|| {
         let last = cell.borrow();
         match (&last.state, &last.since) {

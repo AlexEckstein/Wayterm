@@ -467,9 +467,9 @@ fn install_view_actions(
         Box::new(move || {
             if for_toggle.toggle_sessions() {
                 for_focus.focus();
-            } else if let Some(terminal) = SessionTab::active_terminal(&notebook_for_toggle) {
+            } else {
                 // The hidden panel took focus with it.
-                terminal.widget().grab_focus();
+                SessionTab::focus_current(&notebook_for_toggle);
             }
         }),
     );

@@ -172,16 +172,7 @@ impl TabPersistence {
             id => (id, self.store.get_session(id)),
         });
         let content = match config {
-            Some((_, Ok(config))) => {
-                let content = SessionTab::restore(&self.notebook, &config, &self.store);
-                // The saved name may be one the user gave the tab.
-                if !tab.label.trim().is_empty()
-                    && let Some(tab_label) = self.notebook.tab_label(&content)
-                {
-                    label::set_name(&tab_label, &tab.label);
-                }
-                content
-            }
+            Some((_, Ok(config))) => SessionTab::restore(&self.notebook, &config, &self.store),
             Some((id, Err(err))) => {
                 tracing::warn!(
                     session = id,
@@ -198,6 +189,12 @@ impl TabPersistence {
             }
             None => self.open_detached(&tab.label),
         };
+        if tab.renamed
+            && !tab.label.trim().is_empty()
+            && let Some(tab_label) = self.notebook.tab_label(&content)
+        {
+            label::give_name(&tab_label, &tab.label);
+        }
         set_data(&content, TAB_CREATED_AT_KEY, tab.created_at);
     }
 
@@ -219,19 +216,22 @@ impl TabPersistence {
         let content = self.notebook.nth_page(Some(page_num))?;
         let session_id =
             session_id_of(&content).or_else(|| data::<i64>(&content, UNREAD_SESSION_KEY));
+        let tab_label = self.notebook.tab_label(&content);
+        let shown = tab_label
+            .as_ref()
+            .and_then(|tab_label| labels_in(tab_label).into_iter().next())
+            .map(|label| label.text().to_string())
+            .filter(|text| !text.trim().is_empty());
+        let renamed = shown.is_some() && tab_label.as_ref().is_some_and(label::has_given_name);
         // An empty label would restore as a blank tab: fall back to the
         // session's stored name.
-        let label = self
-            .notebook
-            .tab_label(&content)
-            .and_then(|tab_label| labels_in(&tab_label).into_iter().next())
-            .map(|label| label.text().to_string())
-            .filter(|text| !text.trim().is_empty())
+        let label = shown
             .or_else(|| Some(self.store.get_session(session_id?).ok()?.name))
             .unwrap_or_default();
         Some(PageInfo {
             session_id,
             label,
+            renamed,
             created_at: data::<i64>(&content, TAB_CREATED_AT_KEY).unwrap_or_else(state::now_ms),
         })
     }
@@ -292,11 +292,15 @@ pub(in crate::ui) mod gtk_tests {
                 ..Default::default()
             })
             .unwrap();
+        let given = |id, name, order| TabState {
+            renamed: true,
+            ..TabState::session(id, name, 0, order)
+        };
         store
             .save_open_tabs(&[
-                TabState::session(LOCAL_SHELL_ID, "build box", 0, 0),
-                TabState::session(web, "web logs", 0, 1),
-                TabState::session(web, " ", 0, 2),
+                given(LOCAL_SHELL_ID, "build box", 0),
+                given(web, "web logs", 1),
+                given(web, " ", 2),
             ])
             .unwrap();
 
@@ -304,6 +308,72 @@ pub(in crate::ui) mod gtk_tests {
         assert_eq!(tabs.restore(), 3);
         // A blank label keeps the session's name, so no tab is nameless.
         assert_eq!(shown_names(&notebook), ["build box", "web logs", "web"]);
+        close_all(&notebook);
+    }
+
+    /// Rename Tab on `tab_label`: type `typed`, if anything, and press OK.
+    fn rename(tab_label: &gtk4::Widget, typed: Option<&'static str>) {
+        glib::idle_add_local_once(move || {
+            let prompt = gtk4::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|toplevel| toplevel.downcast::<gtk4::Window>().ok())
+                .find(|w| w.is_visible() && w.title().as_deref() == Some("Rename Tab"))
+                .expect("the prompt is up");
+            if let Some(typed) = typed {
+                let entry = prompt.child().and_then(|body| body.first_child());
+                let entry = entry.and_downcast::<gtk4::Entry>().expect("an entry");
+                entry.set_text(typed);
+            }
+            let ok = prompt.default_widget().and_downcast::<gtk4::Button>();
+            ok.expect("OK").emit_clicked();
+        });
+        label::prompt_rename(tab_label);
+    }
+
+    /// Only a name given with Rename Tab outlives a restart: every other tab
+    /// comes back under its session's name as it is by then.
+    pub(in crate::ui) fn only_a_given_name_outlives_a_restart() {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _entered = runtime.enter();
+        let data = tempfile::tempdir().expect("temp dir");
+        let path = data.path().join("wayterm.sqlite3");
+        let store = Rc::new(SessionStore::open(&path).expect("store"));
+        // No host, so nothing is dialled.
+        let mut session = SessionConfig {
+            name: "web".into(),
+            session_type: SessionType::VNC,
+            ..Default::default()
+        };
+        session.id = store.insert_session(&session).unwrap();
+
+        let (notebook, tabs) = notebook_with_home(&store);
+        let open = || {
+            let page = SessionTab::open(&notebook, &session, &store);
+            notebook.tab_label(&page).expect("a tab label")
+        };
+        rename(&open(), None);
+        rename(&open(), Some("logs"));
+        tabs.flush();
+        close_all(&notebook);
+
+        session.name = "shop".into();
+        store.update_session(&session).unwrap();
+        // A launch that cannot read the row keeps the given name too.
+        let raw = rusqlite::Connection::open(&path).expect("second connection");
+        let set_type = |kind: &str| {
+            raw.execute("UPDATE sessions SET type = ?1", [kind])
+                .unwrap();
+        };
+        set_type("\"Telnet\"");
+        let (notebook, tabs) = notebook_with_home(&store);
+        tabs.restore();
+        tabs.flush();
+        close_all(&notebook);
+
+        set_type("\"vnc\"");
+        let (notebook, tabs) = notebook_with_home(&store);
+        tabs.restore();
+        assert_eq!(shown_names(&notebook), ["shop", "logs"]);
         close_all(&notebook);
     }
 
