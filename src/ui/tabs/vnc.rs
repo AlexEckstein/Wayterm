@@ -163,16 +163,6 @@ pub fn effective_options(session: &SessionConfig) -> (bool, bool) {
     )
 }
 
-/// The page state an engine event implies, if any. A requested cancel is a
-/// clean disconnect; any other end is an error.
-pub fn state_for(event: &VncUiEvent) -> Option<TransportState> {
-    match event {
-        VncUiEvent::Ended(VncEnd::Cancelled) => Some(TransportState::Disconnected),
-        VncUiEvent::Ended(VncEnd::Failed(reason)) => Some(TransportState::Error(reason.clone())),
-        _ => None,
-    }
-}
-
 /// Copy `src` (row-major, `width` pixels per row) into a cairo `RGB24` buffer
 /// with row pitch `stride` bytes. Short buffers copy what fits.
 pub fn blit_rows(src: &[u32], width: usize, dst: &mut [u8], stride: usize) {
@@ -766,7 +756,7 @@ pub(in crate::ui) mod gtk_tests {
 
     use super::vnc_mock::{MockConfig, MockServer};
     use super::*;
-    use crate::hotkeys::engine::focus_within;
+    use crate::hotkeys::dispatch::focus_within;
     use crate::store::model::SessionType;
     use crate::ui::tabs::{SessionTab, page_content};
 

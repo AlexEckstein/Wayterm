@@ -176,8 +176,10 @@ Highlights:
   and shutdown
   (`src/sftp/local/tests.rs`).
 - **RDP:** the argv builder (order, toggles, never `/cert:ignore` or
-  `/p:`, no password), the certificate decisions and fingerprint parsing,
-  the version gate (`src/rdp/*/tests.rs`, `tests/rdp_tab_flow.rs`).
+  `/p:`, no password), the certificate pin a session is started with, that
+  a changed certificate is noticed, fingerprint parsing, the version gate
+  (`src/rdp/*/tests.rs`, `src/ui/tabs/rdp/tests.rs`,
+  `tests/rdp_tab_flow.rs`).
 - **Ghostty:** the engine suite
   (`src/terminal/ghostty/engine/tests/`) drives the FFI end to end and
   checks the C struct layouts; a `--no-default-features` run has none of

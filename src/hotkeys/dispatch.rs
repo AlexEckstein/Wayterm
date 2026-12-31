@@ -10,7 +10,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
 
-use crate::hotkeys::engine::{Binder, HotkeyEngine, focus_within};
+use crate::hotkeys::engine::{Binder, HotkeyEngine};
 use crate::hotkeys::registry::{Action, ActionContext, ActionRegistry};
 use crate::hotkeys::trigger::{parse_trigger, ui_key_to_accel};
 
@@ -78,6 +78,14 @@ impl fmt::Debug for ContextHost {
             .field("context", &self.context)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether the focus of `widget`'s window is `widget` or inside it.
+pub fn focus_within(widget: &impl IsA<gtk4::Widget>) -> bool {
+    widget
+        .root()
+        .and_then(|root| root.focus())
+        .is_some_and(|focus| focus == *widget.as_ref() || focus.is_ancestor(widget))
 }
 
 /// Whether the focus of `widget`'s window is somewhere that owns its

@@ -1298,13 +1298,12 @@ pub(in crate::ui) mod gtk_tests {
             pointer_inside: Cell::new(false),
         };
         maintainer.track(child);
-        let state = |m: &Maintainer| {
-            m.conn
-                .get_window_attributes(child)
-                .unwrap()
-                .reply()
-                .unwrap()
-                .map_state
+        // The map states of the container and of xfreerdp's window in it.
+        let states = |m: &Maintainer| {
+            [container, child].map(|window| {
+                let attributes = m.conn.get_window_attributes(window).unwrap();
+                attributes.reply().unwrap().map_state
+            })
         };
         let focus = |m: &Maintainer| m.conn.get_input_focus().unwrap().reply().unwrap().focus;
 
@@ -1320,11 +1319,11 @@ pub(in crate::ui) mod gtk_tests {
             (i32::from(geometry.width), i32::from(geometry.height)),
             (area.width(), area.height())
         );
-        assert_eq!(state(&maintainer), MapState::VIEWABLE);
+        assert_eq!(states(&maintainer), [MapState::VIEWABLE; 2]);
 
         // Hidden (another tab selected): the keyboard stays where it is —
         // checked while the child is still viewable, since X itself
-        // refuses focus to an unmapped window — and the child unmaps.
+        // refuses focus to an unmapped window — and both windows unmap.
         area.set_visible(false);
         pump();
         assert!(!area.is_mapped());
@@ -1332,17 +1331,17 @@ pub(in crate::ui) mod gtk_tests {
             .conn
             .set_input_focus(InputFocus::PARENT, host, x11rb::CURRENT_TIME)
             .unwrap();
-        assert_eq!(state(&maintainer), MapState::VIEWABLE);
+        assert_eq!(states(&maintainer), [MapState::VIEWABLE; 2]);
         maintainer.sync_focus(&area);
         assert_eq!(focus(&maintainer), host, "a hidden tab takes no keys");
         maintainer.sync(&area, area.is_mapped());
-        assert_eq!(state(&maintainer), MapState::UNMAPPED);
+        assert_eq!(states(&maintainer), [MapState::UNMAPPED; 2]);
 
         // Shown again: mapped, and the keyboard follows the desktop.
         area.set_visible(true);
         pump();
         maintainer.sync(&area, area.is_mapped());
-        assert_eq!(state(&maintainer), MapState::VIEWABLE);
+        assert_eq!(states(&maintainer), [MapState::VIEWABLE; 2]);
         area.grab_focus();
         maintainer.sync_focus(&area);
         assert_eq!(focus(&maintainer), child);

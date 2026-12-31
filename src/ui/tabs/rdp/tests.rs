@@ -1,6 +1,8 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::rdp::CERT_ARG_PREFIX;
 use crate::store::model::RdpOptions;
 use crate::transport::credentials::{CredentialSource, PromptSource};
 
@@ -147,29 +149,56 @@ where
     }
 }
 
-/// Dial a server never seen before, with stand-ins for everything outside
-/// (`saved`: the keyring has the password), and close the tab at `closed`.
-/// Returns whether the dial ended cancelled, what it started FreeRDP for, and
-/// how often it asked the user.
-fn dial_closed(closed: Closed, saved: bool) -> (bool, String, usize) {
+/// The certificate the stand-in for FreeRDP shows the probe.
+fn shown_certificate() -> String {
+    "a".repeat(64)
+}
+
+/// How a [`dial_stand_ins`] ended.
+#[derive(Debug, PartialEq)]
+enum End {
+    Cancelled,
+    Failed(String),
+    /// With a session, whose certificate the tab compares with this.
+    Started(String),
+}
+
+/// What a [`dial_stand_ins`] did.
+struct Dialed {
+    end: End,
+    /// Each run of the stand-in for FreeRDP: `probe` or `session`, and the
+    /// certificate option it was given.
+    runs: Vec<(String, String)>,
+    /// How often the user was asked.
+    asked: usize,
+}
+
+/// Dial [`session`]'s server with stand-ins for everything outside (`saved`:
+/// the keyring has the password; `trust` prepares the trust store), and close
+/// the tab at `closed`.
+fn dial_stand_ins(closed: Closed, saved: bool, trust: impl FnOnce(&Path)) -> Dialed {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().expect("a directory");
     let (ran, answer) = (dir.path().join("ran"), dir.path().join("answer"));
-    // The probe shows its certificate once `answer` exists.
+    let db = dir.path().join("sessions.db");
+    trust(&db);
+    // Only the probe gets an empty password. It shows its certificate once
+    // `answer` exists.
     let freerdp = dir.path().join("xfreerdp3");
     let script = format!(
         "#!/bin/sh\n\
-         read -r _\n\
-         case \"$*\" in\n\
-         *{PROBE_FINGERPRINT}*)\n\
-           echo probe >>'{ran}'\n\
+         read -r password\n\
+         for arg; do case $arg in /cert*) cert=\"$cert $arg\" ;; esac; done\n\
+         if [ -z \"$password\" ]; then\n\
+           echo \"probe$cert\" >>'{ran}'\n\
            while [ ! -e '{answer}' ]; do sleep 0.05; done\n\
-           echo 'Thumbprint: {fingerprint}' >&2 ;;\n\
-         *) echo session >>'{ran}' ;;\n\
-         esac\n",
+           echo 'Thumbprint: {fingerprint}' >&2\n\
+         else\n\
+           echo \"session$cert\" >>'{ran}'\n\
+         fi\n",
         ran = ran.display(),
         answer = answer.display(),
-        fingerprint = "a".repeat(64),
+        fingerprint = shown_certificate(),
     );
     std::fs::write(&freerdp, script).expect("the fake FreeRDP");
     std::fs::set_permissions(&freerdp, std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -200,7 +229,7 @@ fn dial_closed(closed: Closed, saved: bool) -> (bool, String, usize) {
     let (at_certificate, shown) = (close_at.clone(), asked.clone());
     let env = DialEnv {
         freerdp: Ok(freerdp.to_str().expect("a UTF-8 path").to_string()),
-        db: dir.path().join("sessions.db"),
+        db,
         ask: Box::new(move |host, port, seen, _| {
             shown.fetch_add(1, Ordering::SeqCst);
             at_certificate(Closed::AtTheCertificate);
@@ -228,15 +257,92 @@ fn dial_closed(closed: Closed, saved: bool) -> (bool, String, usize) {
         cancel.cancel();
         std::fs::write(&answer, "").expect("answer");
     }
-    let result = runtime.block_on(dialing).expect("the dial");
-    let cancelled = matches!(result, Dial::Cancelled);
-    if let Dial::Ready(ready) = result {
-        let session = runtime.block_on(ready.runner).expect("the runner");
-        session.expect("the session process");
-    }
+    let end = match runtime.block_on(dialing).expect("the dial") {
+        Dial::Cancelled => End::Cancelled,
+        Dial::Failed(why) => End::Failed(why),
+        Dial::Ready(ready) => {
+            let session = runtime.block_on(ready.runner).expect("the runner");
+            session.expect("the session process");
+            End::Started(ready.pinned)
+        }
+    };
     let ran = std::fs::read_to_string(&ran).unwrap_or_default();
-    let ran = ran.lines().collect::<Vec<_>>().join(", ");
-    (cancelled, ran, asked.load(Ordering::SeqCst))
+    let runs = ran
+        .lines()
+        .map(|line| {
+            let (what, certificate) = line.split_once(' ').unwrap_or((line, ""));
+            (what.to_string(), certificate.to_string())
+        })
+        .collect();
+    Dialed {
+        end,
+        runs,
+        asked: asked.load(Ordering::SeqCst),
+    }
+}
+
+/// [`dial_stand_ins`] for a server never seen before. Returns whether the dial
+/// ended cancelled, what it started FreeRDP for, and how often it asked the
+/// user.
+fn dial_closed(closed: Closed, saved: bool) -> (bool, String, usize) {
+    let dialed = dial_stand_ins(closed, saved, |_| {});
+    let ran = dialed.runs.iter().map(|(what, _)| what.as_str());
+    let ran = ran.collect::<Vec<_>>().join(", ");
+    (dialed.end == End::Cancelled, ran, dialed.asked)
+}
+
+/// A run of the stand-in for FreeRDP, held to `fingerprint`.
+fn run_of(what: &str, fingerprint: &str) -> (String, String) {
+    (what.to_string(), format!("{CERT_ARG_PREFIX}{fingerprint}"))
+}
+
+#[test]
+fn the_session_is_held_to_the_certificate_accepted_at_first_contact() {
+    let dialed = dial_stand_ins(Closed::Never, true, |_| {});
+    let accepted = shown_certificate();
+    assert_eq!(
+        dialed.runs,
+        [
+            run_of("probe", PROBE_FINGERPRINT),
+            run_of("session", &accepted)
+        ]
+    );
+    assert_eq!(dialed.end, End::Started(accepted));
+    assert_eq!(dialed.asked, 1);
+}
+
+#[test]
+fn a_stored_pin_starts_the_session_with_no_probe_and_no_question() {
+    let fingerprint = "b".repeat(64);
+    let damaged = format!("{fingerprint},more");
+    for (stored, held_to) in [
+        (&fingerprint, fingerprint.as_str()),
+        // Not a fingerprint: held to one no certificate has, so that the tab
+        // finds the certificate changed.
+        (&damaged, PROBE_FINGERPRINT),
+    ] {
+        let dialed = dial_stand_ins(Closed::Never, true, |db| {
+            rdp_trust_record(db, "rdp.example.lan", DEFAULT_PORT, stored).expect("record");
+        });
+        assert_eq!(dialed.runs, [run_of("session", held_to)], "{stored}");
+        assert_eq!(dialed.end, End::Started(stored.clone()));
+        assert_eq!(dialed.asked, 0, "{stored}");
+    }
+}
+
+#[test]
+fn an_unreadable_trust_store_starts_nothing() {
+    // A directory where the database should be.
+    let dialed = dial_stand_ins(Closed::Never, true, |db| {
+        std::fs::create_dir(db).expect("a directory");
+    });
+    assert!(
+        matches!(&dialed.end, End::Failed(why) if why.starts_with("RDP trust store unreadable")),
+        "{:?}",
+        dialed.end
+    );
+    assert_eq!(dialed.runs, []);
+    assert_eq!(dialed.asked, 0);
 }
 
 #[test]

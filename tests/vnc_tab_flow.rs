@@ -1,14 +1,12 @@
-//! Display-free state tests for the VNC tab (doc 08 §VNC): the pure mapping
+//! Display-free tests for the VNC tab (doc 08 §VNC): the pure mapping
 //! functions the GTK handlers call. No GTK widgets are built here.
 
 use gtk4::gdk::ScrollUnit;
 use wayterm::store::model::{SessionConfig, SessionType, VncOptions};
-use wayterm::transport::types::TransportState;
 use wayterm::ui::tabs::vnc::{
-    Placement, apply_button, blit_rows, button_bit, effective_options, placement, state_for,
-    to_framebuffer, wheel_bit, wheel_notches,
+    Placement, apply_button, blit_rows, button_bit, effective_options, placement, to_framebuffer,
+    wheel_bit, wheel_notches,
 };
-use wayterm::vnc::{VncEnd, VncUiEvent};
 
 #[test]
 fn scaled_placement_fits_and_centers() {
@@ -118,26 +116,6 @@ fn options_default_to_scaled_and_interactive() {
         view_only: true,
     });
     assert_eq!(effective_options(&session), (false, true));
-}
-
-#[test]
-fn engine_events_map_to_page_state() {
-    assert_eq!(
-        state_for(&VncUiEvent::Ended(VncEnd::Cancelled)),
-        Some(TransportState::Disconnected)
-    );
-    assert_eq!(
-        state_for(&VncUiEvent::Ended(VncEnd::Failed("server closed".into()))),
-        Some(TransportState::Error("server closed".into()))
-    );
-    for quiet in [
-        VncUiEvent::Dirtied,
-        VncUiEvent::Resolved(1, 1),
-        VncUiEvent::Bell,
-        VncUiEvent::Clipboard("x".into()),
-    ] {
-        assert_eq!(state_for(&quiet), None, "{quiet:?}");
-    }
 }
 
 #[test]
