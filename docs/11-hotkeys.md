@@ -78,6 +78,8 @@ then asks "*Ctrl+Shift+T* is already bound to 'New Tab'. Override?");
 overriding takes the chord and unbinds and disables the loser. Reset to
 default is a rebind to the compiled-in key and passes the same check: a
 default another action took meanwhile is taken back only by overriding.
+Enabling a disabled action is refused while another action holds its
+chord; disabling is never refused.
 
 ## Default actions
 
