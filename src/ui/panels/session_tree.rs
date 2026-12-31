@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, pango};
@@ -723,31 +722,7 @@ impl SessionTree {
             }
             saved.map_err(|err| err.to_string())
         });
-        let secrets = SecretActions {
-            is_saved: Arc::new(|id, name, secret_type| {
-                let id = id.to_string();
-                KeyringSource::new(&id, name)
-                    .contains(&id, secret_type)
-                    .unwrap_or_else(|err| {
-                        tracing::debug!(
-                            session = %id,
-                            secret_type,
-                            error = %err,
-                            "cannot tell whether a secret is saved"
-                        );
-                        false
-                    })
-            }),
-            store: Arc::new(|id, name, secret_type, secret| {
-                let id = id.to_string();
-                KeyringSource::new(&id, name).store(&id, name, secret_type, secret)
-            }),
-            forget: Arc::new(|id, name, secret_type| {
-                let id = id.to_string();
-                KeyringSource::new(&id, name).delete_entry(&id, secret_type)
-            }),
-        };
-        dialog.run(save, secrets);
+        dialog.run(save, SecretActions::keyring());
     }
 
     fn parent(&self) -> Option<gtk4::Window> {
