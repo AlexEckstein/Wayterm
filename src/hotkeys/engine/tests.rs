@@ -464,6 +464,31 @@ fn two_writers_leave_one_custom_row() {
 }
 
 #[test]
+fn a_failed_save_leaves_the_stored_layout_whole() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, raw) = file_store(dir.path());
+    let mut engine = engine();
+    engine.rebind("new_tab", "Ctrl+Alt+T").unwrap();
+    engine.rebind("copy", "Ctrl+Y").unwrap();
+    engine.save_to_db(&store).expect("save");
+    let stored = custom_rows(&store);
+
+    // The save takes `new_tab`'s row out and replaces `copy`'s before it
+    // comes to `paste`, which the database now refuses.
+    engine.reset_to_default("new_tab").unwrap();
+    engine.rebind("copy", "Ctrl+Alt+Y").unwrap();
+    engine.rebind("paste", "Ctrl+Alt+P").unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER no_paste BEFORE INSERT ON hotkeys WHEN NEW.action = 'paste' \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .unwrap();
+
+    engine.save_to_db(&store).expect_err("the save is refused");
+    assert_eq!(custom_rows(&store), stored);
+}
+
+#[test]
 fn delete_custom_hotkey_reports_what_it_removed() {
     let store = store();
     assert_eq!(store.delete_custom_hotkey("copy").unwrap(), 0);

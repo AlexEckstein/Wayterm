@@ -278,17 +278,24 @@ impl SessionStore {
         context: &str,
         enabled: bool,
     ) -> rusqlite::Result<()> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM hotkeys WHERE action = ?1 AND is_default = 0",
-            [action],
-        )?;
-        tx.execute(
+        self.atomically(|| self.replace_custom_hotkey(action, key_sequence, context, enabled))
+    }
+
+    /// [`Self::save_custom_hotkey`] for a caller that holds the transaction.
+    pub(crate) fn replace_custom_hotkey(
+        &self,
+        action: &str,
+        key_sequence: &str,
+        context: &str,
+        enabled: bool,
+    ) -> rusqlite::Result<()> {
+        self.delete_custom_hotkey(action)?;
+        self.conn.execute(
             "INSERT INTO hotkeys (action, key_sequence, context, enabled, is_default) \
              VALUES (?1, ?2, ?3, ?4, 0)",
             params![action, key_sequence, context, enabled],
         )?;
-        tx.commit()
+        Ok(())
     }
 
     /// Drop an action's customized row (it is back at its default);
