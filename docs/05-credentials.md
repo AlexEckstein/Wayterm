@@ -155,7 +155,8 @@ current name, the secret's type, and **Change** and **Forget**:
 - **Who uses it.** An item with no session id reads "Used by every session
   with this name". One whose session does not exist reads "No matching
   session in Wayterm": its session was deleted while the keyring could not
-  be reached, or belongs to another machine that shares the keyring.
+  be reached, or Wayterm was quit before a locked one removed it, or it
+  belongs to another machine that shares the keyring.
 - **Listed when in view.** The keyring is read each time the page comes
   into view and after each change, on tokio's blocking pool. Listing never
   asks to unlock it.
@@ -180,8 +181,11 @@ keyring without going through Wayterm. A Flatpak has no sudo to ask.
   that instead ("Saved the password, but …"). A passphrase is not checked
   against the key file. No other secret type has a save control.
 - **Off the UI thread.** The keyring may wait for the user to unlock it, so
-  OK stores or removes on tokio's blocking pool; the dialog stays open,
-  its buttons disabled, until that is done.
+  OK in the session dialog and deleting a session call it on tokio's
+  blocking pool. The dialog stays open, its buttons disabled, until the
+  secret is stored or removed. A delete waits for nothing: the session is
+  gone at once and its entries are removed after it, so an entry stays
+  behind when Wayterm is quit before a locked keyring answers.
 - **Saved secrets show.** Editing a session whose secret the keyring
   already holds, the field reads "saved in the keyring; type to replace".
   The dialog asks on tokio's blocking pool while it is open; until the
