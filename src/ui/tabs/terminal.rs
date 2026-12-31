@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 use super::views::{set_terminal_area, show_error_view, show_failure};
 use super::{
     RedialReply, SessionTab, TabType, bump_gen, close_tab, current_gen, current_page, filled,
-    key_offer, local, publish_page_state, saved_session, set_endpoint, settle_redial, ssh,
-    start_connect, state,
+    key_offer, local, page_sidebar, publish_page_state, saved_session, set_endpoint, settle_redial,
+    ssh, start_connect, state,
 };
 use crate::macros::InputTap;
 use crate::store::model::SessionConfig;
@@ -522,7 +522,7 @@ fn release_connection(notebook: &gtk4::Notebook, page: &gtk4::Widget) {
     key_offer::hide(page);
     ssh::stop_forward_engine(page);
     close_terminal(page);
-    ssh::release_sidebar(notebook, page);
+    page_sidebar::release_sidebar(notebook, page);
 }
 
 /// Disconnect landed while a redial was in flight: drop the attempt.

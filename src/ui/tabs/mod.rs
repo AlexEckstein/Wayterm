@@ -55,6 +55,7 @@ pub(crate) mod key_offer;
 pub mod label;
 mod local;
 mod monitor;
+mod page_sidebar;
 pub mod rdp;
 pub mod resilience;
 pub mod restore;
@@ -238,13 +239,13 @@ impl SessionTab {
         (page, dropped_tmux)
     }
     pub fn sidebar_for_page(page: &gtk4::Widget) -> Option<SftpSidebar> {
-        ssh::sidebar_of(page)
+        page_sidebar::sidebar_of(page)
     }
 
     /// Give `page` its sidebar; the side dock hosts it while the page is
     /// current.
     pub(in crate::ui) fn set_sidebar_for_page(page: &gtk4::Widget, sidebar: SftpSidebar) {
-        ssh::set_sidebar(page, sidebar);
+        page_sidebar::set_sidebar(page, sidebar);
     }
 
     /// The last state `page` published, if it is a session tab.
@@ -542,7 +543,7 @@ fn install_teardown_on_remove(notebook: &gtk4::Notebook) {
             // deterministically (`close_tab` removes the page, so it
             // lands here too).
             ssh::stop_forward_engine(page);
-            ssh::detach_sidebar(page);
+            page_sidebar::detach_sidebar(page);
             resilience::teardown_tab(tab_id);
         }
         terminal::focus_after_close(notebook);
@@ -663,7 +664,7 @@ fn page_content(session: &Rc<SessionConfig>) -> gtk4::Widget {
         .tab_id
         .set(NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed));
     if session.session_type.has_file_sidebar() {
-        ssh::install_sidebar(&page, session.session_type == SessionType::LocalShell);
+        page_sidebar::install_sidebar(&page, session.session_type == SessionType::LocalShell);
     }
     page
 }

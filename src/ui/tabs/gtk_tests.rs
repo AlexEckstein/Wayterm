@@ -10,7 +10,8 @@ use russh::keys::PrivateKey;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use tokio_util::sync::CancellationToken;
 
-use super::ssh::{arm_fake_forwards, follow_terminal_directory, mark_sidebar_attached};
+use super::page_sidebar::{follow_terminal_directory, mark_sidebar_attached};
+use super::ssh::arm_fake_forwards;
 use super::terminal::{
     focus_after_connect, focus_terminal, keep_shell_directory, page_events, show_session_ended,
     spawn_notification_drain, spawn_state_forward, terminal_state,

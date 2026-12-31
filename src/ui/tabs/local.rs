@@ -8,7 +8,7 @@ use std::rc::Rc;
 use gtk4::glib;
 
 use super::terminal::finish_connect;
-use super::{current_gen, ssh};
+use super::{current_gen, page_sidebar};
 use crate::store::model::SessionConfig;
 
 /// Connect `session` for attempt `generation`: straight to the terminal.
@@ -30,12 +30,12 @@ pub(super) fn start(
 /// has none), browses from the directory the shell starts in and follows
 /// the shell from there.
 pub(super) fn on_connect(page: &gtk4::Widget, session: &SessionConfig, terminal: &gtk4::Widget) {
-    let Some(sidebar) = ssh::sidebar_of(page).filter(|sidebar| sidebar.is_local()) else {
+    let Some(sidebar) = page_sidebar::sidebar_of(page).filter(|sidebar| sidebar.is_local()) else {
         return;
     };
     sidebar.attach_local_on_connect(&shell_start_dir(session));
-    ssh::mark_sidebar_attached(page);
-    ssh::follow_terminal_directory(page, terminal);
+    page_sidebar::mark_sidebar_attached(page);
+    page_sidebar::follow_terminal_directory(page, terminal);
 }
 
 /// Where `LocalTransport` starts the shell: the session's working
