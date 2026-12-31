@@ -1840,3 +1840,159 @@ fn split_server_forms() {
         );
     }
 }
+
+/// Small import files whose folders form a chain of `depth` levels, each
+/// with one session in the deepest folder.
+fn folder_chain_files(depth: usize) -> [(ImportSource, String); 3] {
+    let names: Vec<String> = (1..=depth).map(|i| format!("g{i}")).collect();
+    let mut asbru = String::new();
+    for (i, name) in names.iter().enumerate() {
+        let parent = if i == 0 {
+            "__PAC__ROOT__".to_string()
+        } else {
+            names[i - 1].clone()
+        };
+        asbru.push_str(&format!(
+            "{name}: {{_is_group: 1, name: {name}, parent: {parent}}}\n"
+        ));
+    }
+    asbru.push_str(&format!(
+        "s: {{name: s, method: SSH, ip: h, parent: {}}}\n",
+        names.last().unwrap()
+    ));
+    [
+        (ImportSource::Asbru, asbru),
+        (
+            ImportSource::MobaXterm,
+            format!(
+                "[Bookmarks]\nSubRep={}\ns=#109#0%h%22%u%\n",
+                names.join("\\")
+            ),
+        ),
+        (
+            ImportSource::Remmina,
+            format!(
+                "[remmina]\nname=s\nprotocol=SSH\nserver=h\ngroup={}\n",
+                names.join("/")
+            ),
+        ),
+    ]
+}
+
+fn folder_parse_err(text: &str, source: ImportSource) -> String {
+    match parse_source(source, text, None) {
+        Err(ImportError::Parse(why)) => {
+            assert!(
+                why.contains(&MAX_FOLDER_DEPTH.to_string()),
+                "error names the limit {MAX_FOLDER_DEPTH}: {why}"
+            );
+            why
+        }
+        Ok((folders, sessions, _)) => panic!(
+            "expected a depth parse error, got Ok ({} folders, {} sessions)",
+            folders.len(),
+            sessions.len()
+        ),
+        Err(e) => panic!("expected a depth parse error, got Err({e})"),
+    }
+}
+
+#[test]
+fn folder_nesting_at_the_limit_imports_and_past_it_is_refused() {
+    for (source, text) in folder_chain_files(MAX_FOLDER_DEPTH) {
+        let (folders, sessions, _) = parse_source(source, &text, None)
+            .unwrap_or_else(|e| panic!("{source:?} at the limit refused: {e}"));
+        assert_eq!(folders.len(), MAX_FOLDER_DEPTH, "{source:?}");
+        assert_eq!(
+            folders.last().unwrap().path().split('/').count(),
+            MAX_FOLDER_DEPTH,
+            "{source:?}"
+        );
+        assert_eq!(sessions.len(), 1, "{source:?}");
+        assert_eq!(
+            sessions[0].folder_id,
+            Some((MAX_FOLDER_DEPTH - 1) as i64),
+            "{source:?}"
+        );
+    }
+    for (source, text) in folder_chain_files(MAX_FOLDER_DEPTH + 1) {
+        folder_parse_err(&text, source);
+    }
+
+    // Much longer chains are refused all the same, and stay small.
+    for (source, text) in folder_chain_files(4 * MAX_FOLDER_DEPTH) {
+        assert!(text.len() < 64 * 1024, "{source:?} test file size");
+        folder_parse_err(&text, source);
+    }
+
+    // Past the limit in Wayterm JSON is refused too.
+    let mut json = String::from(r#"{"version":1,"folders":["#);
+    for i in 0..=MAX_FOLDER_DEPTH {
+        json.push_str(&format!(r#"{{"name":"f{i}","children":["#));
+    }
+    json.push_str(r#"{"name":"leaf"}"#);
+    for _ in 0..=MAX_FOLDER_DEPTH {
+        json.push_str(r#"],"sessions":[]}"#);
+    }
+    json.push_str("]}");
+    folder_parse_err(&json, ImportSource::Wayterm);
+}
+
+#[test]
+fn a_tree_at_the_folder_limit_survives_json_export_and_reimport() {
+    use crate::store::model::{ForwardKind, ForwardRule, SessionHostKey};
+
+    for (source, text) in folder_chain_files(MAX_FOLDER_DEPTH) {
+        let (folders, sessions, report) =
+            parse_source(source, &text, None).expect("at the limit parses");
+        let store = crate::store::SessionStore::in_memory().unwrap();
+        apply_import(&store, folders, sessions, report).unwrap();
+        // A session with nested lists of objects at the deepest level is
+        // what reaches JSON's deepest containers.
+        store
+            .insert_session(&SessionConfig {
+                name: "rich".to_string(),
+                session_type: SessionType::SSH,
+                host: Some("h".to_string()),
+                folder_id: Some((MAX_FOLDER_DEPTH - 1) as i64),
+                forward_rules: Some(vec![ForwardRule {
+                    kind: ForwardKind::Local,
+                    bind_addr: "127.0.0.1".to_string(),
+                    bind_port: 1080,
+                    remote_host: "db".to_string(),
+                    remote_port: 5432,
+                    enabled: true,
+                }]),
+                host_keys: Some(vec![SessionHostKey {
+                    key_type: "ssh-ed25519".to_string(),
+                    key: "AAAA".to_string(),
+                }]),
+                ..SessionConfig::default()
+            })
+            .unwrap();
+
+        let exported = export_json(&store).unwrap();
+        let (folders, sessions, report) = parse_source(ImportSource::Wayterm, &exported, None)
+            .unwrap_or_else(|e| panic!("{source:?} export did not reimport: {e}"));
+        let again = crate::store::SessionStore::in_memory().unwrap();
+        apply_import(&again, folders, sessions, report).unwrap();
+        assert_eq!(export_json(&again).unwrap(), exported, "{source:?}");
+
+        // The listing walks stay able to read a tree this deep.
+        let rows = crate::ui::panels::session_tree::collect_rows(&store).unwrap();
+        assert_eq!(
+            rows.iter().filter(|r| r.is_folder).count(),
+            MAX_FOLDER_DEPTH
+        );
+        assert_eq!(
+            crate::ui::dialogs::session::collect_folders(&store)
+                .unwrap()
+                .len(),
+            MAX_FOLDER_DEPTH
+        );
+        assert_eq!(
+            crate::ui::dialogs::session::collect_peer_sessions(&store).len(),
+            2
+        );
+    }
+}

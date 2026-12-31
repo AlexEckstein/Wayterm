@@ -57,6 +57,14 @@ did next, so it never nags.
 - **Files:** only regular files are read (a symlink to one is fine); a
   FIFO is opened non-blocking and refused, never waited on. They are read as
   UTF-8, but for a MobaXterm export (§MobaXterm).
+- **Folder depth.** Imported folders nest at most 61 levels deep. A file
+  whose folders nest deeper — a MobaXterm `SubRep`, a Remmina group, an
+  Asbru group chain (its parent walk stops at the limit too) or Wayterm
+  JSON — is a parse error naming the limit, before the folder paths are
+  built. The bound keeps exported JSON inside serde_json's nesting cap (it
+  refuses the 128th nested object or array, and 61 folder levels with a
+  session's forward rules or host keys reach at most 127), so every tree
+  an import accepts survives an export and a new import.
 
 ### Warnings
 
@@ -203,8 +211,9 @@ reader starts.
 - Icons travel as names, folders and sessions alike; custom SVG files do
   not, so on a machine without the same SVG the item draws its default
   icon (doc 09 §Icons).
-- Import accepts `version` ≤ 1 and refuses newer documents. An export →
-  import roundtrip is tested.
+- Import accepts `version` ≤ 1 and refuses newer documents, and folders
+  deeper than 61 levels (§How an import works). An export → import
+  roundtrip is tested.
 
 The JSON import is also how fields the session dialog does not edit
 (`ssh_options`, `host_key_policy`, `host_keys`, `font_family`, …, doc 09
