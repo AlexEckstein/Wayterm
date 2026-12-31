@@ -26,7 +26,6 @@ pub const EFFECT_CLIPBOARD_PRIMARY: c_int = 6;
 
 pub const CELL_BOLD: u16 = 1 << 0;
 pub const CELL_ITALIC: u16 = 1 << 1;
-pub const CELL_UNDERLINE: u16 = 1 << 2;
 pub const CELL_STRIKE: u16 = 1 << 3;
 pub const CELL_INVERSE: u16 = 1 << 4;
 pub const CELL_SELECTED: u16 = 1 << 5;
