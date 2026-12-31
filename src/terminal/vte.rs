@@ -8,11 +8,10 @@ use vte4::Terminal as VteTerminal;
 use vte4::prelude::*;
 
 use super::backend::{
-    TRANSLUCENT_CLASS, TerminalBackend, TerminalEvent, TerminalFeatures, clamp_opacity,
-    mark_translucent,
+    EventSender, TRANSLUCENT_CLASS, TerminalBackend, TerminalEvent, TerminalFeatures,
+    clamp_opacity, mark_translucent,
 };
 use super::color_scheme::{self, Rgb};
-use crate::backpressure::IdleSender;
 pub use options::install_options;
 
 /// VTE requires this on search regexes; vte4 does not export it.
@@ -127,12 +126,8 @@ fn clear_css_background_when_translucent() {
     INSTALLED.set(true);
 }
 
-/// How every GTK backend sends its events: never blocking the main
-/// thread (doc 02 §Backpressure).
-pub(super) type EventSender = IdleSender<TerminalEvent>;
-
 /// How many events may wait for the pump before more of what remote output
-/// raises is dropped ([`IdleSender::send_capped`]). A reply can be 13 KB (a
+/// raises is dropped ([`EventSender::send_capped`]). A reply can be 13 KB (a
 /// query that names many colors), so this is tens of megabytes at worst.
 pub(super) const MAX_WAITING_EVENTS: usize = 4_096;
 

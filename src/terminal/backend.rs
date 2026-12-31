@@ -5,6 +5,8 @@ use gtk4::prelude::*;
 use gtk4::{Widget, pango};
 use tokio::sync::mpsc;
 
+use crate::backpressure::IdleSender;
+
 /// Capabilities a backend supports — the UI hides what is unsupported.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TerminalFeatures {
@@ -38,6 +40,10 @@ pub enum TerminalEvent {
     },
     Closed,
 }
+
+/// How every GTK backend sends its events: never blocking the main
+/// thread (doc 02 §Backpressure).
+pub(super) type EventSender = IdleSender<TerminalEvent>;
 
 /// A terminal backend (doc 02): VTE, Ghostty when compiled in, or
 /// [`FakeBackend`](super::FakeBackend) in tests.

@@ -23,10 +23,10 @@ use gtk4::{Widget, pango};
 use tokio::sync::mpsc;
 
 use super::backend::{
-    TerminalBackend, TerminalEvent, TerminalFeatures, clamp_opacity, mark_translucent,
+    EventSender, TerminalBackend, TerminalEvent, TerminalFeatures, clamp_opacity, mark_translucent,
 };
 use super::color_scheme;
-use super::vte::{EventSender, MAX_WAITING_EVENTS};
+use super::vte::MAX_WAITING_EVENTS;
 use engine::{ClipboardDestination, Effect, Engine, Scroll};
 use view::GhosttyView;
 pub use view::install_options;
