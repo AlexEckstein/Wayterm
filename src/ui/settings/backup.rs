@@ -18,7 +18,7 @@ use crate::transfer::{
     FolderSpec, ImportError, ImportReport, ImportSource, Parsed, WarningKind, apply_import,
     export_json, parse_source, read_import,
 };
-use crate::ui::widgets::{chooser_answer, confirm, confirm_with};
+use crate::ui::widgets::{chooser_answer, confirm, confirm_with, window_of};
 
 /// Settings row: set once the first-run import offer has been shown.
 pub const IMPORT_OFFERED_KEY: &str = "import_offered";
@@ -275,7 +275,7 @@ struct Ctx {
 impl Ctx {
     /// The settings window the page is in, the dialogs' parent.
     fn window(&self) -> Option<gtk4::Window> {
-        self.anchor.upgrade()?.root().and_downcast()
+        self.anchor.upgrade().and_then(|anchor| window_of(&anchor))
     }
 
     fn choose_and_import(&self, source: ImportSource, label: &str) {

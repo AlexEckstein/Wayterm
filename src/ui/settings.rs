@@ -33,7 +33,7 @@ pub const ABOUT_PAGE: &str = "about";
 /// The settings window (unpresented), opened on the page named `page` (a
 /// `*_PAGE`). `on_import` runs after the Backup / Restore page writes an
 /// import.
-pub fn create_settings_window(
+fn create_settings_window(
     engine: Rc<RefCell<HotkeyEngine>>,
     store: Rc<SessionStore>,
     on_import: Rc<dyn Fn()>,
@@ -584,9 +584,6 @@ pub(super) mod gtk_tests {
         general::apply(&SessionStore::in_memory().unwrap());
     }
 
-    /// Each section's controls open on its rows, write only those rows, and
-    /// reach `apply`; Reset blanks a color row without saving the color it
-    /// shows, and the color reads as unset again.
     /// A switch per status bar item, after every terminal row: all on
     /// for a fresh store, each saving the row and reaching the bar.
     fn status_bar_section() {
@@ -615,6 +612,9 @@ pub(super) mod gtk_tests {
         assert_eq!(shown_items(), Items::ALL);
     }
 
+    /// Each section's controls open on its rows, write only those rows, and
+    /// reach `apply`; Reset blanks a color row without saving the color it
+    /// shows, and the color reads as unset again.
     fn backend_sections() {
         use crate::terminal::options::{
             VTE_AUDIBLE_BELL_SETTING, VTE_BACKGROUND_SETTING, VTE_CURSOR_SHAPE_SETTING,
