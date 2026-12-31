@@ -1195,6 +1195,60 @@ pub(in crate::ui) fn a_status_view_leaves_no_terminal_to_act_on() {
     assert_eq!(in_reach(), (false, false), "under the disconnected view");
 }
 
+/// A notice's buttons stand side by side where there is room and below each
+/// other where there is none, so none is cut off in a narrow tab. Each is one
+/// stop for Tab, and one parent holds them.
+pub(in crate::ui) fn a_narrow_notice_stacks_its_buttons() {
+    let buttons =
+        ["Relaunch under GDK_BACKEND=x11", "Open window instead"].map(gtk4::Button::with_label);
+    let view = notice_view("RDP embedding needs X11", "Pick one.", &buttons);
+    let window = gtk4::Window::new();
+    window.set_child(Some(&view));
+    window.set_default_size(700, 500);
+    window.present();
+    run_until("the notice", || buttons[1].width() > 0);
+    settle();
+
+    let narrowest = |widget: &gtk4::Widget| widget.measure(gtk4::Orientation::Horizontal, -1).0;
+    let bounds = |button: &gtk4::Button| button.compute_bounds(&view).expect("bounds");
+    let [first, second] = &buttons;
+    assert_eq!(
+        bounds(first).y(),
+        bounds(second).y(),
+        "one row at 700 pixels"
+    );
+    assert_eq!(first.parent(), second.parent());
+
+    // Room for the wider button and the view's margins is enough.
+    let wider = narrowest(first.upcast_ref()).max(narrowest(second.upcast_ref()));
+    let needs = narrowest(&view);
+    assert!(
+        needs <= wider + 48,
+        "the notice needs {needs} pixels for a button of {wider}"
+    );
+
+    window.set_default_size(needs, 500);
+    run_until("the buttons below each other", || {
+        view.width() <= needs && bounds(second).y() >= bounds(first).y() + bounds(first).height()
+    });
+    for button in &buttons {
+        let bounds = bounds(button);
+        assert!(
+            bounds.x() >= 0.0 && bounds.x() + bounds.width() <= view.width() as f32,
+            "{:?} is cut off: {bounds:?}",
+            button.label()
+        );
+    }
+
+    first.grab_focus();
+    window.child_focus(gtk4::DirectionType::TabForward);
+    assert_eq!(
+        gtk4::prelude::GtkWindowExt::focus(&window).as_ref(),
+        Some(second.upcast_ref())
+    );
+    window.destroy();
+}
+
 /// Closing the tab ends its forwards and its SFTP task at once: neither
 /// waits for the page to be freed, which a running transfer would delay.
 pub(in crate::ui) fn closing_a_tab_ends_its_forwards_and_sftp() {
