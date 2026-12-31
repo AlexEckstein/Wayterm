@@ -10,6 +10,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use super::*;
+use crate::hotkeys::dispatch::{live_accel, precedence};
 use crate::hotkeys::registry::ActionContext;
 use crate::hotkeys::transfer::HotkeyImportReport;
 use crate::store::db::SessionStore;
