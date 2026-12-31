@@ -635,12 +635,6 @@ fn precedence_runs_panels_then_terminal_then_global() {
     );
 }
 
-#[test]
-fn every_action_targets_its_window_action() {
-    assert_eq!(action_name("copy"), "win.copy");
-    assert_eq!(action_name("toggle_sftp"), "win.toggle_sftp");
-}
-
 /// The engine must give `toggle_sftp` its documented default accel.
 #[test]
 fn toggle_sftp_gets_its_default_accel() {

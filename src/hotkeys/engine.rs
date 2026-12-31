@@ -40,11 +40,6 @@ pub struct HotkeyLoadReport {
 /// The dispatcher's controller name, so it can be told from GTK's own.
 pub const DISPATCHER_NAME: &str = "wayterm-shortcuts";
 
-/// Every action is a window action, `win.<id>`.
-pub fn action_name(id: &str) -> String {
-    format!("win.{id}")
-}
-
 /// The accelerator `action` should hold right now; `None` while it is
 /// disabled or unbound, which leaves its chord free.
 pub fn live_accel(action: &Action) -> Option<String> {
