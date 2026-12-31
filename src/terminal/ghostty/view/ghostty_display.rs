@@ -14,7 +14,7 @@ use crate::terminal::ghostty::ffi;
 use crate::terminal::options::{DefaultColors, GhosttyCursor, GhosttyOptions, SearchColors};
 use crate::terminal::{
     BackendKind, GhosttyBackend, TRANSLUCENT_CLASS, TerminalBackend, TerminalDefaults,
-    create_terminal, install_backend_preference,
+    create_terminal, install_backend_preference, widget,
 };
 use crate::ui::appearance::install_terminal_defaults;
 use crate::ui::translucency::gtk_tests::alpha_at;
@@ -635,14 +635,18 @@ fn sideways_wheel(
 fn shell_watchers(backend: &GhosttyBackend, view: &GhosttyView) {
     let seen: Rc<RefCell<Vec<String>>> = Rc::default();
     let log = Rc::clone(&seen);
-    view.connect_input(move |data| {
+    widget::connect_input(view.upcast_ref(), move |data| {
         log.borrow_mut()
             .push(format!("input {}", String::from_utf8_lossy(data)))
     });
     let log = Rc::clone(&seen);
-    view.connect_output(move || log.borrow_mut().push("output".into()));
+    widget::connect_output(view.upcast_ref(), move || {
+        log.borrow_mut().push("output".into())
+    });
     let log = Rc::clone(&seen);
-    view.connect_directory(move |uri| log.borrow_mut().push(format!("directory {uri}")));
+    widget::connect_directory(view.upcast_ref(), move |uri| {
+        log.borrow_mut().push(format!("directory {uri}"))
+    });
 
     backend.send_input(b"cd /tmp\r");
     assert!(view.key(gdk::Key::a, 0, gdk::ModifierType::empty()));
@@ -2005,6 +2009,10 @@ fn shell_marks(
     let selected = backend.selected_text().expect("the command's output");
     assert!(selected.starts_with("second 0\n"), "{selected:?}");
     assert_eq!(primary().as_deref(), Some(selected.as_str()));
+    // On a Cyrillic layout, by the key the US layout types O on.
+    view.shared().unwrap().engine.clear_selection();
+    assert!(view.key(gdk::Key::Cyrillic_SHCHA, 32, keys));
+    assert_eq!(backend.selected_text().as_deref(), Some(selected.as_str()));
 
     // The keys are local: the selection survives and nothing is sent.
     assert!(

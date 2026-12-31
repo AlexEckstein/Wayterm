@@ -7,7 +7,7 @@ mod frame;
 mod png;
 
 use std::cell::RefCell;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int};
 use std::ptr::NonNull;
 use std::sync::Once;
 
@@ -17,7 +17,6 @@ pub use super::ffi::{
     WtSpan as Span,
 };
 use crate::terminal::color_scheme::{ColorScheme, Rgb};
-use effects::on_effect;
 pub use effects::{ClipboardDestination, Effect};
 pub(super) use frame::push_cluster;
 pub use frame::{Frame, Pixels};
@@ -72,38 +71,25 @@ pub struct Engine {
     cursor_reset: std::cell::Cell<bool>,
 }
 
-/// A byte slice the shim lends for the length of a callback.
-///
-/// # Safety
-/// `data`/`len` is null or empty, or valid for reads for `'a`.
-unsafe fn borrowed<'a>(data: *const u8, len: usize) -> &'a [u8] {
-    if data.is_null() || len == 0 {
-        &[]
-    } else {
-        // SAFETY: as the caller promises.
-        unsafe { std::slice::from_raw_parts(data, len) }
-    }
-}
-
-/// Notification callback: records like [`on_effect`]. The terminal's
-/// parser drops control bytes, so the strings hold no NUL.
-unsafe extern "C" fn on_notification(
-    userdata: *mut c_void,
-    title: *const u8,
-    title_len: usize,
-    body: *const u8,
-    body_len: usize,
+/// Run a shim call that writes into `out` and says how many slots it needs,
+/// growing `out` once. Leaves exactly what was written, or nothing on
+/// failure.
+fn fill<T: Clone + Default>(
+    out: &mut Vec<T>,
+    mut call: impl FnMut(*mut T, usize, &mut usize) -> c_int,
 ) {
-    // SAFETY: as in `on_effect`; both strings are borrowed for the call.
-    let effects = unsafe { &*(userdata as *const RefCell<Vec<Effect>>) };
-    let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
-    let effect = Effect::Notification {
-        title: text(unsafe { borrowed(title, title_len) }),
-        body: text(unsafe { borrowed(body, body_len) }),
-    };
-    if let Ok(mut effects) = effects.try_borrow_mut() {
-        effects.push(effect);
+    let mut needed = 0;
+    for _ in 0..2 {
+        match call(out.as_mut_ptr(), out.len(), &mut needed) {
+            ffi::SUCCESS => {
+                out.truncate(needed);
+                return;
+            }
+            ffi::OUT_OF_SPACE => out.resize(needed, T::default()),
+            _ => break,
+        }
     }
+    out.clear();
 }
 
 /// Take ownership of a buffer libghostty-vt allocated.
@@ -129,14 +115,7 @@ impl Engine {
         let effects: Box<RefCell<Vec<Effect>>> = Box::default();
         // SAFETY: the box outlives the terminal (see Drop: the terminal is
         // freed first, while `effects` is still alive).
-        unsafe {
-            ffi::wt_ghostty_set_effect(
-                raw.as_ptr(),
-                Some(on_effect),
-                &*effects as *const RefCell<Vec<Effect>> as *mut c_void,
-            );
-            ffi::wt_ghostty_set_notification(raw.as_ptr(), Some(on_notification));
-        }
+        unsafe { effects::listen(raw.as_ptr(), &effects) };
         Some(Self {
             raw,
             effects,
@@ -237,13 +216,12 @@ impl Engine {
     /// grayscale ramp. The next snapshot resolves through them, cells
     /// already on screen included; colors a program set stay in force.
     pub fn set_color_scheme(&self, scheme: &ColorScheme) -> bool {
-        let bytes = |Rgb(r, g, b): Rgb| [r, g, b];
         let (fg, bg, cursor) = (
-            bytes(scheme.foreground),
-            bytes(scheme.background),
-            bytes(scheme.cursor),
+            scheme.foreground.bytes(),
+            scheme.background.bytes(),
+            scheme.cursor.bytes(),
         );
-        let ansi = scheme.palette.map(bytes);
+        let ansi = scheme.palette.map(Rgb::bytes);
         // SAFETY: valid terminal; the shim reads 3 bytes from each color
         // and 16 × 3 from `ansi`, all live for the call.
         let result = unsafe {
@@ -260,10 +238,10 @@ impl Engine {
 
     pub fn scroll(&self, scroll: Scroll) {
         let (place, delta) = match scroll {
-            Scroll::Top => (0, 0),
-            Scroll::Bottom => (1, 0),
-            Scroll::By(rows) => (2, rows),
-            Scroll::Prompts(prompts) => (3, prompts),
+            Scroll::Top => (ffi::SCROLL_TOP, 0),
+            Scroll::Bottom => (ffi::SCROLL_BOTTOM, 0),
+            Scroll::By(rows) => (ffi::SCROLL_ROWS, rows),
+            Scroll::Prompts(prompts) => (ffi::SCROLL_PROMPTS, prompts),
         };
         // SAFETY: valid terminal.
         unsafe { ffi::wt_ghostty_scroll(self.ptr(), place, delta) };
@@ -387,43 +365,18 @@ impl Engine {
     /// search. Catches the search up with the terminal first.
     pub fn search_spans(&self) -> Vec<Span> {
         let mut spans = Vec::new();
-        let mut needed = 0;
-        for _ in 0..2 {
-            // SAFETY: valid terminal; `spans` has `len` initialized slots.
-            let result = unsafe {
-                ffi::wt_ghostty_search_spans(
-                    self.ptr(),
-                    spans.as_mut_ptr(),
-                    spans.len(),
-                    &mut needed,
-                )
-            };
-            match result {
-                ffi::SUCCESS => {
-                    spans.truncate(needed);
-                    return spans;
-                }
-                ffi::OUT_OF_SPACE => spans.resize(needed, Span::default()),
-                _ => break,
-            }
-        }
-        Vec::new()
+        fill(&mut spans, |out, cap, len| {
+            // SAFETY: valid terminal; `out` has `cap` initialized slots.
+            unsafe { ffi::wt_ghostty_search_spans(self.ptr(), out, cap, len) }
+        });
+        spans
     }
 
     /// Call `encode(out, cap, written)` with a buffer that grows once if the
     /// first attempt reports how much it needs.
     fn encoded(mut encode: impl FnMut(*mut c_char, usize, &mut usize) -> c_int) -> Vec<u8> {
         let mut out = vec![0u8; 128];
-        let mut written = 0;
-        let mut result = encode(out.as_mut_ptr().cast(), out.len(), &mut written);
-        if result == ffi::OUT_OF_SPACE {
-            out.resize(written, 0);
-            result = encode(out.as_mut_ptr().cast(), out.len(), &mut written);
-        }
-        if result != ffi::SUCCESS {
-            return Vec::new();
-        }
-        out.truncate(written);
+        fill(&mut out, |p, cap, written| encode(p.cast(), cap, written));
         out
     }
 

@@ -63,21 +63,47 @@ pub(super) fn clipboard_effect(destination: ClipboardDestination, bytes: &[u8]) 
     })
 }
 
+/// A byte slice the shim lends for the length of a callback.
+///
+/// # Safety
+/// `data`/`len` is null or empty, or valid for reads for `'a`.
+unsafe fn borrowed<'a>(data: *const u8, len: usize) -> &'a [u8] {
+    if data.is_null() || len == 0 {
+        &[]
+    } else {
+        // SAFETY: as the caller promises.
+        unsafe { std::slice::from_raw_parts(data, len) }
+    }
+}
+
+/// Have `terminal` record what it asks of the embedder in `effects`.
+///
+/// # Safety
+/// `terminal` is a live terminal, freed before `effects` moves or drops.
+pub(super) unsafe fn listen(terminal: *mut ffi::WtGhostty, effects: &RefCell<Vec<Effect>>) {
+    let userdata = effects as *const RefCell<Vec<Effect>> as *mut c_void;
+    // SAFETY: as the caller promises, `terminal` is live and `effects`
+    // outlives it, so the callbacks' userdata stays good.
+    unsafe {
+        ffi::wt_ghostty_set_effect(terminal, Some(on_effect), userdata);
+        ffi::wt_ghostty_set_notification(terminal, Some(on_notification));
+    }
+}
+
+/// Keep `effect` for the engine to take. A callback does nothing else, so it
+/// never re-enters the terminal.
+fn record(effects: &RefCell<Vec<Effect>>, effect: Effect) {
+    if let Ok(mut effects) = effects.try_borrow_mut() {
+        effects.push(effect);
+    }
+}
+
 /// Effect callback: only records, so it never re-enters the terminal.
-pub(super) unsafe extern "C" fn on_effect(
-    userdata: *mut c_void,
-    kind: c_int,
-    data: *const u8,
-    len: usize,
-) {
+unsafe extern "C" fn on_effect(userdata: *mut c_void, kind: c_int, data: *const u8, len: usize) {
     // SAFETY: userdata is the engine's boxed effect list, alive for as long
     // as the terminal that calls this; data/len is a borrowed byte slice.
     let effects = unsafe { &*(userdata as *const RefCell<Vec<Effect>>) };
-    let bytes = if data.is_null() || len == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(data, len) }
-    };
+    let bytes = unsafe { borrowed(data, len) };
     let effect = match kind {
         ffi::EFFECT_PTY => Effect::Pty(bytes.to_vec()),
         ffi::EFFECT_BELL => Effect::Bell,
@@ -95,7 +121,24 @@ pub(super) unsafe extern "C" fn on_effect(
         }
         _ => return,
     };
-    if let Ok(mut effects) = effects.try_borrow_mut() {
-        effects.push(effect);
-    }
+    record(effects, effect);
+}
+
+/// Notification callback: records like [`on_effect`]. The terminal's
+/// parser drops control bytes, so the strings hold no NUL.
+unsafe extern "C" fn on_notification(
+    userdata: *mut c_void,
+    title: *const u8,
+    title_len: usize,
+    body: *const u8,
+    body_len: usize,
+) {
+    // SAFETY: as in `on_effect`; both strings are borrowed for the call.
+    let effects = unsafe { &*(userdata as *const RefCell<Vec<Effect>>) };
+    let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
+    let effect = Effect::Notification {
+        title: text(unsafe { borrowed(title, title_len) }),
+        body: text(unsafe { borrowed(body, body_len) }),
+    };
+    record(effects, effect);
 }

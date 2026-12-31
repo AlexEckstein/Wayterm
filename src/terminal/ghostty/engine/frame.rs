@@ -1,6 +1,6 @@
 //! [`Frame`]: a snapshot of the viewport, and how the engine takes one.
 
-use super::{Cell, Engine, FrameInfo, Placement};
+use super::{Cell, Engine, FrameInfo, Placement, fill};
 use crate::terminal::ghostty::ffi;
 
 /// A snapshot of the viewport, reused between frames.
@@ -134,29 +134,11 @@ impl Engine {
 
     /// Refresh `placements` from the last snapshot, in drawing order.
     fn read_placements(&self, placements: &mut Vec<Placement>) {
-        let mut needed = 0;
-        for _ in 0..2 {
-            // SAFETY: valid terminal; `placements` has `len` initialized
-            // slots.
-            let result = unsafe {
-                ffi::wt_ghostty_placements(
-                    self.ptr(),
-                    placements.as_mut_ptr(),
-                    placements.len(),
-                    &mut needed,
-                )
-            };
-            match result {
-                ffi::SUCCESS => {
-                    placements.truncate(needed);
-                    placements.sort_by_key(|p| (p.layer, p.z, p.image_id));
-                    return;
-                }
-                ffi::OUT_OF_SPACE => placements.resize(needed, Placement::default()),
-                _ => break,
-            }
-        }
-        placements.clear();
+        fill(placements, |out, cap, len| {
+            // SAFETY: valid terminal; `out` has `cap` initialized slots.
+            unsafe { ffi::wt_ghostty_placements(self.ptr(), out, cap, len) }
+        });
+        placements.sort_by_key(|p| (p.layer, p.z, p.image_id));
     }
 
     /// Refresh `frame` from the terminal's viewport.

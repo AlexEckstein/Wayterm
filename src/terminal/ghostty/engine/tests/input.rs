@@ -122,6 +122,17 @@ fn paste_is_bracketed_only_when_the_program_asks() {
     assert_eq!(engine.encode_paste("a\nb"), b"\x1b[200~a\nb\x1b[201~");
 }
 
+/// Longer than the buffer the first attempt gets, so the encoder is asked
+/// again with a bigger one.
+#[test]
+fn a_long_paste_arrives_whole() {
+    let engine = engine();
+    engine.write(b"\x1b[?2004h");
+    let text: String = ('a'..='z').cycle().take(500).collect();
+    let pasted = format!("\x1b[200~{text}\x1b[201~");
+    assert_eq!(engine.encode_paste(&text), pasted.as_bytes());
+}
+
 /// A mouse event over a 20×5 grid of 10×20-pixel cells, at the centre
 /// of cell `(col, row)`.
 fn mouse(action: u32, button: u32, mods: u32, (col, row): (u16, u16)) -> MouseEvent {

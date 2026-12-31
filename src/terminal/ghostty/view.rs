@@ -27,8 +27,8 @@ use gtk4::{gdk, glib, pango};
 
 use super::engine::{ClipboardDestination, Frame};
 use super::{INITIAL_GRID, Shared};
-use crate::terminal::TerminalEvent;
 use crate::terminal::options::GhosttyOptions;
+use crate::terminal::{TerminalEvent, rgba};
 use input::Route;
 use links::{Launcher, Link, launch_uri};
 pub use options::install_options;
@@ -381,15 +381,6 @@ struct Metrics {
     underline: (f32, f32),
     font_underline: (f32, f32),
     strike: (f32, f32),
-}
-
-fn rgba([r, g, b]: [u8; 3], alpha: f32) -> gdk::RGBA {
-    gdk::RGBA::new(
-        f32::from(r) / 255.0,
-        f32::from(g) / 255.0,
-        f32::from(b) / 255.0,
-        alpha,
-    )
 }
 
 fn pixels(pango_units: i32) -> f32 {

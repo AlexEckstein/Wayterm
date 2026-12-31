@@ -66,6 +66,13 @@ _Static_assert(WT_FORMAT_RGB == GHOSTTY_KITTY_IMAGE_FORMAT_RGB &&
                    WT_FORMAT_GRAY == GHOSTTY_KITTY_IMAGE_FORMAT_GRAY,
                "image formats");
 
+/* Where wt_ghostty_scroll goes (mirrored in ffi.rs). Rows and prompts
+ * count by its `delta`, up negative. */
+#define WT_SCROLL_TOP 0
+#define WT_SCROLL_BOTTOM 1
+#define WT_SCROLL_ROWS 2
+#define WT_SCROLL_PROMPTS 3 /* shell prompts */
+
 /* One key press for wt_ghostty_encode_key. */
 typedef struct {
   uint32_t keysym;    /* GDK keyval = X11 keysym */
@@ -386,7 +393,8 @@ WtGhostty *wt_ghostty_new(uint16_t cols, uint16_t rows) {
   return g;
 }
 
-/* Effects fire synchronously inside wt_ghostty_write and wt_ghostty_paste. */
+/* Effects fire synchronously inside wt_ghostty_write, its _to_ground form
+ * and wt_ghostty_resize (the in-band size report). */
 void wt_ghostty_set_effect(WtGhostty *g, WtEffectFn effect, void *userdata) {
   g->effect = effect;
   g->userdata = userdata;
@@ -489,18 +497,21 @@ int wt_ghostty_set_colors(WtGhostty *g, const uint8_t *fg, const uint8_t *bg,
   return r;
 }
 
-/* where: 0 = top, 1 = bottom, 2 = by `delta` rows, 3 = by `delta` shell
- * prompts (up is negative for both). */
+/* `where` is a WT_SCROLL_*. */
 void wt_ghostty_scroll(WtGhostty *g, int where, intptr_t delta) {
   GhosttyTerminalScrollViewport s = {0};
   switch (where) {
-    case 0: s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP; break;
-    case 1: s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM; break;
-    case 3:
+    case WT_SCROLL_TOP:
+      s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP;
+      break;
+    case WT_SCROLL_BOTTOM:
+      s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
+      break;
+    case WT_SCROLL_PROMPTS:
       s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT;
       s.value.delta_prompt = delta;
       break;
-    default:
+    default: /* WT_SCROLL_ROWS */
       s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
       s.value.delta = delta;
       break;
@@ -910,7 +921,7 @@ static void reveal(WtGhostty *g, const Extent *e) {
   wt_ghostty_size(g, &cols, &rows);
   if (e->first.y >= top && e->last.y < top + rows) return;
   intptr_t middle = ((intptr_t)e->first.y + (intptr_t)e->last.y) / 2;
-  wt_ghostty_scroll(g, 2, middle - rows / 2 - (intptr_t)top);
+  wt_ghostty_scroll(g, WT_SCROLL_ROWS, middle - rows / 2 - (intptr_t)top);
 }
 
 /* Make the next match of `needle` (UTF-8 as typed) current, `backward`
@@ -1354,43 +1365,90 @@ int wt_ghostty_image_pixels(WtGhostty *g, uint32_t image_id, WtPixels *out) {
   return r;
 }
 
-/* ABI checks for the Rust mirrors (ffi.rs tests). */
-size_t wt_ghostty_cell_size(void) { return sizeof(WtCell); }
-size_t wt_ghostty_frame_size(void) { return sizeof(WtFrame); }
-size_t wt_ghostty_span_size(void) { return sizeof(WtSpan); }
-size_t wt_ghostty_placement_size(void) { return sizeof(WtPlacement); }
-size_t wt_ghostty_pixels_size(void) { return sizeof(WtPixels); }
-/* The size alone misses a field moved into the padding. */
-size_t wt_ghostty_cell_grapheme_offset(void) {
-  return offsetof(WtCell, grapheme);
+/* ABI checks for the Rust mirrors (engine tests). */
+
+/* Every struct that crosses, either way: its size, then where each field
+ * sits. The size alone misses a field moved into the padding, or two of one
+ * size that changed places. */
+const size_t *wt_ghostty_layout(size_t *len) {
+#define AT(type, field) offsetof(type, field)
+  static const size_t layout[] = {
+      sizeof(WtCell), AT(WtCell, codepoint), AT(WtCell, fg), AT(WtCell, bg),
+      AT(WtCell, underline_rgb), AT(WtCell, flags), AT(WtCell, has_bg),
+      AT(WtCell, underline_has_rgb), AT(WtCell, underline),
+      AT(WtCell, grapheme_len), AT(WtCell, link), AT(WtCell, wraps),
+      AT(WtCell, grapheme),
+
+      sizeof(WtFrame), AT(WtFrame, cols), AT(WtFrame, rows),
+      AT(WtFrame, cursor_x), AT(WtFrame, cursor_y),
+      AT(WtFrame, cursor_visible), AT(WtFrame, fg), AT(WtFrame, bg),
+      AT(WtFrame, cursor_rgb), AT(WtFrame, cursor_has_rgb),
+      AT(WtFrame, cursor_style), AT(WtFrame, cursor_blinking),
+      AT(WtFrame, continued),
+
+      sizeof(WtSpan), AT(WtSpan, row), AT(WtSpan, start), AT(WtSpan, end),
+      AT(WtSpan, current),
+
+      sizeof(WtPlacement), AT(WtPlacement, generation),
+      AT(WtPlacement, image_id), AT(WtPlacement, z), AT(WtPlacement, col),
+      AT(WtPlacement, row), AT(WtPlacement, offset_x),
+      AT(WtPlacement, offset_y), AT(WtPlacement, width),
+      AT(WtPlacement, height), AT(WtPlacement, source_x),
+      AT(WtPlacement, source_y), AT(WtPlacement, source_width),
+      AT(WtPlacement, source_height), AT(WtPlacement, layer),
+
+      sizeof(WtPixels), AT(WtPixels, data), AT(WtPixels, len),
+      AT(WtPixels, width), AT(WtPixels, height), AT(WtPixels, format),
+
+      sizeof(WtKey), AT(WtKey, keysym), AT(WtKey, keycode),
+      AT(WtKey, unshifted), AT(WtKey, latin), AT(WtKey, mods),
+      AT(WtKey, utf8), AT(WtKey, utf8_len),
+
+      sizeof(WtMouse), AT(WtMouse, action), AT(WtMouse, button),
+      AT(WtMouse, mods), AT(WtMouse, x), AT(WtMouse, y), AT(WtMouse, width),
+      AT(WtMouse, height), AT(WtMouse, cell_w), AT(WtMouse, cell_h),
+      AT(WtMouse, any_pressed),
+  };
+#undef AT
+  *len = sizeof layout / sizeof layout[0];
+  return layout;
 }
-size_t wt_ghostty_cell_grapheme_len_offset(void) {
-  return offsetof(WtCell, grapheme_len);
+
+/* C's value of every code that crosses, in ffi.rs's order: this file's own,
+ * and those of libghostty-vt's that ffi.rs repeats. */
+const int64_t *wt_ghostty_codes(size_t *len) {
+  static const int64_t codes[] = {
+      GHOSTTY_SUCCESS, GHOSTTY_OUT_OF_SPACE, GHOSTTY_NO_VALUE,
+      WT_EFFECT_PTY, WT_EFFECT_BELL, WT_EFFECT_PWD,
+      WT_EFFECT_CLIPBOARD_SYSTEM, WT_EFFECT_CLIPBOARD_PRIMARY,
+      WT_CELL_BOLD, WT_CELL_ITALIC, WT_CELL_STRIKE, WT_CELL_INVERSE,
+      WT_CELL_SELECTED, WT_CELL_INVISIBLE, WT_CELL_FAINT, WT_CELL_BLINK,
+      GHOSTTY_CURSOR_STYLE_BAR, GHOSTTY_CURSOR_STYLE_BLOCK,
+      GHOSTTY_CURSOR_STYLE_UNDERLINE, GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW,
+      GHOSTTY_SGR_UNDERLINE_NONE, GHOSTTY_SGR_UNDERLINE_SINGLE,
+      GHOSTTY_SGR_UNDERLINE_DOUBLE, GHOSTTY_SGR_UNDERLINE_CURLY,
+      GHOSTTY_SGR_UNDERLINE_DOTTED, GHOSTTY_SGR_UNDERLINE_DASHED,
+      WT_PAST_LATIN,
+      WT_MOD_SHIFT, WT_MOD_CTRL, WT_MOD_ALT, WT_MOD_SUPER,
+      WT_MOUSE_PRESS, WT_MOUSE_RELEASE, WT_MOUSE_MOTION,
+      WT_BUTTON_NONE, WT_BUTTON_LEFT, WT_BUTTON_RIGHT, WT_BUTTON_MIDDLE,
+      WT_BUTTON_WHEEL_UP, WT_BUTTON_WHEEL_DOWN, WT_BUTTON_WHEEL_LEFT,
+      WT_BUTTON_WHEEL_RIGHT,
+      WT_SCROLL_TOP, WT_SCROLL_BOTTOM, WT_SCROLL_ROWS, WT_SCROLL_PROMPTS,
+      WT_LAYER_BELOW_BG, WT_LAYER_BELOW_TEXT, WT_LAYER_ABOVE_TEXT,
+      WT_KITTY_STORAGE_LIMIT,
+      WT_FORMAT_RGB, WT_FORMAT_RGBA, WT_FORMAT_GRAY_ALPHA, WT_FORMAT_GRAY,
+  };
+  *len = sizeof codes / sizeof codes[0];
+  return codes;
 }
-size_t wt_ghostty_placement_layer_offset(void) {
-  return offsetof(WtPlacement, layer);
-}
-size_t wt_ghostty_pixels_format_offset(void) {
-  return offsetof(WtPixels, format);
-}
+
 /* The limit a terminal really has, for the mirror of it. */
 uint64_t wt_ghostty_storage_limit(WtGhostty *g) {
   uint64_t limit = 0;
   ghostty_terminal_get(g->terminal,
                        GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_STORAGE_LIMIT, &limit);
   return limit;
-}
-
-size_t wt_ghostty_cell_link_offset(void) { return offsetof(WtCell, link); }
-size_t wt_ghostty_cell_wraps_offset(void) { return offsetof(WtCell, wraps); }
-size_t wt_ghostty_cell_underline_offset(void) {
-  return offsetof(WtCell, underline);
-}
-size_t wt_ghostty_cell_underline_rgb_offset(void) {
-  return offsetof(WtCell, underline_rgb);
-}
-size_t wt_ghostty_cell_underline_has_rgb_offset(void) {
-  return offsetof(WtCell, underline_has_rgb);
 }
 
 static void rgb(uint8_t out[3], GhosttyColorRgb c) {

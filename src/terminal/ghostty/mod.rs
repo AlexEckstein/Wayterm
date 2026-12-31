@@ -23,13 +23,20 @@ use gtk4::{Widget, pango};
 use tokio::sync::mpsc;
 
 use super::backend::{
-    TerminalBackend, TerminalEvent, TerminalFeatures, clamp_opacity, mark_translucent,
+    EventSender, TerminalBackend, TerminalEvent, TerminalFeatures, clamp_opacity, mark_translucent,
 };
 use super::color_scheme;
-use super::vte::{EventSender, MAX_WAITING_EVENTS};
+use super::vte::MAX_WAITING_EVENTS;
 use engine::{ClipboardDestination, Effect, Engine, Scroll};
 use view::GhosttyView;
 pub use view::install_options;
+
+/// The linked libghostty-vt's version, such as `1.0.0`.
+pub fn version() -> String {
+    // SAFETY: a static NUL-terminated string the library owns.
+    let version = unsafe { std::ffi::CStr::from_ptr(ffi::wt_ghostty_version()) };
+    version.to_string_lossy().into_owned()
+}
 
 /// The grid a backend starts with, before its widget is allocated.
 const INITIAL_GRID: (u16, u16) = (80, 24);

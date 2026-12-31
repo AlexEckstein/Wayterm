@@ -75,7 +75,7 @@ not captured either.
 | `transport::jump` | a dial through a jump host starting and how it ended; the fall back to `ssh -W` (doc 04 §Jump hosts) |
 | `transport::forward` | a rule's listener starting and stopping; a bind or a channel open that failed; a rule skipped for its kind (doc 04 §Port forwarding) |
 | `sftp::task`, `sftp::local`, `sftp::transfer` | an SFTP session opened or failing to open; each upload and download (a local tab's copies under `sftp::local`) starting, finishing (bytes, duration), failing (error, duration) or being cancelled, with its local and remote path (one cancelled before its turn never starts and leaves no line, doc 07 §Transfers) |
-| `terminal::backend` | Ghostty asked for and VTE built instead (doc 02 §Backend selection) |
+| `terminal::factory` | Ghostty asked for and VTE built instead (doc 02 §Backend selection) |
 | `terminal::options` | a color row that is not `#rrggbb`, with its key and value; a blank row is unset, not logged (doc 02 §View options) |
 | `terminal::ghostty` | a program's clipboard write that was dropped, with its size and never its contents; a link refused or failing to open, without the URI; a color scheme the engine refused (doc 02 §GhosttyBackend) |
 | `ui::appearance` | a scheme row (`default_color_scheme`, `vte.color_scheme`, `ghostty.color_scheme`) naming no scheme, with its key and value, and a session's override naming none, with the session's id and value, when its terminal is set up (doc 02 §Color schemes); the desktop's light/dark preference changing; no session bus, settings portal or theme directory watch to follow, and a GTK that cannot take the window's theme variant (doc 13 §Window theme) |

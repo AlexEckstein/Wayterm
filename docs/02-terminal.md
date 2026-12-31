@@ -69,10 +69,10 @@ orchestration decision.
 
 ## Backend selection
 
-`create_terminal_for(kind)` builds the backend and its event channel
-together and returns a `TerminalHandle { backend, events }`; the receiver
-goes to the transport pump (doc 03 §Wiring). `create_terminal()` builds the
-installed preference.
+`create_terminal_for(kind)` (`src/terminal/factory.rs`) builds the
+backend and its event channel together and returns a `TerminalHandle
+{ backend, events }`; the receiver goes to the transport pump (doc 03
+§Wiring). `create_terminal()` builds the installed preference.
 
 - VTE is the default and the fallback.
 - Settings' General page shows a "Ghostty terminal" check box that
@@ -329,9 +329,10 @@ To add a setting:
 A shell may report its directory at each prompt with OSC 7
 (`file://host/path`, percent-encoded). Every terminal tab, SSH, local or
 serial and on either backend, keeps the last report on its page:
-`finish_connect` (`src/ui/tabs/terminal.rs`) connects to VTE's
+`finish_connect` (`src/ui/tabs/terminal.rs`) connects the widget with
+`widget::connect_directory` (`src/terminal/widget.rs`), which hooks VTE's
 `current-directory-uri-changed` signal or the Ghostty view's
-`connect_directory` hook, so `TerminalBackend` and `TerminalEvent` are
+`connect_directory`, so `TerminalBackend` and `TerminalEvent` are
 unchanged. `SessionTab::shell_directory_for_page` returns it.
 
 - **Decoded.** Both backends pass the raw URI on; the tab keeps the
@@ -352,9 +353,9 @@ it follows the same signals itself, and also probes, on SSH tabs only.
 ## FakeBackend
 
 `src/terminal/fake.rs`: an in-memory backend with no widget that records
-every `write`, `send_input` and interaction call, so the pump, the
-bridge, macro playback and terminal-action routing are tested without a
-display. Clones share the recordings.
+every `write`, `send_input` and interaction call but `set_size` and
+`reset`, so the pump, the bridge, macro playback and terminal-action
+routing are tested without a display. Clones share the recordings.
 
 ## GhosttyBackend
 
@@ -366,13 +367,13 @@ says so (§Backend selection).
 `src/terminal/ghostty/`:
 
 - **FFI.** `shim.c` wraps the C API, whose sized structs and tagged unions
-  stay on the C side; `ffi.rs` declares only the shim's plain functions
-  and five flat structs (a cell, a frame, a span of search highlight, an
-  image placement, an image's pixels), checked against the C compiler by
-  unit tests: their sizes, and where the cell's grapheme, link, wrap and
-  underline fields, and the fields after any padding, sit. `build.rs`
-  compiles the shim and links the library statically (§libghostty-vt
-  pin); nothing beyond libc is needed.
+  stay on the C side; `ffi.rs` declares only the shim's plain functions,
+  seven flat structs (a cell, a frame, a span of search highlight, an image
+  placement, an image's pixels, a key press, a mouse event) and the codes
+  that cross. A unit test checks every struct's size and field offsets, and
+  every code, against the C compiler. `build.rs` compiles the shim and
+  links the library statically (§libghostty-vt pin); nothing beyond libc is
+  needed.
 - **`Engine`.** The safe owner of one terminal, with no display: VT
   parsing, resize with reflow, scrollback limit, viewport scrolling,
   selection, search, plain-text export, key, paste, mouse and focus
@@ -432,7 +433,7 @@ says so (§Backend selection).
   and sends the in-band size report to a program that asked for it (mode
   2048). A connect requests its PTY with the grid of the view's first
   allocation (`GhosttyView::grid`), as it reads VTE's row and column
-  counts.
+  counts, both through `widget::measured_grid`.
 - **Cursor.** It takes the shape the terminal asks for: block, underline
   or bar, per DECSCUSR, starting from the configured default (§View
   options). The block swaps its cell's colors. The others are
@@ -625,10 +626,11 @@ says so (§Backend selection).
   state stays as it is. Ctrl+Shift+O selects one command's output onto
   PRIMARY: scrolled back, the output that follows the viewport's top
   down to the next prompt; at the bottom, the last output above the
-  cursor up. Without marks the selection is left alone. None of these
-  keys reaches the program (`scroll_key` and `select_output_key` in
-  `view/input.rs`, `Scroll::Prompts` and `Engine::select_output` in
-  `engine.rs`).
+  cursor up. Without marks the selection is left alone. On a key of
+  another script, the O of that chord is the key a Latin layout types O
+  on. None of these keys reaches the program (`scroll_key` and
+  `select_output_key` in `view/input.rs`, `Scroll::Prompts` and
+  `Engine::select_output` in `engine.rs`).
 - **Program clipboard.** An OSC 52 write sets a GTK clipboard, so a remote
   Neovim yank or tmux copy reaches the desktop: `p` and `s` go to PRIMARY,
   `c` and any other selection letter to the system clipboard. OSC 1337
@@ -662,7 +664,8 @@ says so (§Backend selection).
   in for VTE's `commit`, `contents-changed` and
   `current-directory-uri-changed` signals, which the SFTP sidebar
   follows the shell by (doc 07 §Following the shell); the directory
-  hook also feeds the tab's kept directory (§Reported directory).
+  hook also feeds the tab's kept directory (§Reported directory). The
+  tab reaches either backend's through `src/terminal/widget.rs`.
 - **Color schemes.** `set_color_scheme` looks the name up as VTE does
   (§Color schemes) and makes the palette's foreground, background, cursor
   and 16 ANSI colors libghostty-vt's default colors, with the custom colors
@@ -890,7 +893,8 @@ power, VTE 0.84.1, two runs agreeing within 10%:
   the text under the cursor takes its cell's background color, since
   libghostty-vt has no cursor text color (the scheme's matches the
   default background in both palettes, so only a cell a program colored
-  differs from VTE).
+  differs from VTE). With only a non-Latin layout configured,
+  Ctrl+Shift+O reaches the program.
 - **Ghostty input methods:** no surrounding text is offered, so an input
   method that reads or edits the text around the cursor works without it.
   Unfinished text covers what is under it rather than pushing it aside.
