@@ -161,6 +161,9 @@ mod keyring_cleanup_tests {
             .unwrap_or_else(|| panic!("no warning about the secrets in: {output}"));
         assert!(line.contains("WARN"), "{line}");
         assert!(line.contains("session=42"), "{line}");
+        // The refused unlock is logged too, and no source comes after the
+        // keyring here.
+        assert!(!output.contains("next source"), "{output}");
     }
 
     #[test]

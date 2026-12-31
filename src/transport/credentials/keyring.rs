@@ -338,7 +338,7 @@ impl KeyringSource {
                     provider = "keyring",
                     session = %self.session_id,
                     error = %reason,
-                    "the keyring stays locked; the next source answers"
+                    "the keyring stays locked"
                 );
                 false
             }
