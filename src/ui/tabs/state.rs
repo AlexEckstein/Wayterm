@@ -20,7 +20,8 @@ pub struct TabState {
     pub label: String,
     /// The user gave the tab this name with Rename Tab. A session's tab
     /// restores under it; without this it takes its session's name as it is
-    /// by then.
+    /// by then. Written only when set.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub renamed: bool,
     /// Unix millis; restored tabs keep their age.
     pub created_at: i64,
