@@ -258,10 +258,10 @@ fn ask_unknown_cert(
     run_on_gtk_main_thread(ask).flatten()
 }
 
-/// Resolve the password, then the certificate, then spawn. Blocks on the
-/// prompts and the probe, so it runs on the blocking pool. `base` is the
-/// session's spec without a certificate pin. Once `cancel` fires, nothing
-/// more is asked or started.
+/// Read the trust store, resolve the password, then the certificate, then
+/// spawn. Blocks on the prompts and the probe, so it runs on the blocking
+/// pool. `base` is the session's spec without a certificate pin. Once
+/// `cancel` fires, nothing more is asked or started.
 fn dial(
     env: &DialEnv,
     base: RdpSpec,
@@ -269,6 +269,14 @@ fn dial(
     creds: &CredentialManager,
     cancel: &CancellationToken,
 ) -> Dial {
+    // Fail closed: an unreadable store is not first contact. Treating it as
+    // one would re-prompt for — and let the user re-pin — a host whose
+    // stored pin we merely failed to read. Read it before asking anything,
+    // so an unreadable store never costs the user a password prompt.
+    let stored = match rdp_trust_lookup(&env.db, &base.host, base.port) {
+        Ok(stored) => stored,
+        Err(err) => return Dial::Failed(format!("RDP trust store unreadable: {err}")),
+    };
     let saved = creds
         .lookup_saved(PASSWORD_SECRET)
         .map(|saved| saved.secret);
@@ -281,13 +289,6 @@ fn dial(
     let binary = match &env.freerdp {
         Ok(binary) => binary,
         Err(message) => return Dial::Failed(message.clone()),
-    };
-    // Fail closed: an unreadable store is not first contact. Treating it as
-    // one would re-prompt for — and let the user re-pin — a host whose
-    // stored pin we merely failed to read.
-    let stored = match rdp_trust_lookup(&env.db, &base.host, base.port) {
-        Ok(stored) => stored,
-        Err(err) => return Dial::Failed(format!("RDP trust store unreadable: {err}")),
     };
     let pinned = match stored {
         // Known host: pass-through spawn, xfreerdp enforces the pin.
