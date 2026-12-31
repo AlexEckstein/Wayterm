@@ -71,6 +71,12 @@ pub const BUTTON_WHEEL_DOWN: u32 = 5;
 pub const BUTTON_WHEEL_LEFT: u32 = 6;
 pub const BUTTON_WHEEL_RIGHT: u32 = 7;
 
+/// Where `wt_ghostty_scroll` goes; rows and prompts count by its `delta`.
+pub const SCROLL_TOP: c_int = 0;
+pub const SCROLL_BOTTOM: c_int = 1;
+pub const SCROLL_ROWS: c_int = 2;
+pub const SCROLL_PROMPTS: c_int = 3;
+
 pub const LAYER_BELOW_BG: u8 = 0;
 pub const LAYER_BELOW_TEXT: u8 = 1;
 pub const LAYER_ABOVE_TEXT: u8 = 2;

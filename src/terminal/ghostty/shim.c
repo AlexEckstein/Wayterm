@@ -66,6 +66,13 @@ _Static_assert(WT_FORMAT_RGB == GHOSTTY_KITTY_IMAGE_FORMAT_RGB &&
                    WT_FORMAT_GRAY == GHOSTTY_KITTY_IMAGE_FORMAT_GRAY,
                "image formats");
 
+/* Where wt_ghostty_scroll goes (mirrored in ffi.rs). Rows and prompts
+ * count by its `delta`, up negative. */
+#define WT_SCROLL_TOP 0
+#define WT_SCROLL_BOTTOM 1
+#define WT_SCROLL_ROWS 2
+#define WT_SCROLL_PROMPTS 3 /* shell prompts */
+
 /* One key press for wt_ghostty_encode_key. */
 typedef struct {
   uint32_t keysym;    /* GDK keyval = X11 keysym */
@@ -489,18 +496,21 @@ int wt_ghostty_set_colors(WtGhostty *g, const uint8_t *fg, const uint8_t *bg,
   return r;
 }
 
-/* where: 0 = top, 1 = bottom, 2 = by `delta` rows, 3 = by `delta` shell
- * prompts (up is negative for both). */
+/* `where` is a WT_SCROLL_*. */
 void wt_ghostty_scroll(WtGhostty *g, int where, intptr_t delta) {
   GhosttyTerminalScrollViewport s = {0};
   switch (where) {
-    case 0: s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP; break;
-    case 1: s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM; break;
-    case 3:
+    case WT_SCROLL_TOP:
+      s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP;
+      break;
+    case WT_SCROLL_BOTTOM:
+      s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
+      break;
+    case WT_SCROLL_PROMPTS:
       s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT;
       s.value.delta_prompt = delta;
       break;
-    default:
+    default: /* WT_SCROLL_ROWS */
       s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
       s.value.delta = delta;
       break;
@@ -910,7 +920,7 @@ static void reveal(WtGhostty *g, const Extent *e) {
   wt_ghostty_size(g, &cols, &rows);
   if (e->first.y >= top && e->last.y < top + rows) return;
   intptr_t middle = ((intptr_t)e->first.y + (intptr_t)e->last.y) / 2;
-  wt_ghostty_scroll(g, 2, middle - rows / 2 - (intptr_t)top);
+  wt_ghostty_scroll(g, WT_SCROLL_ROWS, middle - rows / 2 - (intptr_t)top);
 }
 
 /* Make the next match of `needle` (UTF-8 as typed) current, `backward`

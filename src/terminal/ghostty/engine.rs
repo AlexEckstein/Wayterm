@@ -260,10 +260,10 @@ impl Engine {
 
     pub fn scroll(&self, scroll: Scroll) {
         let (place, delta) = match scroll {
-            Scroll::Top => (0, 0),
-            Scroll::Bottom => (1, 0),
-            Scroll::By(rows) => (2, rows),
-            Scroll::Prompts(prompts) => (3, prompts),
+            Scroll::Top => (ffi::SCROLL_TOP, 0),
+            Scroll::Bottom => (ffi::SCROLL_BOTTOM, 0),
+            Scroll::By(rows) => (ffi::SCROLL_ROWS, rows),
+            Scroll::Prompts(prompts) => (ffi::SCROLL_PROMPTS, prompts),
         };
         // SAFETY: valid terminal.
         unsafe { ffi::wt_ghostty_scroll(self.ptr(), place, delta) };
