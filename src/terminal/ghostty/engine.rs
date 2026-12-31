@@ -7,7 +7,7 @@ mod frame;
 mod png;
 
 use std::cell::RefCell;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int};
 use std::ptr::NonNull;
 use std::sync::Once;
 
@@ -18,7 +18,6 @@ pub use super::ffi::{
 };
 use crate::terminal::color_scheme::{ColorScheme, Rgb};
 pub use effects::{ClipboardDestination, Effect};
-use effects::{on_effect, on_notification};
 pub(super) use frame::push_cluster;
 pub use frame::{Frame, Pixels};
 use png::decode_png;
@@ -116,14 +115,7 @@ impl Engine {
         let effects: Box<RefCell<Vec<Effect>>> = Box::default();
         // SAFETY: the box outlives the terminal (see Drop: the terminal is
         // freed first, while `effects` is still alive).
-        unsafe {
-            ffi::wt_ghostty_set_effect(
-                raw.as_ptr(),
-                Some(on_effect),
-                &*effects as *const RefCell<Vec<Effect>> as *mut c_void,
-            );
-            ffi::wt_ghostty_set_notification(raw.as_ptr(), Some(on_notification));
-        }
+        unsafe { effects::listen(raw.as_ptr(), &effects) };
         Some(Self {
             raw,
             effects,
