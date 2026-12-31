@@ -527,7 +527,9 @@ impl GhosttyView {
             self.queue_draw();
             return true;
         }
-        if select_output_key(keyval, state) {
+        let unshifted = self.unshifted(keyval, keycode);
+        let latin = self.latin(keycode);
+        if select_output_key(keyval, unshifted, latin, state) {
             if shared.engine.select_output() {
                 self.copy_primary();
                 self.queue_draw();
@@ -535,8 +537,6 @@ impl GhosttyView {
             return true;
         }
         let mods = mods(state);
-        let unshifted = self.unshifted(keyval, keycode);
-        let latin = self.latin(keycode);
         let bytes =
             shared
                 .engine
@@ -682,9 +682,21 @@ fn scroll_key(keyval: gdk::Key, state: gdk::ModifierType, rows: u16) -> Option<S
     }
 }
 
-/// Ctrl+Shift+O selects a command's output.
-fn select_output_key(keyval: gdk::Key, state: gdk::ModifierType) -> bool {
-    ctrl_shift(state) && matches!(keyval, gdk::Key::O | gdk::Key::o)
+/// Ctrl+Shift+O selects a command's output. A key that types a Latin letter
+/// stays that letter. On a key of another script (`unshifted`, what it types
+/// with no modifier), O is where a Latin layout types it (`latin`, see
+/// [`latin_keyval`]), as for the encoder's Ctrl chords.
+fn select_output_key(
+    keyval: gdk::Key,
+    unshifted: u32,
+    latin: u32,
+    state: gdk::ModifierType,
+) -> bool {
+    let is_o = match keyval.to_unicode() {
+        Some(letter) if letter.is_ascii_alphabetic() => letter.eq_ignore_ascii_case(&'o'),
+        _ => unshifted >= ffi::PAST_LATIN && latin == gdk::Key::o.into_glib(),
+    };
+    ctrl_shift(state) && is_o
 }
 
 #[cfg(test)]
@@ -870,12 +882,41 @@ mod tests {
             assert_eq!(up(state), None, "{state:?}");
         }
 
-        assert!(select_output_key(gdk::Key::O, ctrl | shift));
+        let (own, latin) = (u32::from('o'), gdk::Key::o.into_glib());
+        let chord = |keyval, state| select_output_key(keyval, own, latin, state);
+        assert!(chord(gdk::Key::O, ctrl | shift));
         // Caps Lock turns the letter back to lower case.
-        assert!(select_output_key(gdk::Key::o, ctrl | shift | lock));
-        assert!(!select_output_key(gdk::Key::O, shift));
-        assert!(!select_output_key(gdk::Key::o, ctrl));
-        assert!(!select_output_key(gdk::Key::O, ctrl | shift | alt));
-        assert!(!select_output_key(gdk::Key::P, ctrl | shift));
+        assert!(chord(gdk::Key::o, ctrl | shift | lock));
+        assert!(!chord(gdk::Key::O, shift));
+        assert!(!chord(gdk::Key::o, ctrl));
+        assert!(!chord(gdk::Key::O, ctrl | shift | alt));
+        let (own, latin) = (u32::from('p'), gdk::Key::p.into_glib());
+        assert!(!select_output_key(gdk::Key::P, own, latin, ctrl | shift));
+    }
+
+    #[test]
+    fn ctrl_shift_o_goes_by_the_latin_key_on_a_key_of_another_script() {
+        use gdk::Key;
+        let keys = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK;
+        // What the key types with Shift and without, and what a Latin layout
+        // types on it.
+        let chord = |keyval, unshifted: char, latin: Key| {
+            select_output_key(keyval, unshifted.into(), latin.into_glib(), keys)
+        };
+        // Russian, and Arabic, whose Shift there types a sign of Latin-1.
+        assert!(chord(Key::Cyrillic_SHCHA, 'щ', Key::o), "Russian");
+        assert!(chord(Key::multiply, 'خ', Key::o), "Arabic");
+        // Another key of those layouts.
+        assert!(!chord(Key::Cyrillic_ZE, 'з', Key::p));
+        // A Latin letter stays itself: Dvorak beside QWERTY, and Hebrew's
+        // capitals with Shift beside Dvorak.
+        assert!(!chord(Key::R, 'r', Key::o), "Dvorak");
+        assert!(!chord(Key::S, 'ד', Key::o), "Hebrew");
+        // A letter outside ASCII on a Latin layout is not another script:
+        // German beside Colemak.
+        assert!(!chord(Key::Odiaeresis, 'ö', Key::o), "German");
+        // With no Latin layout there is nothing to go by.
+        let alone = select_output_key(Key::Cyrillic_SHCHA, u32::from('щ'), 0, keys);
+        assert!(!alone);
     }
 }

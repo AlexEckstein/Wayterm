@@ -2005,6 +2005,10 @@ fn shell_marks(
     let selected = backend.selected_text().expect("the command's output");
     assert!(selected.starts_with("second 0\n"), "{selected:?}");
     assert_eq!(primary().as_deref(), Some(selected.as_str()));
+    // On a Cyrillic layout, by the key the US layout types O on.
+    view.shared().unwrap().engine.clear_selection();
+    assert!(view.key(gdk::Key::Cyrillic_SHCHA, 32, keys));
+    assert_eq!(backend.selected_text().as_deref(), Some(selected.as_str()));
 
     // The keys are local: the selection survives and nothing is sent.
     assert!(

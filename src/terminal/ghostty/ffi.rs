@@ -49,6 +49,10 @@ pub const UNDERLINE_CURLY: u8 = 3;
 pub const UNDERLINE_DOTTED: u8 = 4;
 pub const UNDERLINE_DASHED: u8 = 5;
 
+/// shim.c's `WT_PAST_LATIN`: a key that types this codepoint or a later one
+/// with no modifier is not on a Latin layout.
+pub const PAST_LATIN: u32 = 0x250;
+
 pub const MOD_SHIFT: u32 = 1 << 0;
 pub const MOD_CTRL: u32 = 1 << 1;
 pub const MOD_ALT: u32 = 1 << 2;
