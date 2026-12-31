@@ -14,7 +14,7 @@ use crate::store::SessionStore;
 use crate::terminal::options::{RowChoice, color_row as stored_color};
 use crate::terminal::rgba;
 use crate::ui::settings::apply::save_and_apply;
-use crate::ui::settings::{described, row};
+use crate::ui::settings::{described, row, switch_list_row};
 use crate::ui::widgets::release_wheel;
 
 /// A row's title and subtitle.
@@ -130,17 +130,11 @@ pub(super) fn switch_row(
     on: bool,
     key: &'static str,
 ) -> gtk4::ListBoxRow {
-    let switch = gtk4::Switch::builder()
-        .active(on)
-        .valign(gtk4::Align::Center)
-        .build();
-    let text = described(title, Some(subtitle), &switch);
     let store = Rc::clone(store);
-    switch.connect_active_notify(move |switch| {
-        let value = if switch.is_active() { "1" } else { "0" };
+    switch_list_row(title, subtitle, on, move |on| {
+        let value = if on { "1" } else { "0" };
         save_and_apply(&store, key, |store| store.set_setting(key, value));
-    });
-    row(&[text.upcast_ref(), switch.upcast_ref()])
+    })
 }
 
 fn spin(store_value: f64, (lowest, highest, step): Span, digits: u32) -> gtk4::SpinButton {

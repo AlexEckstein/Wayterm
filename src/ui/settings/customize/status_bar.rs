@@ -3,12 +3,10 @@
 
 use std::rc::Rc;
 
-use gtk4::prelude::*;
-
 use super::{save_status_bar_items, status_bar_items};
 use crate::store::SessionStore;
 use crate::ui::settings::apply::save_and_apply;
-use crate::ui::settings::{boxed_list, described, row};
+use crate::ui::settings::{boxed_list, switch_list_row};
 use crate::ui::status_bar::{Item, STATUS_BAR_ITEMS_SETTING};
 
 /// What showing `item` means; a host figure says it is read only while
@@ -38,17 +36,11 @@ pub(super) fn section(store: &Rc<SessionStore>) -> gtk4::ListBox {
 
 /// title over subtitle | switch.
 fn item_row(store: &Rc<SessionStore>, item: Item, on: bool) -> gtk4::ListBoxRow {
-    let switch = gtk4::Switch::builder()
-        .active(on)
-        .valign(gtk4::Align::Center)
-        .build();
-    let text = described(item.title(), Some(subtitle(item)), &switch);
     let store = Rc::clone(store);
-    switch.connect_active_notify(move |switch| {
-        let items = status_bar_items(&store).with(item, switch.is_active());
+    switch_list_row(item.title(), subtitle(item), on, move |on| {
+        let items = status_bar_items(&store).with(item, on);
         save_and_apply(&store, STATUS_BAR_ITEMS_SETTING, |store| {
             save_status_bar_items(store, items)
         });
-    });
-    row(&[text.upcast_ref(), switch.upcast_ref()])
+    })
 }

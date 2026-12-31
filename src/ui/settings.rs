@@ -188,6 +188,23 @@ fn row(children: &[&gtk4::Widget]) -> gtk4::ListBoxRow {
         .build()
 }
 
+/// title over subtitle | switch, initially `on`; `flipped` runs on each
+/// change with the switch's new state.
+fn switch_list_row(
+    title: &str,
+    subtitle: &str,
+    on: bool,
+    flipped: impl Fn(bool) + 'static,
+) -> gtk4::ListBoxRow {
+    let switch = gtk4::Switch::builder()
+        .active(on)
+        .valign(gtk4::Align::Center)
+        .build();
+    let text = described(title, Some(subtitle), &switch);
+    switch.connect_active_notify(move |switch| flipped(switch.is_active()));
+    row(&[text.upcast_ref(), switch.upcast_ref()])
+}
+
 /// `title` over a dimmed `subtitle` (when given), labelling and describing
 /// `control` for assistive technology.
 fn described(title: &str, subtitle: Option<&str>, control: &impl IsA<gtk4::Widget>) -> gtk4::Box {

@@ -21,6 +21,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 
 pub use super::apply::apply;
+use super::apply::save_and_apply;
 use crate::store::SessionStore;
 use crate::terminal::{BackendKind, DEFAULT_BACKEND_SETTING, GHOSTTY_COMPILED};
 use crate::ui::panels::sftp_sidebar;
@@ -147,20 +148,10 @@ pub fn page(store: Rc<SessionStore>) -> gtk4::Widget {
 
 /// title over subtitle | switch.
 fn toggle_row(toggle: Toggle, on: bool, store: &Rc<SessionStore>) -> gtk4::ListBoxRow {
-    let switch = gtk4::Switch::builder()
-        .active(on)
-        .valign(gtk4::Align::Center)
-        .build();
-    let text = super::described(toggle.title, Some(toggle.subtitle), &switch);
     let store = Rc::clone(store);
-    switch.connect_active_notify(move |switch| {
-        if let Err(err) = save(&store, toggle.key, switch.is_active()) {
-            tracing::warn!(key = %toggle.key, error = %err, "failed to save setting");
-            return;
-        }
-        apply(&store);
-    });
-    super::row(&[text.upcast_ref(), switch.upcast_ref()])
+    super::switch_list_row(toggle.title, toggle.subtitle, on, move |on| {
+        save_and_apply(&store, toggle.key, |store| save(store, toggle.key, on));
+    })
 }
 
 /// title over subtitle | Clear. Insensitive while no reminder is silenced.
@@ -230,11 +221,9 @@ fn backend_row(store: &Rc<SessionStore>) -> gtk4::ListBoxRow {
         } else {
             BackendKind::Vte
         };
-        if let Err(err) = save_backend(&store, kind) {
-            tracing::warn!(key = %DEFAULT_BACKEND_SETTING, error = %err, "failed to save setting");
-            return;
-        }
-        apply(&store);
+        save_and_apply(&store, DEFAULT_BACKEND_SETTING, |store| {
+            save_backend(store, kind)
+        });
     });
     let row = super::row(&[check.upcast_ref(), text.upcast_ref()]);
     if !GHOSTTY_COMPILED && let Some(line) = row.child() {
