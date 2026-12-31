@@ -106,10 +106,13 @@ the login shell or tmux (§Tmux session persistence), and splits the
 channel: the reader task owns the read half, `write`/`resize` use the write
 half. stderr is shown inline with stdout.
 
-The PTY request asks for a reply, which `connect` does not wait for, so a
-server that never sends one holds nothing up. A refusal (a `no-pty` key,
-say) is noted in the terminal as it arrives, and the session goes on
-without a PTY, as OpenSSH's does.
+The PTY request and the one that starts the shell or tmux each ask for a
+reply, which `connect` does not wait for, so a server that never sends one
+holds nothing up. Replies come in the order of the requests, which is how
+the two are told apart. A refused PTY (a `no-pty` key, say) is noted in
+the terminal as it arrives, and the session goes on without one, as
+OpenSSH's does. Without its shell, or tmux, there is no session: the
+refusal ends the tab with an `Error` that says so, and nothing redials it.
 
 The `sftp` subsystem (doc 07) is asked for before its channel is handed
 out: a refusal is an error at once and closes the channel. A server that
