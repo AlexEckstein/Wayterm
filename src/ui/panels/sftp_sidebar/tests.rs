@@ -1,9 +1,9 @@
 //! Display-free tests for the SFTP sidebar's model layer (doc 07).
 //!
 //! Everything exercised here is pure: row mapping, column formatting, the
-//! toolbar enable/disable rules, the `text/uri-list` fallback, the pending
-//! command queue and the whole [`SftpView`] state machine. The GTK layer only
-//! renders a view, so none of it needs a display.
+//! toolbar enable/disable rules, the `text/uri-list` fallback and the whole
+//! [`SftpView`] state machine. The GTK layer only renders a view, so none of
+//! it needs a display.
 
 use std::path::PathBuf;
 
