@@ -675,7 +675,7 @@ CREATE TABLE IF NOT EXISTS sessions (
                                               -- THROUGH the referenced session (doc 04).
                                               -- v1: max depth 1, enforced in UI + connect logic.
     forward_rules   TEXT,                     -- JSON array, doc 04 §Port forwarding:
-                                              -- [{type:"local", bind:"127.0.0.1:8080",
+                                              -- [{kind:"local", bind_addr:"127.0.0.1", bind_port:8080,
                                               --   remote_host:"web1.lan", remote_port:80, enabled:true}]
     host_keys       TEXT,                     -- JSON array, doc 04 §Host key verification:
                                               -- [{key_type:"ssh-ed25519", key:"<base64, unpadded>"}]
