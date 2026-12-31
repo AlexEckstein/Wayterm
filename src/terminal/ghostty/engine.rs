@@ -106,6 +106,27 @@ unsafe extern "C" fn on_notification(
     }
 }
 
+/// Run a shim call that writes into `out` and says how many slots it needs,
+/// growing `out` once. Leaves exactly what was written, or nothing on
+/// failure.
+fn fill<T: Clone + Default>(
+    out: &mut Vec<T>,
+    mut call: impl FnMut(*mut T, usize, &mut usize) -> c_int,
+) {
+    let mut needed = 0;
+    for _ in 0..2 {
+        match call(out.as_mut_ptr(), out.len(), &mut needed) {
+            ffi::SUCCESS => {
+                out.truncate(needed);
+                return;
+            }
+            ffi::OUT_OF_SPACE => out.resize(needed, T::default()),
+            _ => break,
+        }
+    }
+    out.clear();
+}
+
 /// Take ownership of a buffer libghostty-vt allocated.
 fn take_bytes(ptr: *mut u8, len: usize) -> Vec<u8> {
     if ptr.is_null() {
@@ -386,43 +407,18 @@ impl Engine {
     /// search. Catches the search up with the terminal first.
     pub fn search_spans(&self) -> Vec<Span> {
         let mut spans = Vec::new();
-        let mut needed = 0;
-        for _ in 0..2 {
-            // SAFETY: valid terminal; `spans` has `len` initialized slots.
-            let result = unsafe {
-                ffi::wt_ghostty_search_spans(
-                    self.ptr(),
-                    spans.as_mut_ptr(),
-                    spans.len(),
-                    &mut needed,
-                )
-            };
-            match result {
-                ffi::SUCCESS => {
-                    spans.truncate(needed);
-                    return spans;
-                }
-                ffi::OUT_OF_SPACE => spans.resize(needed, Span::default()),
-                _ => break,
-            }
-        }
-        Vec::new()
+        fill(&mut spans, |out, cap, len| {
+            // SAFETY: valid terminal; `out` has `cap` initialized slots.
+            unsafe { ffi::wt_ghostty_search_spans(self.ptr(), out, cap, len) }
+        });
+        spans
     }
 
     /// Call `encode(out, cap, written)` with a buffer that grows once if the
     /// first attempt reports how much it needs.
     fn encoded(mut encode: impl FnMut(*mut c_char, usize, &mut usize) -> c_int) -> Vec<u8> {
         let mut out = vec![0u8; 128];
-        let mut written = 0;
-        let mut result = encode(out.as_mut_ptr().cast(), out.len(), &mut written);
-        if result == ffi::OUT_OF_SPACE {
-            out.resize(written, 0);
-            result = encode(out.as_mut_ptr().cast(), out.len(), &mut written);
-        }
-        if result != ffi::SUCCESS {
-            return Vec::new();
-        }
-        out.truncate(written);
+        fill(&mut out, |p, cap, written| encode(p.cast(), cap, written));
         out
     }
 
