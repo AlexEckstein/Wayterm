@@ -11,53 +11,29 @@
 //! do each backend's options, through its own install (doc 02 §View
 //! options).
 //!
-//! The desktop theme is xdg-desktop-portal's `color-scheme`
-//! ([`color_scheme::portal_color_scheme`]), read at start and followed
-//! through `SettingChanged`. Without a portal answer it falls back to
-//! GTK's own settings (`gtk_preference`), weighed with `gtk-theme-name`
-//! ([`classify_system_theme`]). Those don't track a live switch on KDE:
-//! the theme name stays `Breeze`, and the dark flag comes from
-//! `settings.ini`, which GTK reads once.
-//!
-//! The chrome: the portal's preference picks GTK's theme variant
-//! (`apply_chrome`), and `UserCss` reloads the user's
-//! `gtk-4.0/gtk.css` when it changes — KDE recolors GTK apps by rewriting
-//! the `colors.css` it imports, which GTK also reads only at startup. Main
-//! thread only.
+//! What is pushed to terminals lives here. `theme` follows the desktop's
+//! preference and draws the window chrome with it, and `user_css` reloads
+//! the user's `gtk-4.0/gtk.css` when it changes. Main thread only.
 
-use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::time::Duration;
+use std::cell::RefCell;
 
+use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{gdk, gio, glib};
 
 use crate::store::model::SessionConfig;
 use crate::terminal::color_scheme::{
     self, Brightness, DEFAULT_COLOR_SCHEME_SETTING, GHOSTTY_COLOR_SCHEME_SETTING, SchemeChoice,
-    UNKNOWN_THEME, VTE_COLOR_SCHEME_SETTING, backend_row, classify_system_theme,
+    VTE_COLOR_SCHEME_SETTING, backend_row,
 };
 use crate::terminal::{TerminalBackend, TerminalDefaults};
 use crate::ui::tabs::SessionTab;
 
-const PORTAL: &str = "org.freedesktop.portal.Desktop";
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
-const PORTAL_SETTINGS: &str = "org.freedesktop.portal.Settings";
-const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
-const COLOR_SCHEME_KEY: &str = "color-scheme";
-const PORTAL_TIMEOUT_MS: i32 = 2_000;
+mod theme;
+mod user_css;
 
-/// GTK 4.20+'s setting, and its `GtkInterfaceColorScheme` values; read and
-/// written by name, since the build targets older GTK too.
-const INTERFACE_COLOR_SCHEME: &str = "gtk-interface-color-scheme";
-const INTERFACE_DARK: i32 = 2;
-const INTERFACE_LIGHT: i32 = 3;
-const PREFER_DARK: &str = "gtk-application-prefer-dark-theme";
-
-/// How long the user stylesheet's directory must be quiet before a
-/// reload: a theme switch rewrites several files.
-const USER_CSS_SETTLE: Duration = Duration::from_millis(200);
+pub use theme::system_brightness;
+#[cfg(test)]
+pub(in crate::ui) use theme::{chrome_preference, set_desktop_preference};
 
 #[derive(Default)]
 struct Appearance {
@@ -70,14 +46,6 @@ struct Appearance {
     terminal_defaults: TerminalDefaults,
     /// The windows' tab notebooks.
     notebooks: Vec<glib::WeakRef<gtk4::Notebook>>,
-    /// The portal's light/dark preference, when it states one.
-    desktop: Option<Brightness>,
-    /// The theme watches are connected (once per process).
-    watching: bool,
-    /// The portal's `SettingChanged` subscription.
-    portal_watch: Option<gio::SignalSubscription>,
-    /// The user stylesheet, reloaded on change.
-    user_css: Option<UserCss>,
 }
 
 thread_local! {
@@ -152,55 +120,6 @@ pub fn install_terminal_defaults(defaults: TerminalDefaults) {
     }
 }
 
-/// The desktop theme's brightness ([`classify_system_theme`]): the
-/// portal's preference, else GTK's (`gtk_preference`), with the GTK
-/// theme name. Before GTK is up, the portal's preference or
-/// [`UNKNOWN_THEME`].
-pub fn system_brightness() -> Brightness {
-    let desktop = APPEARANCE.with(|state| state.borrow().desktop);
-    let settings = gtk4::is_initialized_main_thread()
-        .then(gtk4::Settings::default)
-        .flatten();
-    let Some(settings) = settings else {
-        return desktop.unwrap_or(UNKNOWN_THEME);
-    };
-    classify_system_theme(
-        desktop.or_else(|| gtk_preference(&settings)),
-        settings.gtk_theme_name().as_deref(),
-    )
-}
-
-/// The preference GTK's own settings state: `gtk-interface-color-scheme`
-/// (GTK 4.20+, kept current from the desktop) when it says dark or light,
-/// else a set `gtk-application-prefer-dark-theme`.
-fn gtk_preference(settings: &gtk4::Settings) -> Option<Brightness> {
-    match interface_color_scheme(settings) {
-        Some(INTERFACE_DARK) => Some(Brightness::Dark),
-        Some(INTERFACE_LIGHT) => Some(Brightness::Light),
-        _ => settings
-            .is_gtk_application_prefer_dark_theme()
-            .then_some(Brightness::Dark),
-    }
-}
-
-/// `gtk-interface-color-scheme` as its number; `None` before GTK 4.20.
-fn interface_color_scheme(settings: &gtk4::Settings) -> Option<i32> {
-    settings.find_property(INTERFACE_COLOR_SCHEME)?;
-    settings
-        .property_value(INTERFACE_COLOR_SCHEME)
-        .transform::<i32>()
-        .ok()?
-        .get()
-        .ok()
-}
-
-/// The light/dark preference the chrome is drawn with, as GTK's settings
-/// hold it.
-#[cfg(test)]
-pub(in crate::ui) fn chrome_preference() -> Option<Brightness> {
-    gtk_preference(&gtk4::Settings::default()?)
-}
-
 /// Give `backend` the scheme, font, opacity and scrollback `session`
 /// resolves to.
 pub fn apply_to(backend: &dyn TerminalBackend, session: &SessionConfig) {
@@ -243,155 +162,12 @@ fn apply_settings(backend: &dyn TerminalBackend, session: &SessionConfig) {
 /// Re-apply on theme changes to the terminals in `notebook`, starting the
 /// theme watches on first use.
 pub fn track(notebook: &gtk4::Notebook) {
-    let start_watching = APPEARANCE.with(|state| {
+    APPEARANCE.with(|state| {
         let mut state = state.borrow_mut();
         state.notebooks.retain(|weak| weak.upgrade().is_some());
         state.notebooks.push(notebook.downgrade());
-        !std::mem::replace(&mut state.watching, true)
     });
-    if start_watching {
-        if let Some(settings) = gtk4::Settings::default() {
-            settings.connect_gtk_application_prefer_dark_theme_notify(|_| refresh());
-            settings.connect_gtk_theme_name_notify(|_| refresh());
-            if settings.find_property(INTERFACE_COLOR_SCHEME).is_some() {
-                settings.connect_notify_local(Some(INTERFACE_COLOR_SCHEME), |_, _| refresh());
-            }
-        }
-        // Unit tests drive the preference and the stylesheet directly: the
-        // real desktop must not race their assertions.
-        if !cfg!(test) {
-            watch_portal();
-            let user_css = UserCss::follow(&glib::user_config_dir().join("gtk-4.0"));
-            APPEARANCE.with(|state| state.borrow_mut().user_css = user_css);
-        }
-    }
-}
-
-/// Record the desktop's preference (`None`: no portal, or no preference),
-/// move the chrome's theme variant to it, and re-color open terminals.
-pub(in crate::ui) fn set_desktop_preference(preference: Option<Brightness>) {
-    let previous =
-        APPEARANCE.with(|state| std::mem::replace(&mut state.borrow_mut().desktop, preference));
-    if preference != previous {
-        let stated = match preference {
-            Some(Brightness::Dark) => "dark",
-            Some(Brightness::Light) => "light",
-            None => "none",
-        };
-        tracing::info!(preference = %stated, "desktop light/dark preference changed");
-        if gtk4::is_initialized_main_thread()
-            && let Some(settings) = gtk4::Settings::default()
-        {
-            apply_chrome(&settings, preference);
-        }
-    }
-    refresh();
-}
-
-/// Point the chrome's theme variant at `preference`; `None` hands it back
-/// to GTK's own settings. GTK 4.20+ picks the variant from
-/// `gtk-interface-color-scheme` but reloads the theme only when the theme
-/// name or `gtk-application-prefer-dark-theme` notifies (and warns when the
-/// latter is set), so resetting the latter reloads it. Older GTK picks the
-/// variant from `gtk-application-prefer-dark-theme` alone.
-fn apply_chrome(settings: &gtk4::Settings, preference: Option<Brightness>) {
-    let scheme = settings.find_property(INTERFACE_COLOR_SCHEME);
-    match (preference, scheme) {
-        (Some(preference), Some(scheme)) => {
-            let number = match preference {
-                Brightness::Dark => INTERFACE_DARK,
-                Brightness::Light => INTERFACE_LIGHT,
-            };
-            let value = glib::EnumClass::with_type(scheme.value_type())
-                .and_then(|class| class.to_value(number));
-            match value {
-                Some(value) => settings.set_property_from_value(INTERFACE_COLOR_SCHEME, &value),
-                None => tracing::warn!(
-                    "cannot set {INTERFACE_COLOR_SCHEME}; the window keeps its theme variant"
-                ),
-            }
-            settings.reset_property(PREFER_DARK);
-        }
-        (Some(preference), None) => {
-            settings.set_gtk_application_prefer_dark_theme(preference == Brightness::Dark);
-        }
-        (None, scheme) => {
-            if scheme.is_some() {
-                settings.reset_property(INTERFACE_COLOR_SCHEME);
-            }
-            settings.reset_property(PREFER_DARK);
-        }
-    }
-}
-
-/// Read the portal's `color-scheme`, then follow its `SettingChanged`.
-fn watch_portal() {
-    glib::spawn_future_local(async {
-        let bus = match gio::bus_get_future(gio::BusType::Session).await {
-            Ok(bus) => bus,
-            Err(err) => {
-                tracing::info!(error = %err, "no session bus; following the GTK theme settings");
-                return;
-            }
-        };
-        let subscription = bus.subscribe_to_signal(
-            Some(PORTAL),
-            Some(PORTAL_SETTINGS),
-            Some("SettingChanged"),
-            Some(PORTAL_PATH),
-            Some(APPEARANCE_NAMESPACE),
-            gio::DBusSignalFlags::NONE,
-            |signal| {
-                if let Some(preference) = changed_preference(signal.parameters) {
-                    set_desktop_preference(preference);
-                }
-            },
-        );
-        APPEARANCE.with(|state| state.borrow_mut().portal_watch = Some(subscription));
-
-        let read = |method| {
-            bus.call_future(
-                Some(PORTAL),
-                PORTAL_PATH,
-                PORTAL_SETTINGS,
-                method,
-                Some(&(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY).to_variant()),
-                None,
-                gio::DBusCallFlags::NONE,
-                PORTAL_TIMEOUT_MS,
-            )
-        };
-        // `ReadOne` is portal version 2; older portals only have `Read`.
-        let reply = match read("ReadOne").await {
-            Ok(reply) => Ok(reply),
-            Err(_) => read("Read").await,
-        };
-        match reply {
-            Ok(reply) => set_desktop_preference(portal_preference(&reply.child_value(0))),
-            Err(err) => tracing::info!(
-                error = %err,
-                "desktop portal unavailable; following the GTK theme settings"
-            ),
-        }
-    });
-}
-
-/// A `SettingChanged(namespace, key, value)` for `color-scheme`: the new
-/// preference. Other keys are `None`.
-fn changed_preference(parameters: &glib::Variant) -> Option<Option<Brightness>> {
-    let (namespace, key, value) = parameters.get::<(String, String, glib::Variant)>()?;
-    (namespace == APPEARANCE_NAMESPACE && key == COLOR_SCHEME_KEY)
-        .then(|| portal_preference(&value))
-}
-
-/// The portal's `color-scheme` out of however many variants carry it
-/// (`ReadOne` answers `v`, the older `Read` a `v` inside a `v`).
-fn portal_preference(value: &glib::Variant) -> Option<Brightness> {
-    let mut value = value.clone();
-    while value.type_() == glib::VariantTy::VARIANT {
-        value = value.as_variant()?;
-    }
-    color_scheme::portal_color_scheme(value.get()?)
+    theme::watch();
 }
 
 /// Re-resolve and push the scheme to every terminal in the tracked
@@ -420,105 +196,6 @@ fn for_each_terminal(apply: impl Fn(&dyn TerminalBackend, &SessionConfig)) {
             if let Some((terminal, session)) = SessionTab::terminal_and_session(&page) {
                 apply(&*terminal, &session);
             }
-        }
-    }
-}
-
-/// A user `gtk.css` and what it imports from its directory, reloaded when
-/// a `.css` file there changes. GTK loads that file once at startup; this
-/// provider, added after GTK's at the same user priority, overrides the
-/// stale copy. It is added on the first change only, so an unchanged file
-/// is not applied twice, and removed on drop.
-pub(in crate::ui) struct UserCss {
-    /// Owned here; the monitor holds it weakly.
-    _stylesheet: Rc<Stylesheet>,
-    _monitor: gio::FileMonitor,
-}
-
-struct Stylesheet {
-    path: PathBuf,
-    provider: gtk4::CssProvider,
-    display: gdk::Display,
-    installed: Cell<bool>,
-    pending: Cell<bool>,
-}
-
-impl UserCss {
-    /// Follow `dir/gtk.css`; `None` without a display or a directory watch.
-    pub(in crate::ui) fn follow(dir: &Path) -> Option<Self> {
-        let display = gdk::Display::default()?;
-        let monitor = gio::File::for_path(dir)
-            .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
-            .map_err(|err| {
-                tracing::warn!(
-                    path = %dir.display(),
-                    error = %err,
-                    "not watching the directory for theme changes"
-                );
-            })
-            .ok()?;
-        let stylesheet = Rc::new(Stylesheet {
-            path: dir.join("gtk.css"),
-            provider: gtk4::CssProvider::new(),
-            display,
-            installed: Cell::new(false),
-            pending: Cell::new(false),
-        });
-        let weak = Rc::downgrade(&stylesheet);
-        monitor.connect_changed(move |_, file, other, _| {
-            let is_css = |file: &gio::File| {
-                file.path()
-                    .is_some_and(|path| path.extension().is_some_and(|ext| ext == "css"))
-            };
-            if !is_css(file) && !other.is_some_and(is_css) {
-                return;
-            }
-            if let Some(stylesheet) = weak.upgrade() {
-                stylesheet.schedule();
-            }
-        });
-        Some(Self {
-            _stylesheet: stylesheet,
-            _monitor: monitor,
-        })
-    }
-}
-
-impl Stylesheet {
-    fn schedule(self: &Rc<Self>) {
-        if self.pending.replace(true) {
-            return;
-        }
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(USER_CSS_SETTLE, move || {
-            if let Some(stylesheet) = weak.upgrade() {
-                stylesheet.pending.set(false);
-                stylesheet.load();
-            }
-        });
-    }
-
-    fn load(&self) {
-        tracing::debug!(path = %self.path.display(), "reloading the user stylesheet");
-        if self.path.exists() {
-            self.provider.load_from_path(&self.path);
-        } else {
-            self.provider.load_from_string("");
-        }
-        if !self.installed.replace(true) {
-            gtk4::style_context_add_provider_for_display(
-                &self.display,
-                &self.provider,
-                gtk4::STYLE_PROVIDER_PRIORITY_USER,
-            );
-        }
-    }
-}
-
-impl Drop for Stylesheet {
-    fn drop(&mut self) {
-        if self.installed.get() {
-            gtk4::style_context_remove_provider_for_display(&self.display, &self.provider);
         }
     }
 }
@@ -607,29 +284,6 @@ mod tests {
         );
     }
 
-    /// Without GTK, the theme is the defined default (no panic).
-    #[test]
-    fn system_brightness_before_gtk_is_the_default() {
-        if !gtk4::is_initialized() {
-            assert_eq!(system_brightness(), UNKNOWN_THEME);
-        }
-    }
-
-    /// The desktop's preference decides the system theme until it is
-    /// withdrawn.
-    #[test]
-    fn the_desktop_preference_wins_until_withdrawn() {
-        if gtk4::is_initialized() {
-            return;
-        }
-        set_desktop_preference(Some(Brightness::Light));
-        assert_eq!(system_brightness(), Brightness::Light);
-        set_desktop_preference(Some(Brightness::Dark));
-        assert_eq!(system_brightness(), Brightness::Dark);
-        set_desktop_preference(None);
-        assert_eq!(system_brightness(), UNKNOWN_THEME);
-    }
-
     fn lines_with<'a>(output: &'a str, message: &str) -> Vec<&'a str> {
         output
             .lines()
@@ -688,48 +342,6 @@ mod tests {
         assert!(applied[0].contains("scheme=Light"), "{}", applied[0]);
     }
 
-    /// A change of the desktop's preference is one info line; restating
-    /// it is none.
-    #[test]
-    fn a_desktop_preference_change_is_logged_once() {
-        if gtk4::is_initialized() {
-            return;
-        }
-        let (buffer, guard) = crate::logging::tests::capture(None);
-        set_desktop_preference(Some(Brightness::Dark));
-        set_desktop_preference(Some(Brightness::Dark));
-        set_desktop_preference(None);
-        drop(guard);
-        let output = buffer.contents();
-
-        let lines = lines_with(&output, "desktop light/dark preference changed");
-        assert_eq!(lines.len(), 2, "{output}");
-        assert!(lines[0].contains("INFO"), "{}", lines[0]);
-        assert!(lines[0].contains("preference=dark"), "{}", lines[0]);
-        assert!(lines[1].contains("preference=none"), "{}", lines[1]);
-    }
-
-    /// `ReadOne`'s `v`, `Read`'s `v` in `v`, and a bare value all carry
-    /// the preference; other types carry none.
-    #[test]
-    fn portal_replies_unwrap_to_a_preference() {
-        let wrap = |value: glib::Variant| glib::Variant::from_variant(&value);
-        assert_eq!(
-            portal_preference(&1u32.to_variant()),
-            Some(Brightness::Dark)
-        );
-        assert_eq!(
-            portal_preference(&wrap(2u32.to_variant())),
-            Some(Brightness::Light)
-        );
-        assert_eq!(
-            portal_preference(&wrap(wrap(1u32.to_variant()))),
-            Some(Brightness::Dark)
-        );
-        assert_eq!(portal_preference(&wrap(0u32.to_variant())), None);
-        assert_eq!(portal_preference(&"dark".to_variant()), None);
-    }
-
     /// Each backend resolves through its own row, then the shared one; a
     /// backend with no row of its own, as in tests, takes the shared one.
     #[test]
@@ -744,38 +356,17 @@ mod tests {
         assert_eq!(state.scheme_row("ghostty").as_deref(), Some("Dark"));
         assert_eq!(state.scheme_row("fake").as_deref(), Some("Dark"));
     }
-
-    /// Only the appearance namespace's `color-scheme` key changes the
-    /// preference.
-    #[test]
-    fn setting_changed_reads_only_the_color_scheme() {
-        let signal = |namespace: &str, key: &str, value: u32| {
-            (namespace, key, value.to_variant()).to_variant()
-        };
-        assert_eq!(
-            changed_preference(&signal(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, 1)),
-            Some(Some(Brightness::Dark))
-        );
-        assert_eq!(
-            changed_preference(&signal(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, 0)),
-            Some(None)
-        );
-        assert_eq!(
-            changed_preference(&signal(APPEARANCE_NAMESPACE, "accent-color", 1)),
-            None
-        );
-        assert_eq!(
-            changed_preference(&signal("org.gnome.desktop.interface", COLOR_SCHEME_KEY, 1)),
-            None
-        );
-        assert_eq!(changed_preference(&"x".to_variant()), None);
-    }
 }
 
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
 #[cfg(test)]
 pub(super) mod gtk_tests {
+    use std::time::Duration;
+
+    use super::theme::gtk_preference;
+    use super::user_css::UserCss;
     use super::*;
+    use crate::terminal::color_scheme::classify_system_theme;
 
     fn wait_for(what: &str, done: impl Fn() -> bool) {
         let context = glib::MainContext::default();
