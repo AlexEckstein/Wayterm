@@ -237,13 +237,12 @@ impl Engine {
     /// grayscale ramp. The next snapshot resolves through them, cells
     /// already on screen included; colors a program set stay in force.
     pub fn set_color_scheme(&self, scheme: &ColorScheme) -> bool {
-        let bytes = |Rgb(r, g, b): Rgb| [r, g, b];
         let (fg, bg, cursor) = (
-            bytes(scheme.foreground),
-            bytes(scheme.background),
-            bytes(scheme.cursor),
+            scheme.foreground.bytes(),
+            scheme.background.bytes(),
+            scheme.cursor.bytes(),
         );
-        let ansi = scheme.palette.map(bytes);
+        let ansi = scheme.palette.map(Rgb::bytes);
         // SAFETY: valid terminal; the shim reads 3 bytes from each color
         // and 16 × 3 from `ansi`, all live for the call.
         let result = unsafe {

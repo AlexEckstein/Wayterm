@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gtk4::prelude::*;
-use gtk4::{Widget, pango};
+use gtk4::{Widget, gdk, pango};
 use tokio::sync::mpsc;
 
 use crate::backpressure::IdleSender;
@@ -109,6 +109,16 @@ pub(super) fn mark_translucent(widget: &impl IsA<Widget>, opacity: f64) {
     } else {
         widget.remove_css_class(TRANSLUCENT_CLASS);
     }
+}
+
+/// An sRGB color as GTK takes it, at `alpha`.
+pub fn rgba([r, g, b]: [u8; 3], alpha: f32) -> gdk::RGBA {
+    gdk::RGBA::new(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        alpha,
+    )
 }
 
 /// A backend plus the receiver for the events it emits; the receiver goes

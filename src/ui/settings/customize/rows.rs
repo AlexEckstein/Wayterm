@@ -12,6 +12,7 @@ use gtk4::{gdk, glib};
 
 use crate::store::SessionStore;
 use crate::terminal::options::{RowChoice, color_row as stored_color};
+use crate::terminal::rgba;
 use crate::ui::settings::general::apply;
 use crate::ui::settings::{described, row};
 use crate::ui::widgets::release_wheel;
@@ -199,11 +200,6 @@ pub(super) fn whole_row(
     )
 }
 
-fn rgba([r, g, b]: [u8; 3]) -> gdk::RGBA {
-    let channel = |c: u8| f32::from(c) / 255.0;
-    gdk::RGBA::new(channel(r), channel(g), channel(b), 1.0)
-}
-
 fn bytes(color: &gdk::RGBA) -> [u8; 3] {
     let channel = |c: f32| (c * 255.0).round() as u8;
     [
@@ -227,7 +223,7 @@ pub(super) fn color_row(
     let dialog = gtk4::ColorDialog::builder().with_alpha(false).build();
     let button = gtk4::ColorDialogButton::new(Some(dialog));
     button.set_valign(gtk4::Align::Center);
-    button.set_rgba(&rgba(current.unwrap_or(fallback)));
+    button.set_rgba(&rgba(current.unwrap_or(fallback), 1.0));
     let stored = store.setting(key);
     let reset = gtk4::Button::builder()
         .label("Reset")
@@ -253,7 +249,7 @@ pub(super) fn color_row(
     reset.connect_clicked(move |reset| {
         if let Some(button) = weak_button.upgrade() {
             resetting.set(true);
-            button.set_rgba(&rgba(fallback));
+            button.set_rgba(&rgba(fallback, 1.0));
             resetting.set(false);
         }
         save_and_apply(&saving, key, |store| store.set_setting(key, ""));

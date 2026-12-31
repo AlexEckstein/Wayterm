@@ -13,7 +13,7 @@ pub mod vte;
 pub mod widget;
 
 pub use backend::{
-    TRANSLUCENT_CLASS, TerminalBackend, TerminalEvent, TerminalFeatures, TerminalHandle,
+    TRANSLUCENT_CLASS, TerminalBackend, TerminalEvent, TerminalFeatures, TerminalHandle, rgba,
 };
 pub use color_scheme::{
     ColorScheme, DEFAULT_COLOR_SCHEME_SETTING, GHOSTTY_COLOR_SCHEME_SETTING, SchemeChoice,

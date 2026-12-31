@@ -9,7 +9,7 @@ use vte4::prelude::*;
 
 use super::backend::{
     EventSender, TRANSLUCENT_CLASS, TerminalBackend, TerminalEvent, TerminalFeatures,
-    clamp_opacity, mark_translucent,
+    clamp_opacity, mark_translucent, rgba,
 };
 use super::color_scheme::{self, Rgb};
 pub use options::install_options;
@@ -93,7 +93,7 @@ impl VteBackend {
     /// color: cells a program colors stay opaque.
     fn apply_background(&self) {
         let mut background = match self.background.get() {
-            Some(rgb) => rgba(rgb),
+            Some(rgb) => rgba(rgb.bytes(), 1.0),
             None => self.terminal.color_background_for_draw(),
         };
         background.set_alpha(self.opacity.get() as f32);
@@ -137,11 +137,6 @@ pub(super) fn grid_from_counts(rows: i64, cols: i64) -> (u32, u32) {
         rows.clamp(1, u32::MAX.into()) as u32,
         cols.clamp(1, u32::MAX.into()) as u32,
     )
-}
-
-fn rgba(Rgb(r, g, b): Rgb) -> gdk::RGBA {
-    let channel = |c: u8| f32::from(c) / 255.0;
-    gdk::RGBA::new(channel(r), channel(g), channel(b), 1.0)
 }
 
 impl TerminalBackend for VteBackend {
@@ -193,16 +188,17 @@ impl TerminalBackend for VteBackend {
             return;
         };
         let scheme = scheme.with_colors(options::default_colors());
-        let palette = scheme.palette.map(rgba);
+        let opaque = |color: Rgb| rgba(color.bytes(), 1.0);
+        let palette = scheme.palette.map(opaque);
         let palette: Vec<&gdk::RGBA> = palette.iter().collect();
         self.terminal.set_colors(
-            Some(&rgba(scheme.foreground)),
-            Some(&rgba(scheme.background)),
+            Some(&opaque(scheme.foreground)),
+            Some(&opaque(scheme.background)),
             &palette,
         );
-        self.terminal.set_color_cursor(Some(&rgba(scheme.cursor)));
+        self.terminal.set_color_cursor(Some(&opaque(scheme.cursor)));
         self.terminal
-            .set_color_cursor_foreground(Some(&rgba(scheme.cursor_foreground)));
+            .set_color_cursor_foreground(Some(&opaque(scheme.cursor_foreground)));
         // Bold follows the palette (VTE's default), as the selection does
         // unless its options set one.
         self.terminal.set_color_bold(None);

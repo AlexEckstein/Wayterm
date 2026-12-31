@@ -28,6 +28,11 @@ impl Rgb {
         Self((value >> 16) as u8, (value >> 8) as u8, value as u8)
     }
 
+    /// Red, green and blue.
+    pub fn bytes(self) -> [u8; 3] {
+        [self.0, self.1, self.2]
+    }
+
     /// WCAG 2 relative luminance, 0.0 (black) to 1.0 (white).
     pub fn luminance(self) -> f64 {
         let channel = |c: u8| {
