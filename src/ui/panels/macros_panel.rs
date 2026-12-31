@@ -13,7 +13,7 @@ use crate::macros::{InputTap, Macro, MacroStep, Playback, PlaybackEnd};
 use crate::store::SessionStore;
 use crate::ui::panels::macro_editor::{MacroEditor, default_name};
 use crate::ui::panels::side_dock::empty_state;
-use crate::ui::tabs::SessionTab;
+use crate::ui::tabs::{SessionTab, current_page};
 use crate::ui::widgets::{confirm, set_data, set_margins, window_of, wrapped_label};
 
 /// Root widget data key: the panel keeps itself alive with its widgets.
@@ -324,17 +324,24 @@ impl PanelInner {
         let Some(m) = self.selected() else {
             return;
         };
-        let Some(terminal) = SessionTab::active_terminal(&self.notebook)
-            .filter(|_| SessionTab::has_live_terminal(&self.notebook))
+        // The tab it plays into, whichever is in view later on.
+        let Some((page, terminal)) = current_page(&self.notebook)
+            .filter(SessionTab::page_has_live_terminal)
+            .zip(SessionTab::active_terminal(&self.notebook))
         else {
             self.set_status(NEEDS_TERMINAL);
             return;
         };
+        let page = page.downgrade();
         let weak = Rc::downgrade(self);
         let playback = Playback::start(
             &glib::MainContext::default(),
             m.steps,
             &terminal,
+            move || {
+                page.upgrade()
+                    .is_some_and(|page| SessionTab::page_has_live_terminal(&page))
+            },
             move |end| {
                 if let Some(inner) = weak.upgrade() {
                     inner.playing.borrow_mut().take();

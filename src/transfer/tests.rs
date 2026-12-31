@@ -1068,6 +1068,42 @@ fn json_export_fails_on_a_row_it_cannot_read() {
     assert!(export_json(&store).is_err());
 }
 
+/// An import is no backup: rows that cannot be read do not stop it, and a
+/// session among them still counts as one of its name.
+#[test]
+fn an_import_works_beside_rows_that_cannot_be_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wayterm.db");
+    let store = SessionStore::open(&path).unwrap();
+    let named = |name: &str, folder_id| SessionConfig {
+        name: name.to_string(),
+        folder_id,
+        ..Default::default()
+    };
+    let folder = store.insert_folder("prod", None).unwrap();
+    store.insert_session(&named("web", None)).unwrap();
+    store.insert_session(&named("db", Some(folder))).unwrap();
+    let damage = |sql: &str| {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(sql, []).unwrap();
+    };
+    damage("UPDATE sessions SET type = 'floppy' WHERE name = 'web'");
+    damage("UPDATE folders SET sort_order = 'last'");
+
+    let sessions = vec![named("web", None), named("db", None)];
+    let mut report = ImportReport::default();
+    report.check_names(&store, &sessions).unwrap();
+    let warning = &report.warnings[0];
+    assert_eq!(warning.kind, WarningKind::Security);
+    assert!(
+        warning.text.ends_with(": \"web\", \"db\""),
+        "{}",
+        warning.text
+    );
+    let report = apply_import(&store, Vec::new(), sessions, report).unwrap();
+    assert_eq!(report.imported, 2);
+}
+
 #[test]
 fn json_roundtrip_keeps_nesting_and_jumps() {
     let source = sample_store();
@@ -1697,6 +1733,73 @@ fn asbru_nesting_through_aliases_is_a_parse_error() {
     let text = "a: &a {name: web, method: SSH, ip: h}\nb: *a\n";
     let (_, sessions, _) = parse_source(ImportSource::Asbru, text, None).unwrap();
     assert_eq!(sessions.len(), 2);
+}
+
+/// Whether the file was refused for what it holds once aliases are copied out.
+fn refused_as_too_large<T>(result: &Result<T, ImportError>) -> bool {
+    matches!(result, Err(ImportError::Parse(why)) if why.contains("an alias counting"))
+}
+
+/// An alias stands for a copy of what it names, so a short file can hold far
+/// more than it shows. Each of these is a document a little past a limit.
+#[test]
+fn asbru_expanding_past_the_limits_is_a_parse_error() {
+    // 3,000 lists, named again 1,500 times. The copies go through a key,
+    // which the YAML reader's own limit on aliases does not look into.
+    let lists = "[], ".repeat(3_000);
+    let copies = "*w, ".repeat(asbru::MAX_NODES / 2_000);
+    let in_keys = format!("a: &a [{lists}]\nw: &w {{? *a : 1}}\nb: [{copies}]\n");
+    // A long value, then a long tag, each named again and again.
+    let long = "x".repeat(1 << 20);
+    let copies = "*a, ".repeat(asbru::MAX_TEXT >> 20);
+    let text = format!("a: &a {long}\nb: [{copies}]\n");
+    let tag = format!("a: &a !{long} []\nb: [{copies}]\n");
+    // The reader keeps a copy of every anchored node, here 200 deep.
+    let open: String = (0..200).map(|i| format!("&a{i} [")).collect();
+    let (lists, close) = ("[], ".repeat(16_000), "]".repeat(200));
+    let nested = format!("a: {open}{lists}{close}\n");
+
+    let accepted: Vec<&str> = [
+        ("copies in keys", in_keys),
+        ("long text", text),
+        ("long tags", tag),
+        ("nested anchors", nested),
+    ]
+    .into_iter()
+    .filter(|(_, file)| !refused_as_too_large(&parse_source(ImportSource::Asbru, file, None)))
+    .map(|(what, _)| what)
+    .collect();
+    assert!(accepted.is_empty(), "not refused: {accepted:?}");
+}
+
+/// The check reads the parser's events only, so a file of many doublings takes
+/// it no time and no memory, and its count stops at the top rather than
+/// wrapping round.
+#[test]
+fn asbru_doubling_aliases_are_refused_before_the_reader() {
+    let mut text = String::from("a0: &a0 x\n");
+    for i in 1..=80 {
+        let last = i - 1;
+        text += &format!("a{i}: &a{i} {{? [*a{last}, *a{last}] : 1}}\n");
+    }
+    let result = asbru::check_limits(&text);
+    assert!(refused_as_too_large(&result), "{result:?}");
+}
+
+/// A large real file is well within the limits, and an alias of something
+/// small is read as ever.
+#[test]
+fn asbru_large_plain_file_is_within_the_limits() {
+    // 10,000 sessions of 60 fields each.
+    let fields: String = (0..60).map(|i| format!("  field {i}: value\n")).collect();
+    let text: String = (0..10_000)
+        .map(|i| format!("session {i}:\n{fields}"))
+        .collect();
+    assert!(asbru::check_limits(&text).is_ok());
+
+    let text = "host: &h db.example\nweb: {name: web, method: SSH, ip: *h}\n";
+    let (_, sessions, _) = parse_source(ImportSource::Asbru, text, None).unwrap();
+    assert_eq!(sessions[0].host.as_deref(), Some("db.example"));
 }
 
 #[test]

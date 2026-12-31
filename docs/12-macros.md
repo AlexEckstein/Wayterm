@@ -80,8 +80,11 @@ bytes it cannot carry (invalid UTF-8, NUL) skip `feed_child` and join
 the same queue directly, still in order.
 
 Playback holds the terminal weakly and ends early when the tab closes or
-reconnects (a redial builds a new terminal). Stop ends it before the
-next step. Playback targets the tab that was current when it started.
+reconnects (a redial builds a new terminal). It also ends before its next
+step once the tab's connection has ended and left the terminal on screen:
+the shell exited, the connection dropped, or Disconnect. Stop ends it
+before the next step. Playback targets the tab that was current when it
+started, and goes on there while another tab is in view.
 
 ## Notation
 
@@ -169,5 +172,7 @@ logged, and the database is readable by its owner only (doc 09
   reads like F3 with Shift, Alt or Ctrl.
 - Dragged narrower than the panel needs, the Macros panel
   is cut off on the left (doc 01 §Side dock).
+- Playback looks for the end of its connection when a step is due, so
+  through a long pause the panel goes on saying "Playing…".
 
 Tests are listed in doc 15 §Macros.
