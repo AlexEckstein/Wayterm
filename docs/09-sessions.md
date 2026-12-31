@@ -13,7 +13,8 @@ Code: `src/store/` (`db.rs` the store, `model.rs` the row types),
 ## Database
 
 One SQLite database, `$XDG_DATA_HOME/wayterm/wayterm.sqlite3` (default
-`~/.local/share/wayterm/`), through `rusqlite`. It holds folders,
+`~/.local/share/wayterm/`; an empty or relative `XDG_DATA_HOME` counts as
+unset), through `rusqlite`. It holds folders,
 sessions, hotkey overrides (doc 11 §Persistence), settings (doc 13),
 macros (doc 12), RDP certificate trust (doc 08 §Certificates) and the
 open-tab list (doc 03 §Restoring tabs). The UI shares one `SessionStore`

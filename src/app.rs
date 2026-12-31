@@ -169,9 +169,18 @@ fn install_tokio_runtime() {
 
 /// `$XDG_DATA_HOME/wayterm` (default `~/.local/share/wayterm`).
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
+    data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+}
+
+/// [`data_dir`] from the two variables. An empty or relative
+/// `XDG_DATA_HOME` counts as unset, as the XDG Base Directory Specification
+/// says: it would put the sessions under whatever directory Wayterm was
+/// started in.
+fn data_dir_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> PathBuf {
+    xdg_data_home
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| home.map(|home| PathBuf::from(home).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("wayterm")
 }
@@ -361,6 +370,23 @@ mod tests {
         assert!(take_relaunched(&mut args));
         assert_eq!(args, ["wayterm"]);
         assert!(!take_relaunched(&mut args));
+    }
+
+    #[test]
+    fn an_empty_or_relative_xdg_data_home_counts_as_unset() {
+        let dir = |xdg: Option<&str>, home: Option<&str>| {
+            data_dir_from(xdg.map(Into::into), home.map(Into::into))
+        };
+        let home = Some("/home/u");
+        assert_eq!(dir(Some("/data"), home), Path::new("/data/wayterm"));
+        for unset in [None, Some(""), Some("share"), Some("./share")] {
+            assert_eq!(
+                dir(unset, home),
+                Path::new("/home/u/.local/share/wayterm"),
+                "{unset:?}"
+            );
+        }
+        assert_eq!(dir(Some(""), None), Path::new("./wayterm"));
     }
 
     #[test]
