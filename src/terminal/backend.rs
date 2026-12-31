@@ -126,10 +126,7 @@ pub const GHOSTTY_COMPILED: bool = cfg!(feature = "backend-ghostty");
 pub fn ghostty_version() -> Option<String> {
     #[cfg(feature = "backend-ghostty")]
     {
-        // SAFETY: a static NUL-terminated string the library owns.
-        let version =
-            unsafe { std::ffi::CStr::from_ptr(super::ghostty::ffi::wt_ghostty_version()) };
-        Some(version.to_string_lossy().into_owned())
+        Some(super::ghostty::version())
     }
     #[cfg(not(feature = "backend-ghostty"))]
     None
