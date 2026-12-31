@@ -53,7 +53,7 @@ use crate::ui::dialogs::auth::run_on_gtk_main_thread;
 use crate::ui::tabs::{
     NO_HOST, NO_USERNAME, connecting_view, credential_manager, current_gen, current_page, filled,
     notice_view, page_store, publish_status, set_terminal_area, show_disconnected, show_error_view,
-    show_failure, state,
+    show_failure, start_connect, state,
 };
 use crate::ui::widgets::{centered_label, data_or_default, set_data};
 
@@ -69,6 +69,8 @@ pub const DEFAULT_PORT: u16 = 3389;
 const PASSWORD_SECRET: &str = "rdp_password";
 /// Page data key for the process slot.
 const ENGINE_KEY: &str = "wayterm-rdp-engine";
+/// Page data key: the connect being started is for a window of its own.
+const SEPARATE_WINDOW_KEY: &str = "wayterm-rdp-separate-window";
 /// Page data key for our own attempt generation (the tab-level generation
 /// cannot be bumped from here, and the overlay Cancel button must still
 /// invalidate a dial in flight).
@@ -178,6 +180,12 @@ fn bump_rdp_gen(page: &gtk4::Widget) -> u64 {
     let slot = rdp_gen_slot(page);
     slot.set(slot.get().wrapping_add(1));
     slot.get()
+}
+
+/// Whether the connect being started is for a window of its own, not the
+/// page ([`show_wayland_choice`]).
+fn separate_window(page: &gtk4::Widget) -> Rc<Cell<bool>> {
+    data_or_default(page, SEPARATE_WINDOW_KEY)
 }
 
 /// Owns the page's process and its runner task; dropping it (page
@@ -497,6 +505,16 @@ pub(crate) fn start(
         Err(message) => return show_error_view(notebook, page, session, &message),
     };
     let attempt = Attempt::new(notebook, page, session, host, generation, our_gen);
+    if separate_window(page).get() {
+        // There is no area to wait for.
+        set_terminal_area(
+            page,
+            &centered_label("Running in a separate xfreerdp window…"),
+        );
+        attempt.publish(page, TransportState::Connecting);
+        launch_dial(&attempt, None, None);
+        return;
+    }
     // The FreeRDP version notice lives in the connecting overlay and
     // disappears at Connected with it.
     let warning = warn_below(version).then(|| {
@@ -980,12 +998,12 @@ fn show_wayland_choice(attempt: &Attempt, page: &gtk4::Widget, failed: Option<&s
         let Some(page) = attempt.page() else {
             return;
         };
-        set_terminal_area(
-            &page,
-            &centered_label("Running in a separate xfreerdp window…"),
-        );
-        attempt.publish(&page, TransportState::Connecting);
-        launch_dial(&attempt, None, None);
+        // A new connect, so that it goes by the session as saved now. The
+        // mark is for that one alone, whether or not it gets to `start`.
+        let window = separate_window(&page);
+        window.set(true);
+        start_connect(&attempt.notebook, &page, &attempt.session);
+        window.set(false);
     });
     let mut detail = "This display is Wayland-native, and xfreerdp can only embed into an \
                       X11 window. Relaunch Wayterm under XWayland, or open this session \
@@ -1431,6 +1449,75 @@ pub(in crate::ui) mod gtk_tests {
         let (_, choices) = notice().expect("the notice");
         assert!(choices.is_sensitive());
         assert!(choices.first_child() != choices.last_child(), "one choice");
+        open_window_instead_is_a_new_connect();
+    }
+
+    /// The other choice is a new connect: it goes by the session as saved by
+    /// then, straight to a window of its own, and the connect after it is an
+    /// ordinary one again. Run by the check above: `ui::gtk_tests` names the
+    /// checks it runs.
+    fn open_window_instead_is_a_new_connect() {
+        use crate::store::SessionStore;
+        use crate::store::model::SessionType;
+        use crate::ui::tabs::{SessionTab, bump_gen};
+
+        if let Err(reason) = usable_freerdp() {
+            eprintln!("skipping the separate-window check: {reason}");
+            return;
+        }
+        // The one blocking thread is kept busy, so each dial waits until its
+        // attempt is cancelled, then ends with nothing asked or started.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let _runtime = runtime.enter();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || held.recv());
+
+        let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+        let mut row = SessionConfig {
+            name: "desk".into(),
+            session_type: SessionType::RDP,
+            host: Some("old.example.invalid".into()),
+            username: Some("ada".into()),
+            ..Default::default()
+        };
+        row.id = store.insert_session(&row).expect("insert");
+        let notebook = gtk4::Notebook::new();
+        let (_, mut attempt) = open_tab(&notebook);
+        attempt.session = Rc::new(row.clone());
+        attempt.host = "old.example.invalid".into();
+        let page = attempt.page().expect("live");
+        assert!(state(&page).store.set(store.clone()).is_ok());
+        show_wayland_choice(&attempt, &page, None);
+        row.host = Some("new.example.invalid".into());
+        store.update_session(&row).expect("save");
+
+        let choices = page.first_child().and_then(|view| view.last_child());
+        let window = choices.and_then(|choices| choices.last_child());
+        let window = window.and_downcast::<gtk4::Button>();
+        window.expect("the choice of a window").emit_clicked();
+        let went_by = SessionTab::page_status(&page).expect("a tab").host;
+        let shown = page.first_child().and_downcast::<gtk4::Label>();
+        let shown = shown.map(|label| label.text().to_string());
+        // As Retry does.
+        start_connect(&notebook, &page, &attempt.session);
+        let next = page.first_child();
+        bump_gen(&page);
+        drop(release);
+
+        assert_eq!(went_by, "new.example.invalid", "the row as it was");
+        assert_eq!(
+            shown.as_deref(),
+            Some("Running in a separate xfreerdp window…")
+        );
+        assert!(
+            next.is_some_and(|next| next.is::<gtk4::Overlay>()),
+            "the next connect took a window of its own too"
+        );
     }
 
     pub(in crate::ui) fn rdp_child_follows_the_area_and_dies_with_the_page() {
