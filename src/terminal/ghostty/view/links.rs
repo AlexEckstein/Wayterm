@@ -101,8 +101,7 @@ impl Link {
         let line = row * cells.len();
         for (col, cell) in cells.iter_mut().enumerate() {
             if self.cells.binary_search(&(line + col)).is_ok() {
-                // Single, in the text color; main's renderer draws it per
-                // run of equal style.
+                // Single, in the text color.
                 cell.underline = ffi::UNDERLINE_SINGLE;
                 cell.underline_rgb = None;
             }

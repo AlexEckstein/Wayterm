@@ -11,10 +11,11 @@
 //! keys for the wheel under alternate scroll, else local, where a
 //! primary-button drag selects (by word after a double click, by line after
 //! a triple), a finished selection goes to PRIMARY, a middle click pastes
-//! PRIMARY, and the wheel scrolls the viewport three rows per notch (smooth
-//! steps accumulate). Shift keeps them local. Focus
-//! changes are reported when the program asks. A press or a typed key ends
-//! the search, as it clears the selection.
+//! PRIMARY, and the wheel scrolls the viewport, a notch being
+//! `ghostty.wheel_rows` rows, three by default (smooth steps accumulate).
+//! Shift keeps them local. Focus changes are reported when the program
+//! asks. A press or a typed key ends the search, as it clears the
+//! selection.
 
 use std::cell::Cell;
 
@@ -645,9 +646,6 @@ fn wheel_rows(
     (whole as isize, total - whole)
 }
 
-/// Shift+PageUp/PageDown scroll a page of `rows`, Shift+Home/End to the
-/// top/bottom, as VTE does, on the keypad too; other modifiers let the key
-/// reach the remote.
 /// The modifiers a local key is told apart by; Caps Lock does not count.
 fn key_mods(state: gdk::ModifierType) -> gdk::ModifierType {
     state
@@ -661,6 +659,9 @@ fn ctrl_shift(state: gdk::ModifierType) -> bool {
     key_mods(state) == gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK
 }
 
+/// The scroll a key asks for: Shift+PageUp/PageDown a page of `rows` and
+/// Shift+Home/End the top or bottom, as VTE does, on the keypad too, and
+/// Ctrl+Shift+Up/Down the shell prompt before or after.
 fn scroll_key(keyval: gdk::Key, state: gdk::ModifierType, rows: u16) -> Option<Scroll> {
     if ctrl_shift(state) {
         return match keyval {

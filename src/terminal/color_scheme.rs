@@ -3,10 +3,11 @@
 //! tab's scheme is resolved. Display-free: backends turn a [`ColorScheme`]
 //! into widget colors, the UI supplies the system theme.
 //!
-//! A tab's scheme is its session's `color_scheme` override, else the global
-//! `default_color_scheme` row, else [`SchemeChoice::System`]. `System` is
-//! not a palette: it resolves to [`LIGHT`] or [`DARK`] by the desktop theme
-//! ([`classify_system_theme`]).
+//! A tab's scheme is its session's `color_scheme` override, else its
+//! backend's own row (`vte.color_scheme`, `ghostty.color_scheme`), else the
+//! global `default_color_scheme` row, else [`SchemeChoice::System`].
+//! `System` is not a palette: it resolves to [`LIGHT`] or [`DARK`] by the
+//! desktop theme ([`classify_system_theme`]).
 
 use super::options::DefaultColors;
 

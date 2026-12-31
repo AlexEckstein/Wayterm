@@ -393,7 +393,8 @@ WtGhostty *wt_ghostty_new(uint16_t cols, uint16_t rows) {
   return g;
 }
 
-/* Effects fire synchronously inside wt_ghostty_write and wt_ghostty_paste. */
+/* Effects fire synchronously inside wt_ghostty_write, its _to_ground form
+ * and wt_ghostty_resize (the in-band size report). */
 void wt_ghostty_set_effect(WtGhostty *g, WtEffectFn effect, void *userdata) {
   g->effect = effect;
   g->userdata = userdata;

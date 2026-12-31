@@ -21,8 +21,9 @@ pub enum Interaction {
     ScrollToBottom,
 }
 
-/// In-memory backend for display-free tests: no widget, records every
-/// `write` and every interaction call. Clones share the recordings.
+/// In-memory backend for display-free tests: no widget. Records every
+/// `write` and the calls [`Interaction`] lists; `set_size` and `reset` do
+/// nothing. Clones share the recordings.
 #[derive(Clone, Default)]
 pub struct FakeBackend {
     written: Arc<Mutex<Vec<u8>>>,

@@ -353,9 +353,9 @@ it follows the same signals itself, and also probes, on SSH tabs only.
 ## FakeBackend
 
 `src/terminal/fake.rs`: an in-memory backend with no widget that records
-every `write`, `send_input` and interaction call, so the pump, the
-bridge, macro playback and terminal-action routing are tested without a
-display. Clones share the recordings.
+every `write`, `send_input` and interaction call but `set_size` and
+`reset`, so the pump, the bridge, macro playback and terminal-action
+routing are tested without a display. Clones share the recordings.
 
 ## GhosttyBackend
 
