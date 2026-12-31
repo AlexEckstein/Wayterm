@@ -74,7 +74,7 @@ use terminal::close_terminal;
 // used by ui::tabs::vnc and ui::tabs::rdp
 pub(crate) use views::{
     connecting_view, notice_view, set_terminal_area, show_connecting_view, show_disconnected,
-    show_error_view, show_failure,
+    show_failure,
 };
 
 /// Page data key: the tab's [`PageState`].
