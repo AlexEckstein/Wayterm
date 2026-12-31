@@ -6,10 +6,11 @@ their icons. Credentials never live here (doc 05); the settings rows in the
 same database are doc 13 §Settings rows.
 
 Code: `src/store/` (`db.rs` the store, `model.rs` the row types, `tree.rs`
-the folder and session walks), `src/ui/panels/session_tree.rs` with `session_tree/model.rs`,
-`src/ui/dialogs/session.rs` with `session/model.rs`, `session/form.rs`,
-`session/groups.rs`, `session/jump.rs`, `session/key_file.rs` and
-`session/secret.rs`, `src/ui/dialogs/folder.rs`, `src/ui/icons.rs`.
+the folder and session walks), `src/ui/panels/session_tree.rs` with
+`session_tree/model.rs`, `src/ui/dialogs/session.rs` with
+`session/model.rs`, `session/form.rs`, `session/groups.rs`, `session/jump.rs`,
+`session/key_file.rs` and `session/secret.rs`, `src/ui/dialogs/folder.rs`,
+`src/ui/icons.rs`.
 
 ## Database
 
