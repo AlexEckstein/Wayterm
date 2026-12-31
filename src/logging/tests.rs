@@ -403,6 +403,69 @@ fn init_installs_once_and_later_calls_change_nothing() {
     );
 }
 
+/// A panic glib catches on the main thread must not end file logging: the
+/// panic's line and a later line both land in the file, in that order. Runs
+/// in a child process of the test binary so the real global subscriber and
+/// panic hook are installed once on the thread that panics, without racing
+/// the parallel tests of this process.
+#[test]
+fn a_caught_main_thread_panic_keeps_the_file_logging() {
+    const CHILD_ENV: &str = "WAYTERM_CAUGHT_PANIC_TEST_CHILD";
+    const NAME: &str = "a_caught_main_thread_panic_keeps_the_file_logging";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wayterm.log");
+        let console = LogBuffer::default();
+        init_with(console.clone(), Some(&path), None);
+
+        // glib's main-context future runner catches a panic and keeps going.
+        for round in 1..=2 {
+            let message = format!("panic {round} caught by the main context");
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                panic!("{message}");
+            }));
+            assert!(caught.is_err());
+            tracing::info!("logged after caught panic {round}");
+        }
+        flush();
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let mut last = 0;
+        for needle in [
+            "panic 1 caught by the main context",
+            "logged after caught panic 1",
+            "panic 2 caught by the main context",
+            "logged after caught panic 2",
+        ] {
+            let at = contents
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing from the file:\n{contents}"));
+            assert!(at >= last, "lines out of order:\n{contents}");
+            last = at + needle.len();
+        }
+
+        // `flush()` itself still ends file logging for good.
+        tracing::info!("logged after shutdown flush");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        return;
+    }
+
+    let full_name = format!("logging::tests::{NAME}");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([&full_name, "--exact"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .expect("the child test process runs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "child test failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+}
+
 #[test]
 fn a_panic_is_described_by_location_payload_type_and_message() {
     let here = Location::caller();
