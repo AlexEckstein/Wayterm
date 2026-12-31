@@ -142,9 +142,10 @@ A `.ini` / `.mxtsessions` export. It comes from Windows, so a file that is
 not UTF-8 is read as Windows-1252. Every `[Bookmarks…]` section is one
 folder, its `SubRep=` path (`\`-separated) the nesting; each other line is
 a bookmark, `name=#type#field%field%…#…`. A name may start with `#` or `;`:
-in these sections a line with `=#` is a bookmark, not a comment. Fields 1–3
-of an SSH, RDP or VNC bookmark are host, port and user; nothing else is
-mapped. `[Passwords]` and `[Credentials]` are never read.
+in these sections a line with `=#` is a bookmark, not a comment. It may also
+hold `=`: the name ends at the first `=#`. Fields 1–3 of an SSH, RDP or VNC
+bookmark are host, port and user; nothing else is mapped. `[Passwords]` and
+`[Credentials]` are never read.
 
 ### Asbru-CM
 

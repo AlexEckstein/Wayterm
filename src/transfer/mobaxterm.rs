@@ -109,7 +109,8 @@ fn is_bookmarks(section: &str) -> bool {
 /// comments. Lines before the first header are dropped.
 ///
 /// A bookmark's value starts with `#`, so in a bookmarks section a line with
-/// `=#` is one even where its name starts like a comment.
+/// `=#` is one even where its name starts like a comment, and its name, which
+/// may hold `=`, ends there.
 fn sections(text: &str) -> Vec<Section> {
     let mut sections: Vec<Section> = Vec::new();
     for line in text.lines().map(str::trim) {
@@ -127,7 +128,14 @@ fn sections(text: &str) -> Vec<Section> {
             });
             continue;
         }
-        if let (Some(section), Some((key, value))) = (sections.last_mut(), line.split_once('=')) {
+        let split = line.split_once('=').and_then(|(key, value)| {
+            let section_key = SECTION_KEYS.contains(&key.trim().to_ascii_lowercase().as_str());
+            match line.find("=#") {
+                Some(at) if bookmark && !section_key => Some((&line[..at], &line[at + 1..])),
+                _ => Some((key, value)),
+            }
+        });
+        if let (Some(section), Some((key, value))) = (sections.last_mut(), split) {
             section
                 .entries
                 .push((key.trim().to_string(), value.trim().to_string()));
@@ -164,6 +172,22 @@ mod tests {
         let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["#1 web", ";2 db"]);
         assert_eq!(report.skipped, 0);
+    }
+
+    /// A session name may hold `=`: it ends at the `=#` that starts the
+    /// value. A section's own lines still split at their first `=`.
+    #[test]
+    fn bookmark_name_may_hold_an_equals_sign() {
+        let (folders, sessions, report) = parse(
+            "[Bookmarks]\n\
+             SubRep=a=#b\n\
+             a=b=#109#0%h%22%u%\n\
+             #x=1=#109#0%h%22%u%\n",
+        );
+        let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["a=b", "#x=1"]);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(folders[0].name, "a=#b");
     }
 
     #[test]
