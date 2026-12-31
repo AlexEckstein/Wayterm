@@ -17,7 +17,7 @@ use super::terminal::{
 };
 use super::terminal_tab::TerminalTab;
 use super::*;
-use crate::hotkeys::engine::focus_within;
+use crate::hotkeys::dispatch::focus_within;
 use crate::macros::{Macro, MacroStep};
 use crate::sftp::SftpClient;
 use crate::store::model::{AuthMethod, HostKeyPolicy};

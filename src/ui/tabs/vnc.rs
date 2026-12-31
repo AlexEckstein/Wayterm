@@ -756,7 +756,7 @@ pub(in crate::ui) mod gtk_tests {
 
     use super::vnc_mock::{MockConfig, MockServer};
     use super::*;
-    use crate::hotkeys::engine::focus_within;
+    use crate::hotkeys::dispatch::focus_within;
     use crate::store::model::SessionType;
     use crate::ui::tabs::{SessionTab, page_content};
 

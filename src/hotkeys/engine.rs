@@ -1,8 +1,7 @@
 //! [`HotkeyEngine`]: the action registry plus its SQLite persistence
 //! (doc 11 §HotkeyEngine, §Persistence). Once [`HotkeyEngine::install`]
 //! ([`crate::hotkeys::dispatch`], the GTK side) has bound it to the main
-//! window, every mutation swaps only the triggers it changed. Display-free
-//! but for [`focus_within`].
+//! window, every mutation swaps only the triggers it changed. Display-free.
 //!
 //! Persistence rules: the registry starts from the compiled-in defaults;
 //! only `is_default = 0` rows are loaded, onto the *current* binding and
@@ -11,8 +10,6 @@
 
 use std::fmt;
 use std::rc::Rc;
-
-use gtk4::prelude::*;
 
 use crate::hotkeys::defaults;
 use crate::hotkeys::registry::{Action, ActionRegistry, ConflictPolicy, RebindError};
@@ -30,14 +27,6 @@ pub struct HotkeyLoadReport {
     /// Actions unbound because a loaded chord collides with theirs under
     /// today's conflict rules.
     pub displaced: Vec<String>,
-}
-
-/// Whether the focus of `widget`'s window is `widget` or inside it.
-pub fn focus_within(widget: &impl IsA<gtk4::Widget>) -> bool {
-    widget
-        .root()
-        .and_then(|root| root.focus())
-        .is_some_and(|focus| focus == *widget.as_ref() || focus.is_ancestor(widget))
 }
 
 /// Applies one action's current state to whatever is installed.

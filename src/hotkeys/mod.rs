@@ -1,8 +1,7 @@
 //! Hotkey engine (doc 11): the action registry, trigger parsing, the
 //! conflict rules, the default table, SQLite/JSON persistence and, in
 //! [`dispatch`], the GTK side. The rest is display-free except
-//! [`parse_trigger`], which hands accelerator strings to GTK, and
-//! [`engine::focus_within`].
+//! [`parse_trigger`], which hands accelerator strings to GTK.
 
 pub mod defaults;
 pub mod dispatch;
