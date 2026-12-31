@@ -32,7 +32,10 @@ direct-tcpip channels for jump hosts and local forwards. It is a module
 boundary (AGENTS.md). Channels open independently of one another: one the
 server is slow to answer (a forward to a target that drops packets is
 answered only when the server gives up on it) holds up no other use of the
-connection.
+connection. Whoever asked may give up first (a stopped forward, a cancelled
+or timed-out dial), so each open runs in a task of its own, which closes a
+channel the server confirms after that. The task holds the russh handle,
+not the `SshConnection`, and ends when the connection is let go.
 
 `ConnectionSupervisor` (one per window) shares one connection per
 (host, port, username), kept apart by whether its host key was checked,
