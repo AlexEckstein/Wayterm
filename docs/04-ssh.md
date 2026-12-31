@@ -476,9 +476,9 @@ cancelled.
 
 A server's texts are cleaned before they reach GTK
 (`Challenge::from_server`, `src/transport/auth/challenge.rs`): control
-characters and the bidirectional embedding, override and isolate characters
-are removed, though line breaks stay in instructions and prompts, because
-servers send menus and notices that way. A name longer than 100 characters,
+characters and the bidirectional marks, embeddings, overrides and isolates
+(Unicode's Bidi_Control) are removed, though line breaks stay in
+instructions and prompts, because servers send menus and notices that way. A name longer than 100 characters,
 or instructions or a prompt longer than 1000, lose their middle. A round
 with more than 16 prompts fails the method without a dialog. All of it is
 shown as plain text, never as markup.

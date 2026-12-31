@@ -395,8 +395,10 @@ back; an alert is dropped when its body says nothing to say, when
 the tab is the one in view, and when the queue has shed it. The
 text arrives from the remote side: control characters — a NUL would
 cut GDK's string short — are stripped, so titles and bodies are
-single lines of text; a blank title falls back to the session's
-name. The id is stable per tab, in the pattern of the disconnect
+single lines of text, and the bidirectional controls, which would
+change the order it is shown in, go too (Unicode's Bidi_Control, the
+same ones a server's challenges lose, doc 04 §Challenges); a blank
+title falls back to the session's name. The id is stable per tab, in the pattern of the disconnect
 alert's, so repeated alerts replace each other.
 
 ## Limitations

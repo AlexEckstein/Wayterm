@@ -22,6 +22,7 @@ use gtk4::prelude::*;
 use gtk4::{gio, glib};
 
 use crate::store::SessionStore;
+use crate::transport::auth::Challenge;
 
 /// Settings row; a missing row means on (not seeded).
 pub const MINIMIZE_TO_TRAY_KEY: &str = "minimize_to_tray";
@@ -129,11 +130,12 @@ pub fn disconnect_alert(session_name: &str) -> Alert {
 pub fn terminal_alert(tab_id: i64, session_name: &str, title: &str, body: &str) -> Option<Alert> {
     // The text is the remote side's: control characters out entirely
     // (a NUL would cut GDK's string short, and OSC 9 has single-line
-    // bodies), then trimmed. A blank title falls back to the session's
-    // name, and nothing worth saying drops the alert.
+    // bodies), the bidirectional controls too, then trimmed. A blank title
+    // falls back to the session's name, and nothing worth saying drops the
+    // alert.
     let strip = |text: &str| {
         text.chars()
-            .filter(|c| !c.is_control())
+            .filter(|&c| !c.is_control() && !Challenge::is_bidi_control(c))
             .collect::<String>()
             .trim()
             .to_string()
@@ -292,4 +294,24 @@ pub fn send_alert(app: &gtk4::Application, alert: &Alert) {
     let notification = gio::Notification::new(&alert.title);
     notification.set_body(Some(&alert.body));
     app.send_notification(Some(&alert.notification_id), &notification);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The twelve characters with the Unicode property Bidi_Control.
+    #[test]
+    fn a_terminal_alert_drops_every_bidi_control() {
+        for c in [
+            '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            let text = format!("a{c}b");
+            let alert = terminal_alert(1, "s", &text, &text).expect("an alert");
+            let got = (alert.title.as_str(), alert.body.as_str());
+            assert_eq!(got, ("ab", "ab"), "U+{:04X}", u32::from(c));
+        }
+        assert_eq!(terminal_alert(1, "s", "title", "\u{200f}"), None);
+    }
 }
