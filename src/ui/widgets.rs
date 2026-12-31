@@ -225,16 +225,26 @@ pub fn prompt_text(parent: Option<&gtk4::Window>, title: &str, initial: &str) ->
     modal.run()
 }
 
-/// The local path of a file-dialog answer; `None` when cancelled.
-pub fn picked_path(file: Result<gio::File, glib::Error>) -> Option<PathBuf> {
-    match file {
-        Ok(file) => file.path(),
-        Err(err) if err.matches(gtk4::DialogError::Dismissed) => None,
+/// What a file chooser answered: what was picked, or `None` when the user
+/// dismissed it. Any other failure, such as a missing file chooser portal,
+/// is logged and comes back as the message to show.
+pub(crate) fn chooser_answer<T>(answer: Result<T, glib::Error>) -> Result<Option<T>, String> {
+    match answer {
+        Ok(picked) => Ok(Some(picked)),
+        Err(err) if err.matches(gtk4::DialogError::Dismissed) => Ok(None),
         Err(err) => {
             tracing::warn!(error = %err, "file dialog failed");
-            None
+            Err(format!("The file chooser failed: {}", err.message()))
         }
     }
+}
+
+/// The local path of a file-dialog answer; `None` when cancelled.
+pub fn picked_path(file: Result<gio::File, glib::Error>) -> Option<PathBuf> {
+    chooser_answer(file)
+        .ok()
+        .flatten()
+        .and_then(|file| file.path())
 }
 
 /// `[Cancel] [accept]` alert; `on_accept` runs only if the user accepts.
@@ -321,4 +331,31 @@ pub fn confirm_with(
     });
     close_on_escape(&window);
     window
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chooser_that_fails_says_why_and_a_dismissed_one_says_nothing() {
+        assert_eq!(chooser_answer(Ok(7)), Ok(Some(7)));
+        let dismissed = glib::Error::new(gtk4::DialogError::Dismissed, "Dismissed by user");
+        assert_eq!(chooser_answer::<u8>(Err(dismissed)), Ok(None));
+        let failed = glib::Error::new(gio::IOErrorEnum::Failed, "No such portal");
+        assert_eq!(
+            chooser_answer::<u8>(Err(failed)),
+            Err("The file chooser failed: No such portal".to_string())
+        );
+    }
+
+    #[test]
+    fn picked_path_takes_local_files_and_nothing_else() {
+        let file = gio::File::for_path("/tmp/key");
+        assert_eq!(picked_path(Ok(file)), Some(PathBuf::from("/tmp/key")));
+        let dismissed = glib::Error::new(gtk4::DialogError::Dismissed, "Dismissed by user");
+        assert_eq!(picked_path(Err(dismissed)), None);
+        let failed = glib::Error::new(gio::IOErrorEnum::Failed, "No such portal");
+        assert_eq!(picked_path(Err(failed)), None);
+    }
 }
