@@ -65,6 +65,15 @@ struct Appearance {
     terminal_defaults: TerminalDefaults,
     /// The windows' tab notebooks.
     notebooks: Vec<glib::WeakRef<gtk4::Notebook>>,
+}
+
+thread_local! {
+    static APPEARANCE: RefCell<Appearance> = RefCell::default();
+}
+
+/// What following the desktop's light or dark theme holds.
+#[derive(Default)]
+struct Theme {
     /// The portal's light/dark preference, when it states one.
     desktop: Option<Brightness>,
     /// The theme watches are connected (once per process).
@@ -76,7 +85,7 @@ struct Appearance {
 }
 
 thread_local! {
-    static APPEARANCE: RefCell<Appearance> = RefCell::default();
+    static THEME: RefCell<Theme> = RefCell::default();
 }
 
 impl Appearance {
@@ -152,7 +161,7 @@ pub fn install_terminal_defaults(defaults: TerminalDefaults) {
 /// theme name. Before GTK is up, the portal's preference or
 /// [`UNKNOWN_THEME`].
 pub fn system_brightness() -> Brightness {
-    let desktop = APPEARANCE.with(|state| state.borrow().desktop);
+    let desktop = THEME.with(|state| state.borrow().desktop);
     let settings = gtk4::is_initialized_main_thread()
         .then(gtk4::Settings::default)
         .flatten();
@@ -238,12 +247,18 @@ fn apply_settings(backend: &dyn TerminalBackend, session: &SessionConfig) {
 /// Re-apply on theme changes to the terminals in `notebook`, starting the
 /// theme watches on first use.
 pub fn track(notebook: &gtk4::Notebook) {
-    let start_watching = APPEARANCE.with(|state| {
+    APPEARANCE.with(|state| {
         let mut state = state.borrow_mut();
         state.notebooks.retain(|weak| weak.upgrade().is_some());
         state.notebooks.push(notebook.downgrade());
-        !std::mem::replace(&mut state.watching, true)
     });
+    watch();
+}
+
+/// Start the theme watches, once per process.
+fn watch() {
+    let start_watching =
+        THEME.with(|state| !std::mem::replace(&mut state.borrow_mut().watching, true));
     if start_watching {
         if let Some(settings) = gtk4::Settings::default() {
             settings.connect_gtk_application_prefer_dark_theme_notify(|_| refresh());
@@ -257,7 +272,7 @@ pub fn track(notebook: &gtk4::Notebook) {
         if !cfg!(test) {
             watch_portal();
             let user_css = UserCss::follow(&glib::user_config_dir().join("gtk-4.0"));
-            APPEARANCE.with(|state| state.borrow_mut().user_css = user_css);
+            THEME.with(|state| state.borrow_mut().user_css = user_css);
         }
     }
 }
@@ -266,7 +281,7 @@ pub fn track(notebook: &gtk4::Notebook) {
 /// move the chrome's theme variant to it, and re-color open terminals.
 pub(in crate::ui) fn set_desktop_preference(preference: Option<Brightness>) {
     let previous =
-        APPEARANCE.with(|state| std::mem::replace(&mut state.borrow_mut().desktop, preference));
+        THEME.with(|state| std::mem::replace(&mut state.borrow_mut().desktop, preference));
     if preference != previous {
         let stated = match preference {
             Some(Brightness::Dark) => "dark",
@@ -342,7 +357,7 @@ fn watch_portal() {
                 }
             },
         );
-        APPEARANCE.with(|state| state.borrow_mut().portal_watch = Some(subscription));
+        THEME.with(|state| state.borrow_mut().portal_watch = Some(subscription));
 
         let read = |method| {
             bus.call_future(
