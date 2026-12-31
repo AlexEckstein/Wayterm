@@ -292,7 +292,7 @@ impl SessionTab {
     }
 
     /// The current tab's live forward status source, while its engine is
-    /// armed. Tabs without one (offline, non-SSH, never connected) get the
+    /// armed. An SSH tab without one (offline, never connected) gets the
     /// Tunnels dialog's offline fallback instead.
     pub(crate) fn current_forward_source(
         notebook: &gtk4::Notebook,
