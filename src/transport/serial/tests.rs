@@ -187,6 +187,19 @@ fn open_pty() -> (File, OwnedFd, String) {
     }
 }
 
+/// The next bytes the transport reports.
+async fn received(rx: &mut mpsc::Receiver<TransportEvent>) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(TransportEvent::DataReceived(data)) = rx.recv().await {
+                return data;
+            }
+        }
+    })
+    .await
+    .expect("nothing arrived over the connection")
+}
+
 #[tokio::test]
 async fn an_ended_transport_connects_again() {
     let (mut far, _slave, device) = open_pty();
@@ -200,21 +213,16 @@ async fn an_ended_transport_connects_again() {
     transport.reader_task.take().unwrap().await.unwrap();
     transport.state.set(TransportState::Disconnected);
     transport.connect().await.unwrap();
-    // Or the reader is still there, waiting for room to report the loss.
+    // Or the reader is still there. It holds the port too, so what it has
+    // read shows that it was reading when `connect` had to wait for it.
+    far.write_all(b"1").unwrap();
+    received(&mut rx).await;
     transport.state.set(TransportState::Disconnected);
     transport.connect().await.unwrap();
     assert_eq!(transport.state(), TransportState::Connected);
 
     far.write_all(b"back").unwrap();
-    let data = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(TransportEvent::DataReceived(data)) = rx.recv().await {
-                return data;
-            }
-        }
-    })
-    .await
-    .expect("nothing arrived over the new connection");
+    let data = received(&mut rx).await;
     assert!(data.starts_with(b"b"), "{data:?}");
     transport.disconnect().await.unwrap();
 }
