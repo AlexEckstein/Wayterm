@@ -628,7 +628,9 @@ says so (§Backend selection).
   down to the next prompt; at the bottom, the last output above the
   cursor up. Without marks the selection is left alone. On a key of
   another script, the O of that chord is the key a Latin layout types O
-  on. None of these keys reaches the program (`scroll_key` and
+  on, or, with no Latin layout, the key at the US O's place (X11 keycode
+  32), as for the encoder's Ctrl chords. None of these keys reaches the
+  program (`scroll_key` and
   `select_output_key` in `view/input.rs`, `Scroll::Prompts` and
   `Engine::select_output` in `engine.rs`).
 - **Program clipboard.** An OSC 52 write sets a GTK clipboard, so a remote
@@ -893,8 +895,7 @@ power, VTE 0.84.1, two runs agreeing within 10%:
   the text under the cursor takes its cell's background color, since
   libghostty-vt has no cursor text color (the scheme's matches the
   default background in both palettes, so only a cell a program colored
-  differs from VTE). With only a non-Latin layout configured,
-  Ctrl+Shift+O reaches the program.
+  differs from VTE).
 - **Ghostty input methods:** no surrounding text is offered, so an input
   method that reads or edits the text around the cursor works without it.
   Unfinished text covers what is under it rather than pushing it aside.
