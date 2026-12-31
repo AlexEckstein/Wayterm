@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::TabType;
 use super::credentials::credential_manager_with;
 use crate::store::SessionStore;
+use crate::store::credential_settings::CredentialSettings;
 use crate::store::model::{HostKeyPolicy, SessionConfig, SessionHostKey};
 use crate::transport::connection::SshConnection;
 use crate::transport::credentials::UnlockOnce;
@@ -22,7 +23,6 @@ use crate::transport::jump;
 use crate::transport::supervisor::{ConnectionSupervisor, HopAuth, Keepalive};
 use crate::transport::types::TransportError;
 use crate::ui::dialogs::{auth, hostkey};
-use crate::ui::settings::credentials::CredentialSettings;
 
 /// One hop of a dial, as its row and the settings are when it is made.
 pub(crate) struct Hop {

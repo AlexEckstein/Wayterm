@@ -5,13 +5,13 @@
 use zeroize::Zeroizing;
 
 use crate::store::SessionStore;
+use crate::store::credential_settings::CredentialSettings;
 use crate::transport::auth::Identities;
 use crate::transport::credentials::{
     CredentialManager, KeyringSource, UnlockOnce, credential_sources, prompt_instructions,
     prompt_source,
 };
 use crate::ui::dialogs::auth::{self, Challenge};
-use crate::ui::settings::credentials::CredentialSettings;
 
 /// Keyring first, then Bitwarden when enabled, then a one-field challenge
 /// dialog (doc 05), for saved session `session_id`, which may also sign in
