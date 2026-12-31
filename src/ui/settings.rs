@@ -5,6 +5,7 @@
 //! there is no Apply button.
 
 pub mod about;
+mod apply;
 pub mod backup;
 pub mod credentials;
 pub mod customize;

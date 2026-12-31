@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 
-use super::rows::save_and_apply;
 use super::{save_status_bar_items, status_bar_items};
 use crate::store::SessionStore;
+use crate::ui::settings::apply::save_and_apply;
 use crate::ui::settings::{boxed_list, described, row};
 use crate::ui::status_bar::{Item, STATUS_BAR_ITEMS_SETTING};
 

@@ -20,15 +20,12 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 
-use super::customize;
+pub use super::apply::apply;
 use crate::store::SessionStore;
-use crate::terminal::{
-    BackendKind, DEFAULT_BACKEND_SETTING, DEFAULT_COLOR_SCHEME_SETTING,
-    GHOSTTY_COLOR_SCHEME_SETTING, GHOSTTY_COMPILED, VTE_COLOR_SCHEME_SETTING,
-};
+use crate::terminal::{BackendKind, DEFAULT_BACKEND_SETTING, GHOSTTY_COMPILED};
 use crate::ui::panels::sftp_sidebar;
 use crate::ui::tabs::{self, key_offer, resilience};
-use crate::ui::{appearance, status_bar, tray};
+use crate::ui::tray;
 
 // ---------------------------------------------------------------------------
 // Display-free data layer
@@ -122,28 +119,6 @@ pub fn backend(store: &SessionStore) -> BackendKind {
 /// Store the backend for new tabs; [`apply`] makes it take effect.
 pub fn save_backend(store: &SessionStore, kind: BackendKind) -> rusqlite::Result<()> {
     store.set_setting(DEFAULT_BACKEND_SETTING, kind.as_setting())
-}
-
-/// Push the stored values to the modules that act on them, at startup and
-/// after every change. `minimize_to_tray` needs no push: the close handler
-/// reads it at each close.
-pub fn apply(store: &SessionStore) {
-    resilience::install_settings(
-        store.flag(resilience::CONFIRM_CLOSE_SETTING),
-        store.flag(resilience::RECONNECT_ON_DROP_SETTING),
-    );
-    sftp_sidebar::install_settings(store.flag(sftp_sidebar::SFTP_ON_CONNECT_SETTING));
-    sftp_sidebar::install_columns(sftp_sidebar::Columns::from_setting(
-        store.setting(sftp_sidebar::SFTP_COLUMNS_SETTING).as_deref(),
-    ));
-    crate::terminal::install_backend_preference(backend(store));
-    appearance::install_schemes(
-        store.setting(DEFAULT_COLOR_SCHEME_SETTING),
-        store.setting(VTE_COLOR_SCHEME_SETTING),
-        store.setting(GHOSTTY_COLOR_SCHEME_SETTING),
-    );
-    appearance::install_terminal_defaults(customize::terminal_defaults(store));
-    status_bar::install_items(customize::status_bar_items(store));
 }
 
 // ---------------------------------------------------------------------------
