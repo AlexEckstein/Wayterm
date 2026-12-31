@@ -165,10 +165,13 @@ passphrase is never copied, apart from `passphrase user`, which holds a
 user name: a `publickey` entry takes it as the login, and `user` when it is
 empty.
 
-Lists and mappings may nest 1024 levels deep, an alias counting with the
-levels of what it names, and a file that nests further is a parse error. The
-YAML reader calls itself for every level, so the depth is read off its
-parser's events, which come one at a time, before the reader starts.
+A file is a parse error if its lists and mappings nest more than 1024 levels
+deep, or if it holds more than 3,000,000 values (lists, mappings and keys
+among them) or 64 MiB of text. An alias counts with what it names, levels,
+values and text alike, and what an anchor names counts once more, for the
+copy the YAML reader keeps of it. The reader calls itself for every level and
+copies what an alias names, so all this is counted off its parser's events,
+which come one at a time, before the reader starts.
 
 ## JSON export
 

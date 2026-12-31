@@ -20,6 +20,16 @@ const ROOT: &str = "__PAC__ROOT__";
 /// with no bound of its own.
 pub(super) const MAX_DEPTH: usize = 1024;
 
+/// The most nodes the YAML reader may have to build: every value, list and
+/// mapping, keys included. An alias is a copy of all it names, and the reader
+/// keeps one more of each anchored node for the aliases to come. 10,000
+/// sessions of 60 fields each are some 1.2 million.
+pub(super) const MAX_NODES: usize = 3_000_000;
+
+/// The most bytes of values and tags in those nodes, copies included. At both
+/// limits, reading a file takes about 1 GB.
+pub(super) const MAX_TEXT: usize = 64 << 20;
+
 /// Fields read here (or deliberately structural). `passphrase user` is a
 /// user name, whatever its key says.
 const KNOWN_FIELDS: [&str; 11] = [
@@ -36,25 +46,60 @@ const KNOWN_FIELDS: [&str; 11] = [
     "passphrase user",
 ];
 
-/// Refuse `text` if it nests past [`MAX_DEPTH`]. The parser hands out one
-/// event at a time without calling itself, so this finds out before the
-/// reader starts on the file.
-fn check_depth(text: &str) -> Result<(), ImportError> {
+/// What the YAML reader builds for a node, all that is in it included.
+#[derive(Clone, Copy, Default)]
+struct Extent {
+    /// Levels of lists and mappings.
+    levels: usize,
+    nodes: usize,
+    /// Bytes of values and tags.
+    text: usize,
+}
+
+impl Extent {
+    /// One node: a value, or a list or mapping that has just opened.
+    fn one(levels: usize, text: usize) -> Self {
+        Self {
+            levels,
+            nodes: 1,
+            text,
+        }
+    }
+
+    /// Count `other` in, stopping at the top: an alias of an alias doubles the
+    /// count, and so on with every line.
+    fn add(&mut self, other: Self) {
+        self.nodes = self.nodes.saturating_add(other.nodes);
+        self.text = self.text.saturating_add(other.text);
+    }
+}
+
+/// Refuse `text` if what the reader would build from it nests past
+/// [`MAX_DEPTH`] or is larger than [`MAX_NODES`] or [`MAX_TEXT`]. The parser
+/// hands out one event at a time, without calling itself or copying what an
+/// alias names, so this finds out before the reader starts on the file.
+pub(super) fn check_limits(text: &str) -> Result<(), ImportError> {
     let too_deep = || {
         ImportError::Parse(format!(
             "lists and mappings nest more than {MAX_DEPTH} levels deep"
         ))
     };
-    // The open lists and mappings: each one's anchor and the levels it has.
-    let mut open: Vec<(usize, usize)> = Vec::new();
-    // The levels of the list or mapping each anchor names.
-    let mut anchored: HashMap<usize, usize> = HashMap::new();
+    // The open lists and mappings: each one's anchor and what it holds so far.
+    let mut open: Vec<(usize, Extent)> = Vec::new();
+    // What the node each anchor names holds.
+    let mut anchored: HashMap<usize, Extent> = HashMap::new();
+    // All the reader would hold.
+    let mut total = Extent::default();
     for event in Parser::new(BufferedInput::new(text.chars())) {
         let (event, _) = event.map_err(|e| ImportError::Parse(e.to_string()))?;
         // A node that is now complete.
-        let (anchor, levels) = match event {
-            Event::SequenceStart(anchor, _) | Event::MappingStart(anchor, _) => {
-                open.push((anchor, 1));
+        let (anchor, node) = match event {
+            Event::SequenceStart(anchor, tag) | Event::MappingStart(anchor, tag) => {
+                // The reader keeps the tag of a list or mapping.
+                let tag = tag.map_or(0, |tag| tag.handle.len() + tag.suffix.len());
+                let node = Extent::one(1, tag);
+                total.add(node);
+                open.push((anchor, node));
                 if open.len() > MAX_DEPTH {
                     return Err(too_deep());
                 }
@@ -64,28 +109,45 @@ fn check_depth(text: &str) -> Result<(), ImportError> {
                 Some(node) => node,
                 None => continue,
             },
+            Event::Scalar(value, _, anchor, _) => {
+                let node = Extent::one(0, value.len());
+                total.add(node);
+                (anchor, node)
+            }
             Event::Alias(id) => {
-                let levels = anchored.get(&id).copied().unwrap_or(0);
-                if open.len() + levels > MAX_DEPTH {
+                // The reader makes one bad value of a node that is still open.
+                let open_node = Extent::one(0, 0);
+                let node = anchored.get(&id).copied().unwrap_or(open_node);
+                if open.len() + node.levels > MAX_DEPTH {
                     return Err(too_deep());
                 }
-                (0, levels)
+                total.add(node);
+                (0, node)
             }
             _ => continue,
         };
         // Anchors are numbered from 1.
         if anchor > 0 {
-            anchored.insert(anchor, levels);
+            anchored.insert(anchor, node);
+            total.add(node);
         }
         if let Some((_, parent)) = open.last_mut() {
-            *parent = (*parent).max(levels + 1);
+            parent.levels = parent.levels.max(node.levels + 1);
+            parent.add(node);
         }
+    }
+    if total.nodes > MAX_NODES || total.text > MAX_TEXT {
+        return Err(ImportError::Parse(format!(
+            "the file holds more than {MAX_NODES} values or {} MiB of text, \
+             an alias counting with what it names",
+            MAX_TEXT >> 20
+        )));
     }
     Ok(())
 }
 
 pub fn parse(text: &str) -> Result<Parsed, ImportError> {
-    check_depth(text)?;
+    check_limits(text)?;
     let docs = Yaml::load_from_str(text).map_err(|e| ImportError::Parse(e.to_string()))?;
     let top = match docs.as_slice() {
         [doc] if doc.is_mapping() => doc,
