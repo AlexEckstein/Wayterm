@@ -254,12 +254,6 @@ impl ActionRegistry {
         self.actions.get(id)
     }
 
-    /// Mutable access for metadata; rebind through [`Self::rebind`] so
-    /// `is_default` cannot go stale.
-    pub fn action_mut(&mut self, id: &str) -> Option<&mut Action> {
-        self.actions.get_mut(id)
-    }
-
     fn get_mut(&mut self, id: &str) -> Result<&mut Action, RebindError> {
         self.actions
             .get_mut(id)
