@@ -16,4 +16,4 @@ pub use registry::{
     conflicting_actions,
 };
 pub use transfer::{ExportedBinding, HotkeyExport, HotkeyImportReport};
-pub use trigger::{KeyChord, accel_to_ui_key, parse_trigger, ui_key_is_bindable, ui_key_to_accel};
+pub use trigger::{KeyChord, parse_trigger, ui_key_is_bindable, ui_key_to_accel};

@@ -37,6 +37,7 @@ pub fn ui_key_to_accel(key: &str) -> Option<String> {
 /// `"<Control><Shift>t"` → `"Ctrl+Shift+T"`, the reverse of
 /// [`ui_key_to_accel`], in canonical form. `None` for anything
 /// [`parse_trigger`] would reject.
+#[cfg(test)]
 pub fn accel_to_ui_key(accel: &str) -> Option<String> {
     let mut rest = accel;
     let mut mods = ModifierType::empty();
