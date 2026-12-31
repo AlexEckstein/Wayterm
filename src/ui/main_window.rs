@@ -401,17 +401,20 @@ fn install_tunnels_action(
         let Some(id) = crate::ui::tabs::current_session_id(&notebook) else {
             return;
         };
-        let Ok(mut config) = store.get_session(id) else {
+        let Ok(config) = store.get_session(id) else {
             return;
         };
         let source = SessionTab::current_forward_source(&notebook);
         let dialog = tunnels::TunnelsDialog::new(parent.upcast_ref(), &config, source);
-        if let Some(rules) = dialog.run() {
-            config.forward_rules = if rules.is_empty() { None } else { Some(rules) };
-            if let Err(err) = store.update_session(&config) {
+        let store = store.clone();
+        dialog.run(move |rules| {
+            let mut config = config.clone();
+            config.forward_rules = (!rules.is_empty()).then_some(rules);
+            store.update_session(&config).map_err(|err| {
                 tracing::warn!(error = %err, "failed to save tunnel rules");
-            }
-        }
+                err.to_string()
+            })
+        });
     });
     window.add_action(&action);
 }

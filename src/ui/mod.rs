@@ -90,6 +90,7 @@ mod gtk_tests {
         super::dialogs::tunnels::gtk_tests::a_row_controls_only_the_forward_it_describes();
         super::dialogs::tunnels::gtk_tests::the_box_shows_the_running_forward();
         super::dialogs::tunnels::gtk_tests::untouched_rules_are_saved_as_they_were();
+        super::dialogs::tunnels::gtk_tests::a_failed_save_keeps_the_dialog_open();
         super::panels::session_tree::gtk_tests::the_menu_offers_key_login_where_it_can_be_set_up();
         super::panels::session_tree::gtk_tests::context_menu_is_reused_and_parented_cleanly();
         super::panels::session_tree::gtk_tests::rows_nest_expand_and_select();

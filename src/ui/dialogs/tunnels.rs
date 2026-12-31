@@ -11,8 +11,8 @@
 //! running forward with its kind, bind and remote, one to one: the engine
 //! runs the rules of the connect, which the stored ones may no longer match.
 //! On OK,
-//! [`TunnelsDialog::run`] returns the validated rules for the caller to
-//! save.
+//! [`TunnelsDialog::run`] hands the validated rules to the caller to save,
+//! and stays open if that fails.
 //!
 //! Remote/Dynamic rows carry the unsupported-kind note and never arm an
 //! engine control (doc 04 §Limitations); only Local rows start listeners.
@@ -43,7 +43,7 @@ pub const TUNNELS_ACTION: &str = "tunnels";
 
 /// The dialog. Build with [`Self::new`], then [`Self::run`] it.
 pub struct TunnelsDialog {
-    modal: Modal<Vec<ForwardRule>>,
+    modal: Modal<()>,
     rules: RuleEditor,
     vbox: gtk4::Box,
     error: gtk4::Label,
@@ -157,30 +157,31 @@ impl TunnelsDialog {
         }
     }
 
-    /// Run modally; `None` on cancel. `Some` is the validated rules to
-    /// persist through the store. OK only closes on success, so inline
-    /// errors keep the dialog open.
-    pub fn run(self) -> Option<Vec<ForwardRule>> {
+    /// Run modally. OK hands the validated rules to `save` and closes once
+    /// they are saved; a rejected row or a failed save keeps the dialog open
+    /// on the reason.
+    pub fn run(self, save: impl Fn(Vec<ForwardRule>) -> Result<(), String> + 'static) {
         let ok = gtk4::Button::with_label("OK");
         let cancel = self.modal.button("Cancel", || None);
         {
-            let (window, result, rules, error) = (
+            let (window, rules, error) = (
                 self.modal.window.clone(),
-                self.modal.result.clone(),
                 self.rules.clone(),
                 self.error.clone(),
             );
-            ok.connect_clicked(move |_| match rules.rules() {
-                Ok(rules) => {
-                    *result.borrow_mut() = Some(rules);
-                    window.close();
+            ok.connect_clicked(move |_| {
+                let saved = rules.rules().and_then(|rules| {
+                    save(rules).map_err(|reason| format!("Could not save the rules: {reason}"))
+                });
+                match saved {
+                    Ok(()) => window.close(),
+                    Err(message) => error.set_text(&message),
                 }
-                Err(message) => error.set_text(&message),
             });
             self.modal.window.set_default_widget(Some(&ok));
         }
         self.vbox.append(&button_row(&[&cancel, &ok]));
-        self.modal.run()
+        self.modal.run();
     }
 }
 
@@ -223,6 +224,9 @@ fn help_button() -> gtk4::MenuButton {
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
 #[cfg(test)]
 pub(in crate::ui) mod gtk_tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
     use super::*;
     use crate::store::model::ForwardKind;
     use crate::transport::forward::{ChannelOpener, ForwardEngine};
@@ -276,14 +280,14 @@ pub(in crate::ui) mod gtk_tests {
         let (source, dialog) = build(&parent);
         let window = dialog.modal.window.clone();
         glib::idle_add_local_once(move || window.close());
-        dialog.run();
+        dialog.run(|_| Ok(()));
         assert_eq!(held(&source), 0, "closed");
 
         // Taken down with its parent.
         let doomed = gtk4::Window::new();
         let (source, dialog) = build(&doomed);
         glib::idle_add_local_once(move || doomed.destroy());
-        dialog.run();
+        dialog.run(|_| Ok(()));
         assert_eq!(held(&source), 0, "destroyed with its parent");
 
         // Never run.
@@ -435,6 +439,46 @@ pub(in crate::ui) mod gtk_tests {
         editor.rows()[1].enabled.set_active(true);
         rules[1].enabled = true;
         assert_eq!(editor.rules(), Ok(rules));
+    }
+
+    /// A save that fails keeps the dialog, and the edit, open with the
+    /// reason; OK tries again.
+    pub(in crate::ui) fn a_failed_save_keeps_the_dialog_open() {
+        let parent = gtk4::Window::new();
+        let dialog = TunnelsDialog::new(&parent, &session_with_rules(), None);
+        let (window, error) = (dialog.modal.window.clone(), dialog.error.clone());
+        // Collected inside the dialog's loop, asserted outside: a panic in
+        // there cannot unwind through GTK.
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let for_idle = seen.clone();
+        glib::idle_add_local_once(move || {
+            let ok = window.default_widget().and_downcast::<gtk4::Button>();
+            for _ in 0..2 {
+                if let (Some(ok), true) = (&ok, window.is_visible()) {
+                    ok.emit_clicked();
+                    let state = (window.is_visible(), error.text().to_string());
+                    for_idle.borrow_mut().push(state);
+                }
+            }
+            window.close();
+        });
+        let attempts = Cell::new(0);
+        dialog.run(move |rules| {
+            attempts.set(attempts.get() + 1);
+            match (attempts.get(), rules.len()) {
+                (1, _) => Err("database or disk is full".to_string()),
+                (_, 2) => Ok(()),
+                (_, count) => Err(format!("{count} rules to save")),
+            }
+        });
+        let seen = seen.take();
+        assert_eq!(
+            seen.first()
+                .map(|(open, message)| (*open, message.as_str())),
+            Some((true, "Could not save the rules: database or disk is full")),
+            "(still open, message) after the failure"
+        );
+        assert_eq!(seen.get(1).map(|(open, _)| *open), Some(false), "retried");
     }
 
     pub(in crate::ui) fn rows_status_and_toggle() {
