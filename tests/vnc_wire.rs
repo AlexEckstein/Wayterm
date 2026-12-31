@@ -704,6 +704,17 @@ async fn a_rect_outside_the_desktop_ends_the_session_without_touching_pixels() {
 }
 
 #[tokio::test]
+async fn shutdown_returns_with_a_full_event_queue_nobody_reads() {
+    let (server, engine) = engine(MockConfig::default(), None).await;
+    // Bells: more of them than the queue holds.
+    server.send(vec![2; 1000]);
+    wait_until("a full event queue", || engine.events.capacity() == 0).await;
+    tokio::time::timeout(TIMEOUT, engine.shutdown())
+        .await
+        .expect("shutdown waited for room that nothing will make");
+}
+
+#[tokio::test]
 async fn cancel_closes_the_session_and_ends_with_cancelled() {
     let (_server, mut engine) = engine(MockConfig::default(), None).await;
     wait_event(&mut engine.events, |e| {

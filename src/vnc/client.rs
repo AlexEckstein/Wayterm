@@ -358,9 +358,11 @@ impl VncEngine {
         self.cancel.cancel();
     }
 
-    /// Cancel and wait for the task to finish.
+    /// Cancel and wait for the task to finish. Events not yet read are
+    /// dropped: the task must not wait for room to send its last one.
     pub async fn shutdown(self) {
         self.cancel.cancel();
+        drop(self.events);
         let _ = self.task.await;
     }
 }
