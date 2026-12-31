@@ -32,6 +32,7 @@ use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use crate::rdp::cert::CERT_ARG_PREFIX;
 use crate::store::model::RDP_COLOR_DEPTHS;
 
 /// How long the child must stay alive (with no `ERRCONNECT_*` on stderr)
@@ -65,8 +66,8 @@ pub const BINARY_NAMES: [&str; 2] = ["xfreerdp3", "xfreerdp"];
 const ALLOWED_ENV: [&str; 5] = ["DISPLAY", "XAUTHORITY", "PATH", "HOME", "XDG_RUNTIME_DIR"];
 
 /// Everything xfreerdp needs except the password (which only ever goes to
-/// stdin — see the module docs). `cert_arg` is the [`crate::rdp::cert`]
-/// token (`Some("/cert:fingerprint:sha256:<hex>")`), if resolved.
+/// stdin — see the module docs). `pin` is the SHA-256 fingerprint the
+/// server's certificate must have ([`crate::rdp::cert`]), once resolved.
 #[derive(Debug, Clone)]
 pub struct RdpSpec {
     pub host: String,
@@ -81,7 +82,7 @@ pub struct RdpSpec {
     pub fonts: bool,
     pub printer: bool,
     pub compression: bool,
-    pub cert_arg: Option<String>,
+    pub pin: Option<String>,
 }
 
 /// Build the xfreerdp argv for `spec` (see the module docs for the
@@ -125,13 +126,10 @@ pub fn build_args(spec: &RdpSpec, parent_xid: Option<u32>) -> Vec<String> {
     if let Some(xid) = parent_xid {
         args.push(format!("/parent-window:{xid}"));
     }
-    // Last gate before spawn: only a fingerprint token is ever passed.
-    // Anything else (notably `/cert:ignore`, which the trust model forbids)
-    // is dropped, never forwarded.
-    if let Some(cert_arg) = &spec.cert_arg
-        && cert_arg.starts_with(crate::rdp::cert::CERT_ARG_PREFIX)
-    {
-        args.push(cert_arg.clone());
+    // The one certificate option ever passed, and only as a fingerprint:
+    // the trust model forbids `/cert:ignore`.
+    if let Some(pin) = &spec.pin {
+        args.push(format!("{CERT_ARG_PREFIX}{pin}"));
     }
     args
 }
@@ -240,13 +238,22 @@ fn is_executable(path: &std::path::Path) -> bool {
 /// across FreeRDP releases.
 pub fn probe_binary() -> Option<(String, String)> {
     let name = find_binary_in(std::env::var_os("PATH").as_deref())?;
-    let output = std::process::Command::new(&name)
+    let text = version_output(&name).ok()?;
+    parse_version(&text).map(|version| (name, version))
+}
+
+/// What `program --version` prints, on either stream. It runs with the
+/// environment a session gets ([`minimal_env`]): the rest of ours, a
+/// Bitwarden session key say, is none of its business.
+fn version_output(program: &str) -> io::Result<String> {
+    let output = std::process::Command::new(program)
         .arg("--version")
-        .output()
-        .ok()?;
+        .env_clear()
+        .envs(minimal_env())
+        .output()?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
-    parse_version(&text).map(|version| (name, version))
+    Ok(text)
 }
 
 /// Minimal child environment: `ALLOWED_ENV` entries copied from our own

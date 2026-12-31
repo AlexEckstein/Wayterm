@@ -3,74 +3,29 @@ use super::*;
 const FP_A: &str = "111e9442b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c7fe1";
 const FP_B: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+/// What FreeRDP 3 prints for a certificate it was shown.
+fn shown(fingerprint: &str) -> Vec<String> {
+    vec![format!("Thumbprint:  {fingerprint}")]
+}
+
 #[test]
-fn unknown_cert_proposes_record_and_resolves_to_token() {
-    let decision = decide(None, Some(FP_A));
+fn another_certificate_than_the_pinned_one_is_reported() {
     assert_eq!(
-        decision,
-        CertDecision::AcceptAndRecord {
-            fingerprint: FP_A.to_string()
-        }
-    );
-    assert_eq!(
-        cert_arg(&decision),
-        Some(format!("{CERT_ARG_PREFIX}{FP_A}"))
+        changed_fingerprint(FP_A, &shown(FP_B)).as_deref(),
+        Some(FP_B)
     );
 }
 
 #[test]
-fn same_cert_passes_stored_token() {
-    let decision = decide(Some(FP_A), Some(FP_A));
-    assert_eq!(
-        decision,
-        CertDecision::PassStored {
-            fingerprint: FP_A.to_string()
-        }
-    );
-    assert_eq!(
-        cert_arg(&decision),
-        Some(format!("{CERT_ARG_PREFIX}{FP_A}"))
-    );
+fn the_pinned_certificate_is_no_change() {
+    assert_eq!(changed_fingerprint(FP_A, &shown(FP_A)), None);
 }
 
 #[test]
-fn changed_cert_refuses_with_no_token() {
-    let decision = decide(Some(FP_A), Some(FP_B));
-    assert_eq!(
-        decision,
-        CertDecision::ChangedCert {
-            stored: FP_A.to_string(),
-            seen: FP_B.to_string(),
-        }
-    );
-    assert_eq!(cert_arg(&decision), None);
-}
-
-#[test]
-fn missing_server_cert_is_an_error_with_no_token() {
-    for stored in [None, Some(FP_A)] {
-        let decision = decide(stored, None);
-        assert_eq!(decision, CertDecision::NoServerCert);
-        assert_eq!(cert_arg(&decision), None);
-    }
-}
-
-#[test]
-fn fingerprint_form_is_lowercase_hex_without_colons() {
-    let fp = fingerprint_sha256_hex(b"fake-der-bytes");
-    assert_eq!(fp.len(), 64);
-    assert!(is_valid_fingerprint(&fp));
-    assert!(!fp.contains(':'));
-    assert_eq!(fp, fp.to_lowercase());
-}
-
-#[test]
-fn sha256_matches_the_known_empty_vector() {
-    // Locks the hash function itself, not just the formatting.
-    assert_eq!(
-        fingerprint_sha256_hex(b""),
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    );
+fn no_printed_fingerprint_is_no_change() {
+    let stderr = ["ERRCONNECT_TLS_CONNECT_FAILED".to_string()];
+    assert_eq!(changed_fingerprint(FP_A, &stderr), None);
+    assert_eq!(changed_fingerprint(FP_A, &[]), None);
 }
 
 #[test]

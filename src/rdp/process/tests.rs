@@ -15,10 +15,7 @@ fn full_spec() -> RdpSpec {
         fonts: true,
         printer: true,
         compression: true,
-        cert_arg: Some(format!(
-            "{}4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b",
-            crate::rdp::cert::CERT_ARG_PREFIX
-        )),
+        pin: Some("4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b".to_string()),
     }
 }
 
@@ -57,7 +54,7 @@ fn unset_optionals_disappear_and_off_toggles_spell_out() {
     spec.fonts = false;
     spec.printer = false;
     spec.compression = false;
-    spec.cert_arg = None;
+    spec.pin = None;
     let args = build_args(&spec, None);
     assert_eq!(
         args,
@@ -102,8 +99,8 @@ fn an_ipv6_host_goes_in_brackets() {
 fn legacy_rdp_security_is_always_refused() {
     // Without it a peer can skip TLS — and the pin — entirely.
     let mut spec = full_spec();
-    for cert in [None, spec.cert_arg.clone()] {
-        spec.cert_arg = cert;
+    for pin in [None, spec.pin.clone()] {
+        spec.pin = pin;
         for xid in [None, Some(1)] {
             let args = build_args(&spec, xid);
             assert_eq!(args.iter().filter(|a| *a == SEC_RDP_OFF).count(), 1);
@@ -135,27 +132,20 @@ fn parent_window_present_iff_embedded() {
 #[test]
 fn cert_ignore_never_appears() {
     // Mutation check: if anyone swaps the fingerprint token for
-    // /cert:ignore (or appends it), this goes red. The builder is the
-    // last gate — only fingerprint-prefixed tokens pass; a hostile
-    // cert_arg is dropped, never forwarded.
-    for cert in [
-        None,
-        Some("/cert:fingerprint:sha256:abcd".to_string()),
-        Some("/cert:ignore".to_string()),
-    ] {
+    // /cert:ignore (or appends it), this goes red. The builder writes the
+    // `/cert:fingerprint:` part itself and passes no other `/cert:` option.
+    for pin in [None, Some("abcd".to_string()), Some("ignore".to_string())] {
         let mut spec = full_spec();
-        spec.cert_arg = cert;
+        spec.pin = pin.clone();
         let args = build_args(&spec, Some(1));
         assert!(
             args.iter().all(|a| a != "/cert:ignore"),
             "argv must never carry /cert:ignore: {args:?}"
         );
+        let certs: Vec<&String> = args.iter().filter(|a| a.starts_with("/cert")).collect();
+        let expected = pin.map(|pin| format!("{CERT_ARG_PREFIX}{pin}"));
+        assert_eq!(certs, expected.iter().collect::<Vec<_>>());
     }
-    // The hostile token is dropped entirely, not smuggled elsewhere.
-    let mut spec = full_spec();
-    spec.cert_arg = Some("/cert:ignore".to_string());
-    let args = build_args(&spec, Some(1));
-    assert!(args.iter().all(|a| !a.contains("ignore")));
 }
 
 #[test]
@@ -311,6 +301,43 @@ fn make_executable(path: &std::path::Path) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// What a shell script's interpreter adds to the environment it was given.
+const INTERPRETER_ADDED: [&str; 3] = ["PWD", "SHLVL", "_"];
+
+#[test]
+fn the_version_probe_gets_the_environment_a_session_gets() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = fake_binary(&dir, "env");
+    // Just written: another test's fork can still hold it open.
+    let mut seen = version_output(&bin);
+    for _ in 0..SPAWN_RETRIES {
+        match &seen {
+            Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(SPAWN_RETRY_DELAY);
+                seen = version_output(&bin);
+            }
+            _ => break,
+        }
+    }
+    let seen = seen.expect("the probe ran");
+    // Names only in the messages: the values are whoever runs the tests'.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    for line in seen.lines() {
+        let key = line.split('=').next().unwrap_or("");
+        assert!(
+            ALLOWED_ENV.contains(&key) || INTERPRETER_ADDED.contains(&key),
+            "unexpected env key in the probe: {key}"
+        );
+    }
+    for (key, value) in minimal_env() {
+        let entry = format!("{key}={value}");
+        assert!(
+            seen.lines().any(|line| line == entry),
+            "{key} did not reach it"
+        );
+    }
+}
+
 /// Write an executable sh script; returns its path.
 fn fake_binary(dir: &tempfile::TempDir, body: &str) -> String {
     let path = dir.path().join("fake-xfreerdp");
@@ -333,7 +360,7 @@ fn test_spec() -> RdpSpec {
         fonts: true,
         printer: false,
         compression: true,
-        cert_arg: None,
+        pin: None,
     }
 }
 
@@ -485,7 +512,6 @@ async fn child_sees_minimal_env_and_never_the_password() {
     // The fake binary is a shebang script, so its interpreter adds
     // PWD/SHLVL/_ itself — those are not leaks. Everything else the
     // child sees must come from the allowlist.
-    const INTERPRETER_ADDED: [&str; 3] = ["PWD", "SHLVL", "_"];
     assert!(!dumped.contains(secret), "password leaked into env");
     for (key, _) in std::env::vars() {
         if ALLOWED_ENV.contains(&key.as_str()) || INTERPRETER_ADDED.contains(&key.as_str()) {

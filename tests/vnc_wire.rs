@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Receiver;
 use vnc_mock::{ClientMsg, Failure, MockConfig, MockServer, Update};
 use wayterm::vnc::{
-    ClientKeyEvent, ClientMouseEvent, VncEngine, VncError, VncInput, VncPixels, VncSession,
+    ClientKeyEvent, ClientMouseEvent, VncEnd, VncEngine, VncError, VncInput, VncPixels, VncSession,
     VncUiEvent, X11Event,
 };
 use zeroize::Zeroizing;
@@ -583,7 +583,7 @@ async fn data_over_the_library_limits_ends_the_session_naming_them() {
         server.send(bytes);
         let ended = wait_event(&mut engine.events, |e| matches!(e, VncUiEvent::Ended(_))).await;
         assert!(
-            matches!(&ended, VncUiEvent::Ended(reason) if reason.contains(limit)),
+            matches!(&ended, VncUiEvent::Ended(VncEnd::Failed(reason)) if reason.contains(limit)),
             "{ended:?}"
         );
         engine.shutdown().await;
@@ -603,8 +603,8 @@ async fn garbage_after_the_handshake_ends_the_session_promptly() {
     server.send(vec![0xFF, 0xEE, 0xDD, 0xCC]);
     let ended = wait_event(&mut engine.events, |e| matches!(e, VncUiEvent::Ended(_))).await;
     assert!(started.elapsed() < PROMPT, "took {:?}", started.elapsed());
-    let VncUiEvent::Ended(reason) = ended else {
-        unreachable!()
+    let VncUiEvent::Ended(VncEnd::Failed(reason)) = ended else {
+        panic!("the session did not end in a failure")
     };
     assert!(!reason.is_empty());
     // Ended is the last event.
@@ -622,7 +622,10 @@ async fn server_dropping_the_connection_ends_the_session_promptly() {
     server.close();
     let ended = wait_event(&mut engine.events, |e| matches!(e, VncUiEvent::Ended(_))).await;
     assert!(started.elapsed() < PROMPT, "took {:?}", started.elapsed());
-    assert_eq!(ended, VncUiEvent::Ended("server closed".into()));
+    assert_eq!(
+        ended,
+        VncUiEvent::Ended(VncEnd::Failed("server closed".into()))
+    );
 }
 
 /// Queue pointer motion every millisecond, so the engine's next write meets
@@ -649,8 +652,8 @@ async fn reason_under_input(ending: impl Fn(&MockServer)) -> String {
     ending(&server);
     let ended = wait_event(&mut engine.events, |e| matches!(e, VncUiEvent::Ended(_))).await;
     typing.abort();
-    let VncUiEvent::Ended(reason) = ended else {
-        unreachable!()
+    let VncUiEvent::Ended(VncEnd::Failed(reason)) = ended else {
+        panic!("the session did not end in a failure")
     };
     reason
 }
@@ -704,6 +707,17 @@ async fn a_rect_outside_the_desktop_ends_the_session_without_touching_pixels() {
 }
 
 #[tokio::test]
+async fn shutdown_returns_with_a_full_event_queue_nobody_reads() {
+    let (server, engine) = engine(MockConfig::default(), None).await;
+    // Bells: more of them than the queue holds.
+    server.send(vec![2; 1000]);
+    wait_until("a full event queue", || engine.events.capacity() == 0).await;
+    tokio::time::timeout(TIMEOUT, engine.shutdown())
+        .await
+        .expect("shutdown waited for room that nothing will make");
+}
+
+#[tokio::test]
 async fn cancel_closes_the_session_and_ends_with_cancelled() {
     let (_server, mut engine) = engine(MockConfig::default(), None).await;
     wait_event(&mut engine.events, |e| {
@@ -712,9 +726,6 @@ async fn cancel_closes_the_session_and_ends_with_cancelled() {
     .await;
     engine.cancel();
     let ended = wait_event(&mut engine.events, |e| matches!(e, VncUiEvent::Ended(_))).await;
-    assert_eq!(
-        ended,
-        VncUiEvent::Ended(wayterm::vnc::client::CANCELLED.into())
-    );
+    assert_eq!(ended, VncUiEvent::Ended(VncEnd::Cancelled));
     engine.shutdown().await;
 }

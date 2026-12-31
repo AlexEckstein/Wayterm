@@ -47,7 +47,7 @@ async fn connects_gets_a_frame_takes_input_and_closes() {
         let left = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(left, engine.events.recv()).await {
             Ok(Some(VncUiEvent::Dirtied)) => dirtied = true,
-            Ok(Some(VncUiEvent::Ended(reason))) => panic!("session ended early: {reason}"),
+            Ok(Some(VncUiEvent::Ended(reason))) => panic!("session ended early: {reason:?}"),
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => panic!("no framebuffer update within 5 s"),
         }

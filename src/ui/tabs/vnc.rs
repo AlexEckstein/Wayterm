@@ -51,7 +51,8 @@ use crate::ui::tabs::{
 };
 use crate::ui::widgets::set_data;
 use crate::vnc::{
-    ClientKeyEvent, ClientMouseEvent, VncEngine, VncPixels, VncSession, VncUiEvent, X11Event,
+    ClientKeyEvent, ClientMouseEvent, VncEnd, VncEngine, VncPixels, VncSession, VncUiEvent,
+    X11Event,
 };
 
 /// The RFB default (display :0).
@@ -166,10 +167,8 @@ pub fn effective_options(session: &SessionConfig) -> (bool, bool) {
 /// clean disconnect; any other end is an error.
 pub fn state_for(event: &VncUiEvent) -> Option<TransportState> {
     match event {
-        VncUiEvent::Ended(reason) if reason == crate::vnc::client::CANCELLED => {
-            Some(TransportState::Disconnected)
-        }
-        VncUiEvent::Ended(reason) => Some(TransportState::Error(reason.clone())),
+        VncUiEvent::Ended(VncEnd::Cancelled) => Some(TransportState::Disconnected),
+        VncUiEvent::Ended(VncEnd::Failed(reason)) => Some(TransportState::Error(reason.clone())),
         _ => None,
     }
 }
@@ -627,10 +626,12 @@ fn attach(
                         display.clipboard().set_text(text);
                     }
                 }
-                VncUiEvent::Ended(reason) => {
-                    match state_for(&event) {
-                        Some(TransportState::Disconnected) => show_disconnected(&page, &host, port),
-                        _ => show_failure(&notebook, &page, &session, reason, &host, port),
+                VncUiEvent::Ended(end) => {
+                    match end {
+                        VncEnd::Cancelled => show_disconnected(&page, &host, port),
+                        VncEnd::Failed(reason) => {
+                            show_failure(&notebook, &page, &session, reason, &host, port)
+                        }
                     }
                     return;
                 }

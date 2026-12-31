@@ -6,15 +6,14 @@
 //! embedding (reparenting xfreerdp into a container widget) lives in
 //! `ui::tabs::rdp`; everything here is tokio-side and `Send`.
 //!
-//! - [`cert`]: TOFU trust resolver over the `rdp_trust` store table.
+//! - [`cert`]: certificate pins and fingerprints, for the TOFU trust kept in
+//!   the `rdp_trust` store table.
 //! - [`process`]: argv builder, binary probe, and the child wrapper.
 
 pub mod cert;
 pub mod process;
 
-pub use cert::{
-    CERT_ARG_PREFIX, CertDecision, cert_arg, decide, fingerprint_sha256_hex, is_valid_fingerprint,
-};
+pub use cert::{CERT_ARG_PREFIX, changed_fingerprint, is_valid_fingerprint};
 pub use process::{
     BINARY_NAMES, CONNECT_ERROR_MARKER, CONNECTED_DELAY, ErrorRing, MIN_FREERDP_MAJOR,
     RING_CAPACITY, RdpProcess, RdpProcessEvent, RdpSpec, TERMINATE_GRACE, build_args, exit_event,
