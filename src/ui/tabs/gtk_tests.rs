@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gtk4::glib;
@@ -519,11 +520,7 @@ fn connected_ssh_page() -> ConnectedPage {
 impl ConnectedPage {
     /// Send `event` down the page's state channel and let it land.
     fn receive(&self, event: TransportEvent) {
-        let session = state(&self.page)
-            .session
-            .get()
-            .cloned()
-            .expect("a session tab");
+        let session = state(&self.page).session().expect("a session tab");
         let events = page_events(&self.notebook, &self.page, &session, "box".into(), 22);
         events.send(event).unwrap();
         settle();
@@ -724,8 +721,9 @@ pub(in crate::ui) fn a_user_connect_ends_the_reconnect_run() {
     resilience::teardown_tab(tab_id);
 }
 
-/// A server on loopback that turns every sign-in down.
-async fn refusing_server() -> u16 {
+/// A server on loopback that turns every sign-in down, counting the
+/// connections it takes.
+async fn refusing_server() -> (u16, Arc<AtomicUsize>) {
     struct Refusing;
     impl russh::server::Handler for Refusing {
         type Error = russh::Error;
@@ -744,8 +742,11 @@ async fn refusing_server() -> u16 {
         .await
         .expect("a loopback port");
     let port = listener.local_addr().expect("its address").port();
+    let dials = Arc::new(AtomicUsize::new(0));
+    let taken = dials.clone();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            taken.fetch_add(1, Ordering::SeqCst);
             let config = config.clone();
             tokio::spawn(async move {
                 if let Ok(session) = russh::server::run_stream(config, stream, Refusing).await {
@@ -754,7 +755,7 @@ async fn refusing_server() -> u16 {
             });
         }
     });
-    port
+    (port, dials)
 }
 
 /// A redial the server turns down reaches its reconnect run as a refused
@@ -775,7 +776,7 @@ pub(in crate::ui) fn a_refused_redial_reaches_its_run_as_a_refusal() {
         name: "db".into(),
         session_type: SessionType::SSH,
         host: Some("127.0.0.1".into()),
-        port: Some(runtime.block_on(refusing_server())),
+        port: Some(runtime.block_on(refusing_server()).0),
         username: Some("ops".into()),
         auth_method: Some(AuthMethod::None),
         host_key_policy: Some(HostKeyPolicy::Off),
@@ -807,6 +808,288 @@ pub(in crate::ui) fn a_refused_redial_reaches_its_run_as_a_refusal() {
         "the run was told {verdict:?}"
     );
     window.destroy();
+}
+
+/// `config` saved in `store`, as read back.
+fn stored(store: &SessionStore, config: SessionConfig) -> SessionConfig {
+    let id = store.insert_session(&config).expect("insert");
+    store.get_session(id).expect("the row")
+}
+
+/// Run the main loop until `done`, or fail with `what`.
+fn run_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn page_state(page: &gtk4::Widget) -> Option<TransportState> {
+    SessionTab::page_status(page).map(|status| status.state)
+}
+
+fn wait_failed(page: &gtk4::Widget) {
+    run_until("the connect never failed", || {
+        matches!(page_state(page), Some(TransportState::Error(_)))
+    });
+}
+
+/// The user name the tab of `page` goes by.
+fn user_of(page: &gtk4::Widget) -> Option<String> {
+    SessionTab::status_session(page)?.user
+}
+
+fn press(page: &gtk4::Widget, label: &str) {
+    button(page, label)
+        .unwrap_or_else(|| panic!("no {label} button"))
+        .emit_clicked();
+}
+
+/// Retry dials the session as it is saved now, and the tab goes by that
+/// copy from then on, also once the row is gone.
+pub(in crate::ui) fn retry_dials_the_session_as_saved_now() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    let notebook = gtk4::Notebook::new();
+    let window = gtk4::ApplicationWindow::builder().build();
+    window.set_child(Some(&notebook));
+    set_data(
+        &window,
+        SUPERVISOR_KEY,
+        Arc::new(ConnectionSupervisor::<SshConnection>::new()),
+    );
+    let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+    // Nothing listens on a port that was just let go.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a loopback port")
+        .port();
+    let mut session = stored(
+        &store,
+        SessionConfig {
+            name: "db".into(),
+            host: Some("127.0.0.1".into()),
+            port: Some(closed),
+            username: Some("ops".into()),
+            auth_method: Some(AuthMethod::None),
+            host_key_policy: Some(HostKeyPolicy::Off),
+            ..Default::default()
+        },
+    );
+    let page = SessionTab::open(&notebook, &session, &store);
+    wait_failed(&page);
+
+    let (port, dials) = runtime.block_on(refusing_server());
+    session.port = Some(port);
+    session.username = Some("admin".into());
+    store.update_session(&session).expect("the edit");
+    press(&page, "Retry");
+    wait_failed(&page);
+    assert_eq!(dials.load(Ordering::SeqCst), 1, "dials of the new port");
+    assert_eq!(SessionTab::page_status(&page).unwrap().port, port);
+    assert_eq!(user_of(&page).as_deref(), Some("admin"));
+
+    store.delete_session(session.id).expect("delete");
+    press(&page, "Retry");
+    wait_failed(&page);
+    assert_eq!(dials.load(Ordering::SeqCst), 2, "the copy the tab has");
+    assert_eq!(user_of(&page).as_deref(), Some("admin"));
+
+    close_tab(&notebook, &page);
+    window.destroy();
+}
+
+/// A new connect reads the row again, but tmux stays with one tab of the
+/// session: a tab opened without it stays without, and one that finds it
+/// switched on takes it only while no other tab runs it.
+pub(in crate::ui) fn a_reconnect_leaves_tmux_to_one_tab() {
+    let notebook = gtk4::Notebook::new();
+    let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+    store.set_setting(TMUX_NOTICE_SETTING, "0").expect("save");
+    let uses_tmux = |page: &gtk4::Widget| state(page).session().unwrap().tmux_enabled;
+    // No host, so nothing is dialled and every tab offers Retry.
+    let mut session = stored(
+        &store,
+        SessionConfig {
+            name: "box".into(),
+            tmux_enabled: true,
+            ..Default::default()
+        },
+    );
+    let holder = SessionTab::open(&notebook, &session, &store);
+    let plain = SessionTab::open(&notebook, &session, &store);
+
+    session.username = Some("ops".into());
+    store.update_session(&session).expect("the edit");
+    press(&plain, "Retry");
+    assert_eq!(user_of(&plain).as_deref(), Some("ops"), "the edit");
+    assert!(!uses_tmux(&plain), "the other tab holds tmux");
+    press(&holder, "Retry");
+    assert!(uses_tmux(&holder));
+    close_tab(&notebook, &holder);
+    press(&plain, "Retry");
+    assert!(!uses_tmux(&plain), "a tab opened without tmux stays so");
+    close_tab(&notebook, &plain);
+
+    session.tmux_enabled = false;
+    store.update_session(&session).expect("the edit");
+    let first = SessionTab::open(&notebook, &session, &store);
+    let second = SessionTab::open(&notebook, &session, &store);
+    session.tmux_enabled = true;
+    store.update_session(&session).expect("the edit");
+    press(&first, "Retry");
+    assert!(uses_tmux(&first), "switched on since the tab opened");
+    press(&second, "Retry");
+    assert!(!uses_tmux(&second), "the first tab holds tmux now");
+    close_tab(&notebook, &first);
+    close_tab(&notebook, &second);
+}
+
+/// A tab is built for its session's type: after a change of type it does
+/// not connect, says to open the session again, and ends a reconnect run.
+pub(in crate::ui) fn a_changed_session_type_is_not_connected() {
+    let notebook = gtk4::Notebook::new();
+    let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+    // No host, so nothing is dialled.
+    let mut session = stored(&store, SessionConfig::default());
+    let opened_as = Rc::new(session.clone());
+    let page = SessionTab::open(&notebook, &session, &store);
+
+    session.session_type = SessionType::VNC;
+    store.update_session(&session).expect("the edit");
+    press(&page, "Retry");
+    let shown = texts(&page);
+    assert!(shown.contains("Open the session again"), "{shown}");
+
+    // As the run's redial does.
+    let (reply, mut verdict) = oneshot::channel();
+    let next = current_gen(&page).wrapping_add(1);
+    state(&page).redial.replace(Some((next, reply)));
+    start_connect(&notebook, &page, &opened_as);
+    let verdict = verdict.try_recv();
+    assert!(
+        matches!(verdict, Ok(Err(TransportError::Cancelled))),
+        "the run was told {verdict:?}"
+    );
+    close_tab(&notebook, &page);
+}
+
+/// A tab of a saved local shell, connected, in a window of its own.
+struct ShellTab {
+    window: gtk4::Window,
+    notebook: gtk4::Notebook,
+    store: Rc<SessionStore>,
+    /// The row as the tab was opened.
+    session: SessionConfig,
+    page: gtk4::Widget,
+    /// Holds [`other_shell`](Self::other_shell).
+    _scripts: tempfile::TempDir,
+    /// A second shell to point the row at.
+    other_shell: String,
+}
+
+impl ShellTab {
+    fn open() -> Self {
+        let notebook = gtk4::Notebook::new();
+        let window = gtk4::Window::new();
+        window.set_child(Some(&notebook));
+        window.present();
+        let scripts = tempfile::tempdir().expect("temp dir");
+        let script = scripts.path().join("other-shell");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").expect("write the shell");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+        let session = stored(
+            &store,
+            SessionConfig {
+                name: "local".into(),
+                session_type: SessionType::LocalShell,
+                local_shell: Some("/bin/sh".into()),
+                ..Default::default()
+            },
+        );
+        let page = SessionTab::open(&notebook, &session, &store);
+        wait_connected(&page);
+        Self {
+            window,
+            notebook,
+            store,
+            session,
+            page,
+            other_shell: script.to_string_lossy().into_owned(),
+            _scripts: scripts,
+        }
+    }
+
+    /// Point the row at the other shell, then drop the connection.
+    fn edit_and_drop(&self) {
+        let edited = SessionConfig {
+            name: "renamed".into(),
+            local_shell: Some(self.other_shell.clone()),
+            ..self.session.clone()
+        };
+        self.store.update_session(&edited).expect("the edit");
+        let opened_as = Rc::new(self.session.clone());
+        page_events(&self.notebook, &self.page, &opened_as, "/bin/sh".into(), 0)
+            .send(TransportEvent::ConnectionLost)
+            .expect("the tab's drain");
+    }
+
+    fn close(self) {
+        close_tab(&self.notebook, &self.page);
+        self.window.destroy();
+    }
+}
+
+/// A reconnect run connects the session as it is saved now, and the status
+/// bar names what it connected to. The tab keeps its label.
+pub(in crate::ui) fn a_reconnect_run_connects_the_session_as_saved_now() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    resilience::install_settings(true, true);
+    let tab = ShellTab::open();
+    let label = || texts(&tab.notebook.tab_label(&tab.page).expect("a label"));
+    let labelled = label();
+
+    tab.edit_and_drop();
+    run_until("the drop never landed", || {
+        page_state(&tab.page) != Some(TransportState::Connected)
+    });
+    wait_connected(&tab.page);
+    let status = SessionTab::page_status(&tab.page).unwrap();
+    assert_eq!(status.host, tab.other_shell);
+    assert_eq!(
+        SessionTab::status_session(&tab.page).unwrap().name,
+        "renamed"
+    );
+    assert_eq!(label(), labelled);
+    tab.close();
+}
+
+/// The reconnect question names where an attempt goes: the session as it
+/// is saved when the question is asked.
+pub(in crate::ui) fn the_reconnect_question_names_the_saved_session() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _entered = runtime.enter();
+    resilience::install_settings(true, false);
+    let tab = ShellTab::open();
+
+    tab.edit_and_drop();
+    run_until("nothing was asked about the dropped connection", || {
+        dialog_asking("Reconnect to").is_some()
+    });
+    let dialog = dialog_asking("Reconnect to").expect("just found");
+    let asked = texts(dialog.upcast_ref());
+    button(dialog.upcast_ref(), "No")
+        .expect("a No button")
+        .emit_clicked();
+    settle();
+    let question = format!("Reconnect to {}? (attempt 1)", tab.other_shell);
+    assert!(asked.contains(&question), "{asked}");
+    tab.close();
+    resilience::install_settings(true, true);
 }
 
 /// Cancel, a new attempt and closing the tab each cancel the attempt in

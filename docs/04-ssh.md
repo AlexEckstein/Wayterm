@@ -739,9 +739,12 @@ Two tabs attaching to one tmux name would mirror each other, so only one
 tab of a session uses tmux at a time: a tab opened while another of the
 session uses it connects with a plain shell, and a notice says so ("tmux
 disabled for this tab") unless the user ticked its "Do not show me again"
-(`duplicate_tmux_notice`). A tab keeps what it was opened with, reconnects
-included. Once the tab using tmux is closed, the next tab opened uses it
-again. Restored tabs follow the same rule without the notice.
+(`duplicate_tmux_notice`). A Retry or reconnect reads the session again
+(doc 03 §Connect flow), but a tab opened that way stays without tmux,
+whatever the session says by then, and a tab that finds tmux switched on
+takes it only while no other tab of the session uses it. Once the tab using
+tmux is closed, the next tab opened uses it again. Restored tabs follow the
+same rule without the notice.
 
 Disconnecting or closing a tab never kills the tmux session: persistence
 is the point, so it is left for the user to end. tmux scrollback persists
