@@ -96,8 +96,9 @@ address in brackets), `/u:<username>`, `/d:<domain>` (if set), `/w:` and
 `/h:` (1024×768 where unset or 0), `/bpp:` (if set; 16, 24 or 32),
 `/from-stdin:force` and `/sec:rdp:off` (always), the feature toggles,
 `/parent-window:<xid>` (when embedded), and the certificate token
-(`/cert:fingerprint:sha256:<hex>`, when resolved). `/cert:ignore` and
-`/p:` are never emitted; a test pins both.
+(`/cert:fingerprint:sha256:<hex>`, when resolved; a pin that is not a
+fingerprint goes out as the all-zero one, which no certificate matches).
+`/cert:ignore` and `/p:` are never emitted; a test pins both.
 
 - **Toggles** come from `rdp_options` (default: clipboard, fonts and
   printer on, audio off) and `rdp_compression` (default on). Clipboard,

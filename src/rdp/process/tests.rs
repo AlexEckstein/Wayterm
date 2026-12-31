@@ -15,7 +15,7 @@ fn full_spec() -> RdpSpec {
         fonts: true,
         printer: true,
         compression: true,
-        pin: Some("4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b".to_string()),
+        pin: Some("4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c".to_string()),
     }
 }
 
@@ -39,7 +39,7 @@ fn argv_matches_the_contract() {
             "/audio",
             "+compression",
             "/parent-window:44040199",
-            "/cert:fingerprint:sha256:4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b",
+            "/cert:fingerprint:sha256:4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c",
         ]
     );
 }
@@ -143,8 +143,28 @@ fn cert_ignore_never_appears() {
             "argv must never carry /cert:ignore: {args:?}"
         );
         let certs: Vec<&String> = args.iter().filter(|a| a.starts_with("/cert")).collect();
-        let expected = pin.map(|pin| format!("{CERT_ARG_PREFIX}{pin}"));
+        let expected = pin.map(|_| format!("{CERT_ARG_PREFIX}{PROBE_FINGERPRINT}"));
         assert_eq!(certs, expected.iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_pin_that_is_no_fingerprint_goes_out_as_the_probes() {
+    let fingerprint = "a".repeat(64);
+    let probe = format!("{CERT_ARG_PREFIX}{PROBE_FINGERPRINT}");
+    for damaged in [
+        format!("{fingerprint},more"),
+        ["aa"; 32].join(":"),
+        String::new(),
+        fingerprint[1..].to_string(),
+    ] {
+        let spec = RdpSpec {
+            pin: Some(damaged.clone()),
+            ..full_spec()
+        };
+        let args = build_args(&spec, Some(1));
+        let certs: Vec<&String> = args.iter().filter(|a| a.starts_with("/cert")).collect();
+        assert_eq!(certs, [&probe], "{damaged:?}");
     }
 }
 

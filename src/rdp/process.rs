@@ -32,7 +32,7 @@ use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::rdp::cert::CERT_ARG_PREFIX;
+use crate::rdp::cert::{CERT_ARG_PREFIX, PROBE_FINGERPRINT, is_valid_fingerprint};
 use crate::store::model::RDP_COLOR_DEPTHS;
 
 /// How long the child must stay alive (with no `ERRCONNECT_*` on stderr)
@@ -126,10 +126,16 @@ pub fn build_args(spec: &RdpSpec, parent_xid: Option<u32>) -> Vec<String> {
     if let Some(xid) = parent_xid {
         args.push(format!("/parent-window:{xid}"));
     }
-    // The one certificate option ever passed, and only as a fingerprint:
-    // the trust model forbids `/cert:ignore`.
+    // The one certificate option ever passed, and only with a fingerprint:
+    // the trust model forbids `/cert:ignore`. A pin that is not one goes out
+    // as the probe's, which no certificate matches.
     if let Some(pin) = &spec.pin {
-        args.push(format!("{CERT_ARG_PREFIX}{pin}"));
+        let fingerprint = if is_valid_fingerprint(pin) {
+            pin
+        } else {
+            PROBE_FINGERPRINT
+        };
+        args.push(format!("{CERT_ARG_PREFIX}{fingerprint}"));
     }
     args
 }
