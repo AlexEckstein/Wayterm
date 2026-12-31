@@ -187,11 +187,12 @@ Highlights:
 
 Display-free: the recorder's pause arithmetic and report filtering, the
 notation (an exhaustive roundtrip over all byte pairs), the tap's ordering
-and arming, playback order, stop and a dropped terminal (`FakeBackend`),
-the editor's `Draft` operations and validation, and the store's CRUD.
-Under xvfb: the editor's rows and validation, the panel's
-list and toolbar, and a record-then-play roundtrip through a real VTE
-terminal, including a non-UTF-8 byte.
+and arming, playback order, stop, a dropped terminal and a connection that
+ends (`FakeBackend`), the editor's `Draft` operations and validation, and
+the store's CRUD. Under xvfb: the editor's rows and validation, the panel's
+list and toolbar, a playback that goes on while its tab is out of view and
+ends with that tab's connection, and a record-then-play roundtrip through a
+real VTE terminal, including a non-UTF-8 byte.
 
 ## Widget tests
 
