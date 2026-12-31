@@ -8,8 +8,7 @@ use wayterm::ui::tabs::vnc::{
     Placement, apply_button, blit_rows, button_bit, effective_options, placement, state_for,
     to_framebuffer, wheel_bit, wheel_notches,
 };
-use wayterm::vnc::VncUiEvent;
-use wayterm::vnc::client::CANCELLED;
+use wayterm::vnc::{VncEnd, VncUiEvent};
 
 #[test]
 fn scaled_placement_fits_and_centers() {
@@ -124,11 +123,11 @@ fn options_default_to_scaled_and_interactive() {
 #[test]
 fn engine_events_map_to_page_state() {
     assert_eq!(
-        state_for(&VncUiEvent::Ended(CANCELLED.into())),
+        state_for(&VncUiEvent::Ended(VncEnd::Cancelled)),
         Some(TransportState::Disconnected)
     );
     assert_eq!(
-        state_for(&VncUiEvent::Ended("server closed".into())),
+        state_for(&VncUiEvent::Ended(VncEnd::Failed("server closed".into()))),
         Some(TransportState::Error("server closed".into()))
     );
     for quiet in [

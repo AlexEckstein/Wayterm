@@ -94,11 +94,6 @@ const REASON_WAIT: Duration = Duration::from_secs(1);
 const INPUT_CAPACITY: usize = 256;
 const UI_CAPACITY: usize = 256;
 
-/// The [`VncUiEvent::Ended`] reason of an engine stopped by
-/// [`VncEngine::cancel`]: the clean end, which the tab shows as a
-/// disconnect rather than an error.
-pub const CANCELLED: &str = "cancelled";
-
 /// Encodings requested from the server, in preference order. Raw is always
 /// present (RFC 6143 §7.5.2).
 pub const DEFAULT_ENCODINGS: [VncEncoding; 6] = [
@@ -224,6 +219,16 @@ fn map_connect_error(error: ::vnc::VncError, auth_attempted: bool) -> VncError {
     }
 }
 
+/// How an engine stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VncEnd {
+    /// By [`VncEngine::cancel`]: the clean end, which the tab shows as a
+    /// disconnect rather than an error.
+    Cancelled,
+    /// Anything else: the error text, or "server closed".
+    Failed(String),
+}
+
 /// What the engine tells the UI. Everything but `Dirtied` is delivered
 /// reliably; `Dirtied` is dropped when the channel is full, since one
 /// pending is enough.
@@ -237,9 +242,8 @@ pub enum VncUiEvent {
     /// Server clipboard text as the crate decodes it: UTF-8, with U+FFFD for
     /// what is not, though RFC 6143 §7.6.4 says Latin-1.
     Clipboard(String),
-    /// The engine stopped: error text, "server closed" or [`CANCELLED`].
-    /// Always the last event.
-    Ended(String),
+    /// The engine stopped. Always the last event.
+    Ended(VncEnd),
 }
 
 /// Cloneable, non-blocking sender for client input, so the GTK main thread
@@ -429,28 +433,30 @@ async fn run(
     ui_tx: mpsc::Sender<VncUiEvent>,
     cancel: CancellationToken,
 ) {
-    let reason = drive(&client, &pixels, &mut input, &ui_tx, &cancel).await;
+    let end = drive(&client, &pixels, &mut input, &ui_tx, &cancel).await;
     let _ = client.close().await;
-    let _ = ui_tx.send(VncUiEvent::Ended(reason)).await;
+    let _ = ui_tx.send(VncUiEvent::Ended(end)).await;
 }
 
-/// Runs until the session ends; returns the reason.
+/// Runs until the session ends; returns how it did.
 async fn drive(
     client: &VncClient,
     pixels: &Mutex<VncPixels>,
     input: &mut InputQueue,
     ui_tx: &mpsc::Sender<VncUiEvent>,
     cancel: &CancellationToken,
-) -> String {
+) -> VncEnd {
     let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let poll = tokio::time::sleep(POLL_IDLE);
     tokio::pin!(poll);
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => return CANCELLED.into(),
+            _ = cancel.cancelled() => return VncEnd::Cancelled,
             event = input.recv() => {
-                let Some(event) = event else { return "input closed".into() };
+                let Some(event) = event else {
+                    return VncEnd::Failed("input closed".into());
+                };
                 if let Err(e) = client.input(event).await {
                     return end_reason(client, pixels, ui_tx, cancel, e).await;
                 }
@@ -466,14 +472,14 @@ async fn drive(
                         let wait = if got_events { POLL_BUSY } else { POLL_IDLE };
                         poll.as_mut().reset(tokio::time::Instant::now() + wait);
                     }
-                    Err(reason) => return reason,
+                    Err(reason) => return VncEnd::Failed(reason),
                 }
             }
         }
     }
 }
 
-/// The reason for a session whose write to the crate failed. The crate stops
+/// The end of a session whose write to the crate failed. The crate stops
 /// taking input before its decoder has queued what went wrong, so what it
 /// still sends is handled until it names the reason or closes the channel.
 async fn end_reason(
@@ -482,7 +488,7 @@ async fn end_reason(
     ui_tx: &mpsc::Sender<VncUiEvent>,
     cancel: &CancellationToken,
     error: ::vnc::VncError,
-) -> String {
+) -> VncEnd {
     let queued = async {
         loop {
             if let Err(reason) = drain(client, pixels, ui_tx, cancel).await {
@@ -493,9 +499,9 @@ async fn end_reason(
     };
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => CANCELLED.into(),
+        _ = cancel.cancelled() => VncEnd::Cancelled,
         reason = tokio::time::timeout(REASON_WAIT, queued) => {
-            reason.unwrap_or_else(|_| input_error(error))
+            VncEnd::Failed(reason.unwrap_or_else(|_| input_error(error)))
         }
     }
 }
