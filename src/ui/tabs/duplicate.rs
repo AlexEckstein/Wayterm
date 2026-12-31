@@ -18,8 +18,8 @@ pub const TMUX_NOTICE_SETTING: &str = "duplicate_tmux_notice";
 pub const TMUX_NOTICE_DETAIL: &str = "Multiple tabs of the same session bookmark cannot use \
      tmux. This tab connects without tmux; the tab already using it keeps it.";
 
-/// The config a new tab of `session` connects with: `session` itself, or,
-/// when `tmux_held` by an open tab of it, a copy without tmux. `true` when
+/// The config a tab of `session` connects with: `session` itself, or, when
+/// `tmux_held` by another open tab of it, a copy without tmux. `true` when
 /// tmux was dropped.
 pub fn tab_config(session: &SessionConfig, tmux_held: bool) -> (SessionConfig, bool) {
     let mut config = session.clone();
@@ -141,7 +141,7 @@ pub(in crate::ui) mod gtk_tests {
             ..Default::default()
         };
         let open = || SessionTab::open(&notebook, &session, &store);
-        let uses_tmux = |page: &gtk4::Widget| state(page).session.get().unwrap().tmux_enabled;
+        let uses_tmux = |page: &gtk4::Widget| state(page).session().unwrap().tmux_enabled;
 
         let holder = open();
         let plain = open();

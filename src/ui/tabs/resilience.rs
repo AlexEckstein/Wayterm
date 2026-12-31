@@ -350,8 +350,14 @@ pub fn request_close(
 
 /// A prompt-mode responder showing an async dialog over `parent` on the GTK
 /// thread and answering through a oneshot, so the driver never blocks on
-/// GTK. `host` says which tab is asking: several can drop at once.
-pub fn reconnect_prompt(host: String, parent: Option<&gtk4::Window>) -> ConfirmFn {
+/// GTK. `host` says which tab is asking: several can drop at once. It is
+/// called on the GTK thread for each question, so it names where that
+/// attempt would go.
+pub fn reconnect_prompt(
+    host: impl Fn() -> String + Send + Sync + 'static,
+    parent: Option<&gtk4::Window>,
+) -> ConfirmFn {
+    let host = Arc::new(host);
     // Shared, never cloned off the main thread: cloning a weak ref upgrades
     // it.
     let parent = parent.map(|window| Arc::new(glib::SendWeakRef::from(window.downgrade())));
@@ -362,12 +368,14 @@ pub fn reconnect_prompt(host: String, parent: Option<&gtk4::Window>) -> ConfirmF
             let parent = parent.and_then(|parent| parent.upgrade());
             let dialog = gtk4::AlertDialog::builder()
                 .message("Connection lost")
-                .detail(format!("Reconnect to {host}? (attempt {attempt})"))
+                .detail(format!("Reconnect to {}? (attempt {attempt})", host()))
                 .modal(true)
                 .build();
             dialog.set_buttons(&["No", "Reconnect"]);
+            // The question comes unasked, maybe while the user types in the
+            // terminal: neither Enter nor Space may accept it.
             dialog.set_cancel_button(0);
-            dialog.set_default_button(1);
+            dialog.set_default_button(0);
             dialog.choose(parent.as_ref(), gio::Cancellable::NONE, move |answer| {
                 let _ = tx.send(matches!(answer, Ok(1)));
             });

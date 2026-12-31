@@ -174,9 +174,15 @@ mod gtk_tests {
         super::tabs::gtk_tests::a_dropped_connection_asks_before_reconnecting();
         super::tabs::gtk_tests::a_user_connect_ends_the_reconnect_run();
         super::tabs::gtk_tests::a_refused_redial_reaches_its_run_as_a_refusal();
+        super::tabs::gtk_tests::retry_dials_the_session_as_saved_now();
+        super::tabs::gtk_tests::a_reconnect_leaves_tmux_to_one_tab();
+        super::tabs::gtk_tests::a_changed_session_type_is_not_connected();
+        super::tabs::gtk_tests::a_reconnect_run_connects_the_session_as_saved_now();
+        super::tabs::gtk_tests::the_reconnect_question_names_the_saved_session();
         super::tabs::gtk_tests::a_superseded_attempt_is_cancelled();
         super::tabs::gtk_tests::a_failed_transport_ends_the_connection();
         super::tabs::gtk_tests::a_status_view_leaves_no_terminal_to_act_on();
+        super::tabs::gtk_tests::a_narrow_notice_stacks_its_buttons();
         super::tabs::gtk_tests::closing_a_tab_ends_its_forwards_and_sftp();
         super::tabs::gtk_tests::a_local_shell_tab_connects_and_closes();
         super::tabs::gtk_tests::a_local_shell_tabs_sidebar_follows_its_shell();
