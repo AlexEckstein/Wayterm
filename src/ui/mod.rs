@@ -219,6 +219,7 @@ mod gtk_tests {
         super::tabs::duplicate::gtk_tests::a_new_tab_takes_tmux_when_no_tab_holds_it();
         super::tabs::restore::gtk_tests::a_restored_tab_keeps_its_name();
         super::tabs::restore::gtk_tests::a_tab_outlasts_an_unreadable_session_row();
+        super::tabs::restore::gtk_tests::only_a_given_name_outlives_a_restart();
         super::main_window::gtk_tests::items_reach_the_bar_before_any_switch();
         super::main_window::gtk_tests::the_unencrypted_mark_follows_the_tab();
         super::main_window::gtk_tests::every_shortcut_has_an_action();

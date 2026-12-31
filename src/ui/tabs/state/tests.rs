@@ -26,7 +26,7 @@ fn json_uses_the_documented_field_names() {
     let json = tabs_to_json(&[TabState::session(3, "db", 42, 0)]).unwrap();
     assert_eq!(
         json,
-        r#"[{"session_id":3,"label":"db","created_at":42,"order":0}]"#
+        r#"[{"session_id":3,"label":"db","renamed":false,"created_at":42,"order":0}]"#
     );
 }
 
@@ -38,7 +38,7 @@ fn json_omits_nothing_for_a_detached_tab() {
     let json = tabs_to_json(&[TabState::detached("scratch", 1, 0)]).unwrap();
     assert_eq!(
         json,
-        r#"[{"session_id":null,"label":"scratch","created_at":1,"order":0}]"#
+        r#"[{"session_id":null,"label":"scratch","renamed":false,"created_at":1,"order":0}]"#
     );
     assert_eq!(tabs_from_json(&json).unwrap()[0].session_id, None);
 }
@@ -130,6 +130,7 @@ fn page(session_id: Option<i64>, label: &str, created_at: i64) -> PageInfo {
     PageInfo {
         session_id,
         label: label.to_string(),
+        renamed: false,
         created_at,
     }
 }
@@ -180,6 +181,19 @@ fn states_from_pages_out_of_range_home_index_keeps_everything() {
     // Defensive: a stale index must not silently eat a real tab.
     let pages = [page(None, "Home", 1), page(Some(4), "prod-db", 2)];
     assert_eq!(states_from_pages(&pages, Some(7)).len(), 2);
+}
+
+#[test]
+fn states_from_pages_says_which_names_the_user_gave() {
+    let renamed = PageInfo {
+        renamed: true,
+        ..page(Some(4), "logs", 1)
+    };
+    let tabs = states_from_pages(&[renamed, page(Some(4), "web", 2)], None);
+    assert_eq!(
+        tabs.iter().map(|t| t.renamed).collect::<Vec<_>>(),
+        [true, false]
+    );
 }
 
 #[test]

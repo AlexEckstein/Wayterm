@@ -249,7 +249,9 @@ as Retry), `q` closes the tab (`ui::tabs::ended`).
 A label is the session name plus a close button (`src/ui/tabs/label.rs`).
 It does not follow the terminal's window title (OSC 0/2): only the user
 changes it. Double-clicking the name, or `rename_tab`, opens a "Rename
-Tab" prompt; an empty name is ignored.
+Tab" prompt; an empty name is ignored, and OK on the name as it was does
+not make it one the user gave (§Restoring tabs). An open tab keeps its
+name when its session is renamed.
 
 ## Tab bar
 
@@ -278,19 +280,21 @@ The tab bar's "+" skips the picker and opens a local shell at once.
 
 The open tabs are saved as one JSON array in the `open_tabs` settings row
 (`src/ui/tabs/state.rs`): per tab its session id (or none), label,
-creation time and position. Only identity is stored, never a credential
-or connection detail. Missing fields default and unknown ones are
-ignored, so lists from older and newer builds both restore.
+whether the user gave it that name, creation time and position. Only
+identity is stored, never a credential or connection detail. Missing
+fields default and unknown ones are ignored, so lists from older and newer
+builds both restore.
 
 `TabPersistence` (`src/ui/tabs/restore.rs`) saves on tab open, close and
 rename, debounced by 2 s so a rename is one write, and once more on exit:
 as the window closes and, since the tray's Quit and the relaunch under X11
 close no window, as the application shuts down.
 At launch it reopens the saved tabs in order (by position, then age, then
-session id) and focuses the last one. Each comes back under its saved
-label, so a name the user gave a tab survives the restart (a blank one
-falls back to the session's name). Restored session tabs connect as they
-open, like new ones but without the duplicate-tmux notice and the key login
+session id) and focuses the last one. A name the user gave a tab with
+Rename Tab survives the restart; any other tab comes back under its
+session's name as it is by then, or under its saved label if there is no
+session to read it from. Restored session tabs connect as they open, like
+new ones but without the duplicate-tmux notice and the key login
 offer (doc 04 §The offer after a password sign-in); a tab whose session no
 longer exists reopens detached (label and close button only). One whose
 session is there but cannot be read, as after a downgrade from a version
