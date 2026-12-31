@@ -222,6 +222,25 @@ impl SessionStore {
         Ok((readable, first_error))
     }
 
+    /// The name of every session, in whatever folder, also of one whose row
+    /// cannot be read in full. A name that is not text is logged with the
+    /// row's id and left out.
+    pub fn list_session_names(&self) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT id, name FROM sessions")?;
+        let mut rows = stmt.query([])?;
+        let mut names = Vec::new();
+        while let Some(row) = rows.next()? {
+            match row.get("name") {
+                Ok(name) => names.push(name),
+                Err(err) => {
+                    let id: i64 = row.get("id")?;
+                    tracing::warn!(id, error = %err, "failed to read a session name");
+                }
+            }
+        }
+        Ok(names)
+    }
+
     /// Persist `config` over the row with its id. `host_keys` is left
     /// alone ([`Self::add_session_host_keys`]): editors that rebuild a row
     /// from their widgets never wipe the keys a session trusts.

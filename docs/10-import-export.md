@@ -83,6 +83,9 @@ source, though only the JSON reader sets more than a key path:
   control, bidi and other invisible characters are spelled out
   (`\u{202e}`); a value over 80 characters keeps its start and end around
   a "…".
+- **The name check reads names only.** A stored folder or session that
+  cannot be read (doc 09) does not stop an import, and such a session is
+  still compared by its name, unless the name itself is not text.
 
 ### ssh config
 

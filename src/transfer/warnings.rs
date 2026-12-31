@@ -127,12 +127,7 @@ pub(super) fn name_clash(
     store: &SessionStore,
     sessions: &[SessionConfig],
 ) -> rusqlite::Result<Option<Warning>> {
-    let mut existing = HashSet::new();
-    let mut parents = vec![None];
-    while let Some(parent) = parents.pop() {
-        existing.extend(store.list_sessions(parent)?.into_iter().map(|s| s.name));
-        parents.extend(store.list_folders(parent)?.iter().map(|f| Some(f.id)));
-    }
+    let existing: HashSet<String> = store.list_session_names()?.into_iter().collect();
     let clashes: Vec<_> = sessions
         .iter()
         .filter(|s| existing.contains(&s.name))

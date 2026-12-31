@@ -1068,6 +1068,42 @@ fn json_export_fails_on_a_row_it_cannot_read() {
     assert!(export_json(&store).is_err());
 }
 
+/// An import is no backup: rows that cannot be read do not stop it, and a
+/// session among them still counts as one of its name.
+#[test]
+fn an_import_works_beside_rows_that_cannot_be_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wayterm.db");
+    let store = SessionStore::open(&path).unwrap();
+    let named = |name: &str, folder_id| SessionConfig {
+        name: name.to_string(),
+        folder_id,
+        ..Default::default()
+    };
+    let folder = store.insert_folder("prod", None).unwrap();
+    store.insert_session(&named("web", None)).unwrap();
+    store.insert_session(&named("db", Some(folder))).unwrap();
+    let damage = |sql: &str| {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(sql, []).unwrap();
+    };
+    damage("UPDATE sessions SET type = 'floppy' WHERE name = 'web'");
+    damage("UPDATE folders SET sort_order = 'last'");
+
+    let sessions = vec![named("web", None), named("db", None)];
+    let mut report = ImportReport::default();
+    report.check_names(&store, &sessions).unwrap();
+    let warning = &report.warnings[0];
+    assert_eq!(warning.kind, WarningKind::Security);
+    assert!(
+        warning.text.ends_with(": \"web\", \"db\""),
+        "{}",
+        warning.text
+    );
+    let report = apply_import(&store, Vec::new(), sessions, report).unwrap();
+    assert_eq!(report.imported, 2);
+}
+
 #[test]
 fn json_roundtrip_keeps_nesting_and_jumps() {
     let source = sample_store();
