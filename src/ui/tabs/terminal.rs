@@ -37,7 +37,7 @@ use crate::ui::tabs::resilience;
 use crate::ui::tabs::terminal_tab::{Notification, TerminalTab};
 use crate::ui::translucency;
 use crate::ui::tray;
-use crate::ui::widgets::{centered_label, data, data_or_default, window_of};
+use crate::ui::widgets::{centered_label, data, data_or_default, focus_unclaimed, window_of};
 
 /// Page data key: the page's [`TerminalPageState`].
 const TERMINAL_PAGE_KEY: &str = "wayterm-terminal-page";
@@ -216,15 +216,6 @@ pub(super) fn focus_after_connect(notebook: &gtk4::Notebook, page: &gtk4::Widget
     let requested = state(page).focus_on_connect.replace(false);
     if requested || focus_unclaimed(page) {
         focus_terminal(notebook, page);
-    }
-}
-
-/// No widget has focus, or only a container of `page` (GTK may hand focus
-/// to an ancestor when the focused terminal is removed).
-fn focus_unclaimed(page: &gtk4::Widget) -> bool {
-    match page.root().and_then(|root| root.focus()) {
-        None => true,
-        Some(focus) => focus == *page || page.is_ancestor(&focus),
     }
 }
 

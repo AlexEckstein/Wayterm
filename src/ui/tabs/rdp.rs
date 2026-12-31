@@ -813,8 +813,9 @@ mod tests;
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
 #[cfg(test)]
 pub(in crate::ui) mod gtk_tests {
-    use super::maintain::{Maintainer, desktop_has_focus};
+    use super::maintain::Maintainer;
     use super::*;
+    use crate::ui::widgets::focus_unclaimed;
 
     pub(in crate::ui) fn the_certificate_dialogs_open_with_no_text_selected() {
         use crate::ui::dialogs::hostkey::gtk_tests::opens_unselected;
@@ -1429,7 +1430,10 @@ pub(in crate::ui) mod gtk_tests {
         take_clicks();
         press(4, child, 10, 10);
         take_clicks();
-        assert!(!desktop_has_focus(&area), "no click on the desktop");
+        assert!(
+            !focus_unclaimed(area.upcast_ref()),
+            "no click on the desktop"
+        );
         assert_eq!(focus(&maintainer), maintainer.gtk_focus);
         press(1, child, 10, 10);
         take_clicks();
@@ -1443,7 +1447,10 @@ pub(in crate::ui) mod gtk_tests {
         press(1, host, 5, 5);
         point(child, 10, 10);
         take_clicks();
-        assert!(!desktop_has_focus(&area), "the click was on the entry");
+        assert!(
+            !focus_unclaimed(area.upcast_ref()),
+            "the click was on the entry"
+        );
         assert_eq!(focus(&maintainer), maintainer.gtk_focus);
         press(1, child, 10, 10);
         point(host, 5, 5);

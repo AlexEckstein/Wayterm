@@ -14,6 +14,7 @@ use tokio::io::unix::AsyncFd;
 use x11rb::rust_connection::RustConnection;
 
 use super::x11::*;
+use crate::ui::widgets::focus_unclaimed;
 
 /// Child discovery, and the `ConfigureWindow` fallback.
 const CONFIGURE_POLL: Duration = Duration::from_millis(250);
@@ -203,7 +204,9 @@ impl Maintainer {
         if self.child.get() == 0 || !area.is_mapped() {
             return;
         }
-        let remote = desktop_has_focus(area);
+        // GTK parks it on the tab bar after a tab switch, where typing
+        // would go nowhere.
+        let remote = focus_unclaimed(area.upcast_ref());
         if remote && !area.is_focus() {
             // Off the tab bar: while GTK's focus is there, clicking another
             // tab does not focus that tab's content.
@@ -234,15 +237,5 @@ impl Maintainer {
             self.sync_focus(area);
         }
         Ok(())
-    }
-}
-
-/// Whether GTK's focus leaves the keyboard to the desktop: it is on the
-/// area, nowhere, or on a container around it — GTK parks it on the tab bar
-/// after a tab switch, where typing would go nowhere.
-pub(super) fn desktop_has_focus(area: &gtk4::DrawingArea) -> bool {
-    match area.root().and_then(|root| root.focus()) {
-        None => true,
-        Some(focus) => focus == *area || area.is_ancestor(&focus),
     }
 }
