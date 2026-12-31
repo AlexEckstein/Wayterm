@@ -495,8 +495,9 @@ Then:
    key files (§Keys and agents). At most 3 offers are made, an RSA key's
    second hash (§RSA signatures) counting as one, and none once the
    server stops listing `publickey`, so that the password and its retry
-   still fit in sshd's `MaxAuthTries` (6). Encrypted key files are skipped,
-   since unlocking one is a prompt too.
+   still fit in sshd's `MaxAuthTries` (6). A server that wants two keys
+   lists it again after the first, and so gets the next one. Encrypted key
+   files are skipped, since unlocking one is a prompt too.
 3. **The prompt**, only when no key was accepted and the server takes a
    password. Cancelling it cancels the connect.
 
@@ -880,7 +881,7 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   files are tried: `~/.ssh/config` `IdentityFile` entries are not read at
   connect time.
 - A password session that has a saved password offers no key, so a server
-  that wants a key **and** a password refuses it.
+  that wants a key **and** a password, or two keys, refuses it.
 - An `agent` or `key` session signs in with keys alone, so a server that
   wants a password or a code as well refuses it.
 - After a rejected password, a server's own prompt replaces Wayterm's

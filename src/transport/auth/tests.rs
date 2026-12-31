@@ -1110,6 +1110,53 @@ async fn keys_stop_when_the_server_takes_no_more() {
     }
 }
 
+/// `AuthenticationMethods publickey,publickey`: the server lists `publickey`
+/// again after the first key, and so gets the next one, from the agent or the
+/// default key files, within the three offers.
+#[tokio::test]
+async fn a_password_session_gives_a_second_key_to_a_server_that_wants_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (random_key(), random_key());
+    let script = Script {
+        offers: vec![KEY],
+        accepts_key: Some(first.public_key().clone()),
+        then_after_key: Some(KEY),
+        second_key: Some(second.public_key().clone()),
+        ..Script::default()
+    };
+    let agent = vec![first.clone(), second.clone()];
+    let files = [("id_ed25519", &first), ("id_ecdsa", &second)];
+    let fourth = vec![first.clone(), random_key(), random_key(), second.clone()];
+    for (name, keys, signs_in) in [
+        ("agent", identities(&dir.path().join("a"), agent, &[]), true),
+        (
+            "files",
+            identities(&dir.path().join("f"), vec![], &files),
+            true,
+        ),
+        (
+            "fourth",
+            identities(&dir.path().join("4"), fourth, &[]),
+            false,
+        ),
+    ] {
+        let (result, log) = Attempt {
+            script: script.clone(),
+            identities: keys,
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        if signs_in {
+            result.unwrap();
+            assert_eq!(log, ["key", "key"], "{name}");
+        } else {
+            failure(result);
+            assert_eq!(log, ["key", "key", "key"], "{name}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn cancelling_a_prompt_cancels_the_connect() {
     let dir = tempfile::tempdir().unwrap();
