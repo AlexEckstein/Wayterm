@@ -773,6 +773,11 @@ and run the target's SSH session over that stream.
   target. The target holds the jump hop's `Arc` for its whole life, so the
   supervisor's monitor releases the bastion only after the last target
   over it is dropped.
+- A jump host that closes the channel ends the target's session, also while
+  the session waits for window to send more. russh tells a waiting writer
+  nothing about a close, and the session's keepalives do not run while it
+  waits, so the stream over the channel watches for the end itself
+  (`transport::jump`).
 - Each hop has its own connect timeout (§Connect timeout).
 - No SFTP task runs over a jumped connection; the sidebar says so instead
   of attaching.

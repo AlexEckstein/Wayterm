@@ -28,6 +28,9 @@ use crate::transport::supervisor::{
 use crate::transport::traffic::{CountingStream, Traffic};
 use crate::transport::types::TransportError;
 
+mod stream;
+use stream::FailOnClose;
+
 /// Depth and self-jump checks (doc 04: depth ≤ 1). Pure so the connect flow
 /// and tests can call it without dialing anything.
 pub fn check_jump_chain(
@@ -178,9 +181,12 @@ pub async fn dial_via_jump(
         .await;
     let result = match opened {
         Err(timeout) => Err(timeout.into()),
-        Ok(Ok(channel)) => connect_inner(channel.into_stream(), &handshake, target, auth)
-            .await
-            .map(|conn| conn.holding_jump(Arc::clone(jump_conn))),
+        Ok(Ok(channel)) => {
+            let stream = FailOnClose::new(channel.into_stream());
+            connect_inner(stream, &handshake, target, auth)
+                .await
+                .map(|conn| conn.holding_jump(Arc::clone(jump_conn)))
+        }
         Ok(Err(err @ (TransportError::ChannelError(_) | TransportError::ConnectionFailed(_))))
             if ssh_w_fallback =>
         {
