@@ -153,10 +153,10 @@ passphrase is never copied, apart from `passphrase user`, which holds a
 user name: a `publickey` entry takes it as the login, and `user` when it is
 empty.
 
-A file with a line indented more than 128 columns, the `- `, `? ` and `: `
-before its content included, is a parse error. The YAML reader calls itself
-for every level of nesting, and the check keeps that bounded before it
-starts.
+Lists and mappings may nest 1024 levels deep, an alias counting with the
+levels of what it names, and a file that nests further is a parse error. The
+YAML reader calls itself for every level, so the depth is read off its
+parser's events, which come one at a time, before the reader starts.
 
 ## JSON export
 
@@ -222,6 +222,3 @@ The JSON import is also how fields the session dialog does not edit
   separately) are not part of the session export.
 - An export needs a directory it can create files in, even to replace a
   file that is itself writable.
-- The Asbru depth check counts the columns of every line, those inside a
-  multi-line value included, so such a value indented past 128 columns
-  refuses the whole file.

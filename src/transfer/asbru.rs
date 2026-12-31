@@ -7,6 +7,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use saphyr::{LoadableYamlNode, Scalar, Yaml};
+use saphyr_parser::{BufferedInput, Event, Parser};
 
 use super::{FolderSet, ImportError, ImportReport, Parsed};
 use crate::store::model::{AuthMethod, SessionConfig, SessionType};
@@ -14,10 +15,10 @@ use crate::store::model::{AuthMethod, SessionConfig, SessionType};
 /// The `parent` of a top-level entry.
 const ROOT: &str = "__PAC__ROOT__";
 
-/// The furthest column a line may start a block indicator or its content
-/// at. The YAML reader calls itself for every level of block nesting with no
-/// bound of its own, and nesting deeper takes a further column.
-pub(super) const MAX_INDENT: usize = 128;
+/// The most levels that lists and mappings may nest, an alias counting with
+/// the levels of what it names. The YAML reader calls itself for every level
+/// with no bound of its own.
+pub(super) const MAX_DEPTH: usize = 1024;
 
 /// Fields read here (or deliberately structural). `passphrase user` is a
 /// user name, whatever its key says.
@@ -35,34 +36,56 @@ const KNOWN_FIELDS: [&str; 11] = [
     "passphrase user",
 ];
 
-/// Whether `line` has a block indicator (`- `, `? `, `: `) or its content
-/// past [`MAX_INDENT`].
-fn indented_too_far(line: &str) -> bool {
-    let mut chars = line.chars().peekable();
-    let mut column = 0;
-    while let Some(c) = chars.next() {
-        if !matches!(c, ' ' | '\t' | '\u{feff}') {
-            if column > MAX_INDENT {
-                return true;
+/// Refuse `text` if it nests past [`MAX_DEPTH`]. The parser hands out one
+/// event at a time without calling itself, so this finds out before the
+/// reader starts on the file.
+fn check_depth(text: &str) -> Result<(), ImportError> {
+    let too_deep = || {
+        ImportError::Parse(format!(
+            "lists and mappings nest more than {MAX_DEPTH} levels deep"
+        ))
+    };
+    // The open lists and mappings: each one's anchor and the levels it has.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    // The levels of the list or mapping each anchor names.
+    let mut anchored: HashMap<usize, usize> = HashMap::new();
+    for event in Parser::new(BufferedInput::new(text.chars())) {
+        let (event, _) = event.map_err(|e| ImportError::Parse(e.to_string()))?;
+        // A node that is now complete.
+        let (anchor, levels) = match event {
+            Event::SequenceStart(anchor, _) | Event::MappingStart(anchor, _) => {
+                open.push((anchor, 1));
+                if open.len() > MAX_DEPTH {
+                    return Err(too_deep());
+                }
+                continue;
             }
-            let indicator =
-                matches!(c, '-' | '?' | ':') && matches!(chars.peek(), None | Some(' ' | '\t'));
-            if !indicator {
-                break;
+            Event::SequenceEnd | Event::MappingEnd => match open.pop() {
+                Some(node) => node,
+                None => continue,
+            },
+            Event::Alias(id) => {
+                let levels = anchored.get(&id).copied().unwrap_or(0);
+                if open.len() + levels > MAX_DEPTH {
+                    return Err(too_deep());
+                }
+                (0, levels)
             }
+            _ => continue,
+        };
+        // Anchors are numbered from 1.
+        if anchor > 0 {
+            anchored.insert(anchor, levels);
         }
-        column += 1;
+        if let Some((_, parent)) = open.last_mut() {
+            *parent = (*parent).max(levels + 1);
+        }
     }
-    false
+    Ok(())
 }
 
 pub fn parse(text: &str) -> Result<Parsed, ImportError> {
-    // The YAML reader ends a line at either character.
-    if text.split(['\n', '\r']).any(indented_too_far) {
-        return Err(ImportError::Parse(format!(
-            "a line is indented more than {MAX_INDENT} columns"
-        )));
-    }
+    check_depth(text)?;
     let docs = Yaml::load_from_str(text).map_err(|e| ImportError::Parse(e.to_string()))?;
     let top = match docs.as_slice() {
         [doc] if doc.is_mapping() => doc,

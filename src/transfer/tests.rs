@@ -1410,12 +1410,15 @@ fn asbru_login_by_auth_type() {
 fn asbru_nested_too_deeply_is_a_parse_error() {
     let chain = "- ".repeat(200_000) + "x\n";
     let steps: String = (0..5_000).map(|i| " ".repeat(i) + "a:\n").collect();
+    // One level too many, only when the alias counts what it names.
+    let aliased = format!("a: &a\n {}x\nb: [*a]\n", "? ".repeat(asbru::MAX_DEPTH - 1));
     for text in [
         chain.clone(),
         "? ".repeat(200_000) + "x\n",
         format!("\u{feff}{chain}"),
         format!("a:\r {chain}"),
-        " ".repeat(asbru::MAX_INDENT + 1) + "a: b\n",
+        "- ".repeat(asbru::MAX_DEPTH + 1) + "x\n",
+        aliased,
         steps,
     ] {
         assert!(matches!(
@@ -1427,22 +1430,58 @@ fn asbru_nested_too_deeply_is_a_parse_error() {
 
 #[test]
 fn asbru_deepest_accepted_nesting_still_loads() {
-    // Two levels for each column (a mapping and its sequence), then flow
-    // collections as far as the YAML reader lets them go, two levels each.
-    let mut text: String = (0..asbru::MAX_INDENT)
+    // Flow collections as far as the YAML reader lets them go, two levels
+    // each, inside block ones: a mapping and its sequence for each column.
+    const FLOW: usize = 255;
+    let columns = (asbru::MAX_DEPTH - 2 * FLOW) / 2;
+    let mut mixed: String = (0..columns)
         .map(|i| format!("{pad}a:\n{pad}-\n", pad = " ".repeat(i)))
         .collect();
-    text += &" ".repeat(asbru::MAX_INDENT);
-    text += &("[a: ".repeat(255) + "x" + &"]".repeat(255) + "\n");
-    // A line with nothing on it may be as long as it likes.
-    text += &(" ".repeat(1_000) + "\n");
+    mixed += &" ".repeat(columns);
+    mixed += &("[a: ".repeat(FLOW) + "x" + &"]".repeat(FLOW) + "\n");
+    // Mappings as each other's keys, the reader's costliest shape, anchored
+    // and named again.
+    let keys = format!("a: &a\n {}x\nb: *a\n", "? ".repeat(asbru::MAX_DEPTH - 1));
     // The app reads the file on its main thread, which has 8 MiB of stack.
     std::thread::Builder::new()
         .stack_size(8 << 20)
-        .spawn(move || assert!(parse_source(ImportSource::Asbru, &text, None).is_ok()))
+        .spawn(move || {
+            for text in [mixed, keys] {
+                assert!(parse_source(ImportSource::Asbru, &text, None).is_ok());
+            }
+        })
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// An alias nests as deeply as what it names, so a short file can nest
+/// further than the YAML reader's stack goes: here each entry holds the one
+/// before it, in a key.
+#[test]
+fn asbru_nesting_through_aliases_is_a_parse_error() {
+    let mut text = String::from("a0: &a0 x\n");
+    for i in 1..=80 {
+        let (open, close) = ("[".repeat(200), "]".repeat(200));
+        text += &format!("a{i}: &a{i} {{? {open}*a{}{close} : 1}}\n", i - 1);
+    }
+    // The app reads the file on its main thread, which has 8 MiB of stack.
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || {
+            assert!(matches!(
+                parse_source(ImportSource::Asbru, &text, None),
+                Err(ImportError::Parse(_))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    // An alias of something shallow is read as ever.
+    let text = "a: &a {name: web, method: SSH, ip: h}\nb: *a\n";
+    let (_, sessions, _) = parse_source(ImportSource::Asbru, text, None).unwrap();
+    assert_eq!(sessions.len(), 2);
 }
 
 #[test]
