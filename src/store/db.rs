@@ -426,8 +426,8 @@ impl SessionStore {
     }
 
     /// The stored RDP server-certificate fingerprint for `(host, port)`
-    /// (`rdp_trust` table); `Ok(None)` when never seen. Backs the TOFU
-    /// resolver in `rdp::cert`.
+    /// (`rdp_trust` table); `Ok(None)` when never seen. The dial in
+    /// `ui::tabs::rdp` asks, and pins the session to the answer.
     pub fn rdp_trust(&self, host: &str, port: u16) -> rusqlite::Result<Option<String>> {
         self.conn
             .query_row(
