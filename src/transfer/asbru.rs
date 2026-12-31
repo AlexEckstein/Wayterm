@@ -109,8 +109,9 @@ pub(super) fn check_limits(text: &str) -> Result<(), ImportError> {
                 Some(node) => node,
                 None => continue,
             },
-            Event::Scalar(value, _, anchor, _) => {
-                let node = Extent::one(0, value.len());
+            Event::Scalar(value, _, anchor, tag) => {
+                let tag = tag.map_or(0, |tag| tag.handle.len() + tag.suffix.len());
+                let node = Extent::one(0, value.len() + tag);
                 total.add(node);
                 (anchor, node)
             }

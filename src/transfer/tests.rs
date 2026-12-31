@@ -1749,11 +1749,13 @@ fn asbru_expanding_past_the_limits_is_a_parse_error() {
     let lists = "[], ".repeat(3_000);
     let copies = "*w, ".repeat(asbru::MAX_NODES / 2_000);
     let in_keys = format!("a: &a [{lists}]\nw: &w {{? *a : 1}}\nb: [{copies}]\n");
-    // A long value, then a long tag, each named again and again.
+    // A long value, then a long tag on a list and on a plain value, each
+    // named again and again.
     let long = "x".repeat(1 << 20);
     let copies = "*a, ".repeat(asbru::MAX_TEXT >> 20);
     let text = format!("a: &a {long}\nb: [{copies}]\n");
     let tag = format!("a: &a !{long} []\nb: [{copies}]\n");
+    let scalar_tag = format!("a: &a !{long} v\nb: [{copies}]\n");
     // The reader keeps a copy of every anchored node, here 200 deep.
     let open: String = (0..200).map(|i| format!("&a{i} [")).collect();
     let (lists, close) = ("[], ".repeat(16_000), "]".repeat(200));
@@ -1763,6 +1765,7 @@ fn asbru_expanding_past_the_limits_is_a_parse_error() {
         ("copies in keys", in_keys),
         ("long text", text),
         ("long tags", tag),
+        ("scalar tags", scalar_tag),
         ("nested anchors", nested),
     ]
     .into_iter()
@@ -1782,6 +1785,10 @@ fn asbru_doubling_aliases_are_refused_before_the_reader() {
         let last = i - 1;
         text += &format!("a{i}: &a{i} {{? [*a{last}, *a{last}] : 1}}\n");
     }
+    // A thousand plain values after the chain bring a count that wrapped
+    // round back to a small total.
+    let plain: String = (0..1_000).map(|i| format!("- v{i}\n")).collect();
+    text += &format!("b:\n{plain}");
     let result = asbru::check_limits(&text);
     assert!(refused_as_too_large(&result), "{result:?}");
 }
