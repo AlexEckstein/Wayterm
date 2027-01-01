@@ -13,7 +13,10 @@ pub(crate) async fn run_script(
     script: &str,
     max_output: usize,
 ) -> Option<Vec<u8>> {
-    let mut channel = connection.open_session_channel().await.ok()?;
+    // Held until the end, so that an early return or a caller giving up on
+    // this run closes the channel too.
+    let mut opened = connection.open_unclaimed_session().await.ok()?;
+    let channel = opened.channel().ok()?;
     channel.exec(true, "sh").await.ok()?;
     channel.data(script.as_bytes()).await.ok()?;
     channel.eof().await.ok()?;
