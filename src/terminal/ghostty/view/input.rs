@@ -530,7 +530,7 @@ impl GhosttyView {
         }
         let unshifted = self.unshifted(keyval, keycode);
         let latin = self.latin(keycode);
-        if select_output_key(keyval, unshifted, latin, state) {
+        if select_output_key(keyval, keycode, unshifted, latin, state) {
             if shared.engine.select_output() {
                 self.copy_primary();
                 self.queue_draw();
@@ -683,19 +683,28 @@ fn scroll_key(keyval: gdk::Key, state: gdk::ModifierType, rows: u16) -> Option<S
     }
 }
 
+/// The X11 keycode of the US `o` key, the position `physical_key` in `shim.c`
+/// falls back to (Wayland GDK keycodes number it the same).
+const US_O_KEYCODE: u32 = 32;
+
 /// Ctrl+Shift+O selects a command's output. A key that types a Latin letter
 /// stays that letter. On a key of another script (`unshifted`, what it types
 /// with no modifier), O is where a Latin layout types it (`latin`, see
-/// [`latin_keyval`]), as for the encoder's Ctrl chords.
+/// [`latin_keyval`]), or, with no Latin layout, the key at the US O's place
+/// (`keycode`), as for the encoder's Ctrl chords.
 fn select_output_key(
     keyval: gdk::Key,
+    keycode: u32,
     unshifted: u32,
     latin: u32,
     state: gdk::ModifierType,
 ) -> bool {
     let is_o = match keyval.to_unicode() {
         Some(letter) if letter.is_ascii_alphabetic() => letter.eq_ignore_ascii_case(&'o'),
-        _ => unshifted >= ffi::PAST_LATIN && latin == gdk::Key::o.into_glib(),
+        _ => {
+            unshifted >= ffi::PAST_LATIN
+                && (latin == gdk::Key::o.into_glib() || (latin == 0 && keycode == US_O_KEYCODE))
+        }
     };
     ctrl_shift(state) && is_o
 }
@@ -884,7 +893,7 @@ mod tests {
         }
 
         let (own, latin) = (u32::from('o'), gdk::Key::o.into_glib());
-        let chord = |keyval, state| select_output_key(keyval, own, latin, state);
+        let chord = |keyval, state| select_output_key(keyval, 32, own, latin, state);
         assert!(chord(gdk::Key::O, ctrl | shift));
         // Caps Lock turns the letter back to lower case.
         assert!(chord(gdk::Key::o, ctrl | shift | lock));
@@ -892,7 +901,13 @@ mod tests {
         assert!(!chord(gdk::Key::o, ctrl));
         assert!(!chord(gdk::Key::O, ctrl | shift | alt));
         let (own, latin) = (u32::from('p'), gdk::Key::p.into_glib());
-        assert!(!select_output_key(gdk::Key::P, own, latin, ctrl | shift));
+        assert!(!select_output_key(
+            gdk::Key::P,
+            33,
+            own,
+            latin,
+            ctrl | shift
+        ));
     }
 
     #[test]
@@ -900,9 +915,9 @@ mod tests {
         use gdk::Key;
         let keys = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK;
         // What the key types with Shift and without, and what a Latin layout
-        // types on it.
+        // types on it (keycode 0: not at the US O's place).
         let chord = |keyval, unshifted: char, latin: Key| {
-            select_output_key(keyval, unshifted.into(), latin.into_glib(), keys)
+            select_output_key(keyval, 0, unshifted.into(), latin.into_glib(), keys)
         };
         // Russian, and Arabic, whose Shift there types a sign of Latin-1.
         assert!(chord(Key::Cyrillic_SHCHA, 'щ', Key::o), "Russian");
@@ -916,8 +931,14 @@ mod tests {
         // A letter outside ASCII on a Latin layout is not another script:
         // German beside Colemak.
         assert!(!chord(Key::Odiaeresis, 'ö', Key::o), "German");
-        // With no Latin layout there is nothing to go by.
-        let alone = select_output_key(Key::Cyrillic_SHCHA, u32::from('щ'), 0, keys);
-        assert!(!alone);
+        // With no Latin layout, the key at the US O's place (X11 keycode 32)
+        // counts as O, and another key's place does not.
+        let alone =
+            |keycode| select_output_key(Key::Cyrillic_SHCHA, keycode, u32::from('щ'), 0, keys);
+        assert!(
+            alone(32),
+            "the US O position counts as O with no Latin layout"
+        );
+        assert!(!alone(33), "the next key's place is not O");
     }
 }

@@ -5,7 +5,7 @@
 //! bookmark are host, port, and user; nothing else is mapped.
 //! `[Passwords]` and `[Credentials]` are never read.
 
-use super::{FolderSet, ImportReport, Parsed};
+use super::{FolderSet, ImportError, ImportReport, Parsed};
 use crate::store::model::{SessionConfig, SessionType};
 
 /// Sections that hold saved secrets.
@@ -14,7 +14,7 @@ const SECRET_SECTIONS: [&str; 2] = ["passwords", "credentials"];
 /// Bookmark keys that describe the section, not a session.
 const SECTION_KEYS: [&str; 2] = ["subrep", "imgnum"];
 
-pub fn parse(text: &str) -> Parsed {
+pub fn parse(text: &str) -> Result<Parsed, ImportError> {
     let mut report = ImportReport::default();
     let mut folders = FolderSet::default();
     let mut sessions = Vec::new();
@@ -31,11 +31,14 @@ pub fn parse(text: &str) -> Parsed {
         if !is_bookmarks(&section.name) {
             continue;
         }
-        let folder = section
+        let folder = match section
             .entries
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("subrep"))
-            .and_then(|(_, path)| folders.ensure(path.split('\\')));
+        {
+            Some((_, path)) => folders.ensure(path.split('\\'))?,
+            None => None,
+        };
         for (name, value) in &section.entries {
             if SECTION_KEYS.contains(&name.to_ascii_lowercase().as_str()) {
                 continue;
@@ -60,7 +63,7 @@ pub fn parse(text: &str) -> Parsed {
              (key, agent, gateway and terminal settings are not)"
         ));
     }
-    (folders.folders, sessions, report)
+    Ok((folders.folders, sessions, report))
 }
 
 /// One bookmark line → a session, or why not.
@@ -168,7 +171,8 @@ mod tests {
              #1 web=#109#0%h%22%u%\n\
              ;2 db=#109#0%h%22%u%\n\
              # a comment\n",
-        );
+        )
+        .unwrap();
         let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["#1 web", ";2 db"]);
         assert_eq!(report.skipped, 0);
@@ -183,7 +187,8 @@ mod tests {
              SubRep=a=#b\n\
              a=b=#109#0%h%22%u%\n\
              #x=1=#109#0%h%22%u%\n",
-        );
+        )
+        .unwrap();
         let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["a=b", "#x=1"]);
         assert_eq!(report.skipped, 0);
