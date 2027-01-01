@@ -16,6 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
+use wayterm::sftp::shell_cwd::ShellCwdProbe;
 use wayterm::transport::connection::SshConnection;
 use wayterm::transport::ssh::SSHTransport;
 use wayterm::transport::supervisor::{ConnectParams, ConnectionSupervisor, HopAuth, Keepalive};
@@ -40,6 +41,8 @@ enum Seen {
     /// The terminal modes of a PTY request.
     Modes(Vec<(Pty, u32)>),
     Subsystem,
+    /// An `exec` request, answered or not as `shell` says.
+    Exec,
 }
 
 /// Accepts any password and session channel and runs a "shell" that prints a
@@ -141,6 +144,7 @@ impl server::Handler for Server {
         _command: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        let _ = self.seen.send(Seen::Exec);
         self.run(channel, session)
     }
 }
@@ -345,6 +349,35 @@ async fn a_caller_that_gives_up_on_the_subsystem_leaves_no_channel_open() {
     let asked = timeout(LIMIT, seen.recv()).await;
     assert!(matches!(asked, Ok(Some(Seen::Subsystem))), "{asked:?}");
     opening.abort();
+    // `conn` is still held, so nothing but the channel's own close is due.
+    let closed = timeout(LIMIT, seen.recv()).await;
+    assert!(
+        matches!(closed, Ok(Some(Seen::Closed))),
+        "the channel was left open: {closed:?}"
+    );
+    assert!(!conn.is_closed());
+}
+
+/// A probe whose `sh` never answers runs out of time and is dropped; the
+/// channel its script ran on does not stay open on the server.
+#[tokio::test]
+async fn a_probe_that_runs_out_of_time_leaves_no_channel_open() {
+    let (conn, mut seen) = connect_with(Answer::Grant, Answer::Silence).await;
+    let probe = ShellCwdProbe::new(&conn, None);
+    let running = tokio::spawn(async move { probe.run().await });
+    // The server has taken the `exec` and will never end it.
+    assert!(matches!(
+        timeout(LIMIT, seen.recv()).await,
+        Ok(Some(Seen::Exec))
+    ));
+
+    // Nothing else is due, so paused time runs straight to the probe's limit.
+    tokio::time::pause();
+    let answer = timeout(2 * LIMIT, running)
+        .await
+        .expect("the probe runs out of time");
+    assert_eq!(answer.expect("the probe's task"), None);
+
     // `conn` is still held, so nothing but the channel's own close is due.
     let closed = timeout(LIMIT, seen.recv()).await;
     assert!(
