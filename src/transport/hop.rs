@@ -1,8 +1,7 @@
 //! One hop of an SSH dial (doc 04 §Connection supervisor, §Jump hosts): where
-//! it goes, how it authenticates, how its russh session is configured, and the
-//! authentication that follows its key exchange. The pool
-//! (`transport::supervisor`) and the jump chain (`transport::jump`) both dial
-//! through here.
+//! it goes, how it authenticates, and the key exchange and authentication over
+//! whatever stream reaches its server. The pool (`transport::supervisor`) and
+//! the jump chain (`transport::jump`) both dial through here.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -10,13 +9,15 @@ use std::time::Duration;
 
 use russh::client::{Config, Handle};
 use russh::{Preferred, compression, kex};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::store::model::{AuthMethod as StoredMethod, SessionConfig, SshOptions, expand_tilde};
 use crate::transport::auth::ChallengeResponder;
 use crate::transport::connection::{AppClientHandler, AuthMethod, HandlerError, SshConnection};
 use crate::transport::credentials::CredentialManager;
+use crate::transport::handshake::Handshake;
 use crate::transport::hostkey::HostKeyVerifier;
-use crate::transport::traffic::Traffic;
+use crate::transport::traffic::{CountingStream, Traffic};
 use crate::transport::types::TransportError;
 
 /// Where to dial: one identity on one endpoint.
@@ -151,7 +152,7 @@ fn key_exchanges() -> Vec<kex::Name> {
 /// jump host: the hop's keepalives and compression offer, the key
 /// exchanges, and the host-key algorithms in the order its known_hosts
 /// entries ask for (doc 04 §Host key verification).
-pub(crate) fn client_config(params: &ConnectParams, auth: &HopAuth) -> Arc<Config> {
+fn client_config(params: &ConnectParams, auth: &HopAuth) -> Arc<Config> {
     let compression = if auth.compression {
         COMPRESSED
     } else {
@@ -169,11 +170,48 @@ pub(crate) fn client_config(params: &ConnectParams, auth: &HopAuth) -> Arc<Confi
     Arc::new(config)
 }
 
+/// Exchange SSH keys with the hop's server over `stream`, in what `handshake`
+/// has left, with its host-key check (never skipped). The [`Traffic`] counts
+/// what passes.
+pub(crate) async fn exchange_keys<S>(
+    stream: S,
+    handshake: &Handshake<'_>,
+    params: &ConnectParams,
+    auth: &HopAuth,
+) -> Result<(Handle<AppClientHandler>, Arc<Traffic>), HandlerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let traffic = Traffic::new(auth.compression);
+    let handler = AppClientHandler::new(params.host.clone(), params.port, auth.verifier.clone())
+        .with_traffic(Arc::clone(&traffic));
+    let stream = CountingStream::new(stream, Arc::clone(&traffic));
+    let handle = handshake
+        .connect(client_config(params, auth), stream, handler)
+        .await?;
+    Ok((handle, traffic))
+}
+
+/// The whole of a hop's session over `stream`: [`exchange_keys`], then the
+/// auth chain.
+pub(crate) async fn dial_over<S>(
+    stream: S,
+    handshake: &Handshake<'_>,
+    params: &ConnectParams,
+    auth: &HopAuth,
+) -> Result<SshConnection, TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (handle, traffic) = exchange_keys(stream, handshake, params, auth)
+        .await
+        .map_err(|err| connect_error(&params.host, err))?;
+    authenticated(handle, params, auth, traffic).await
+}
+
 /// Wrap a fresh russh handle in an [`SshConnection`] and run the auth chain
 /// on it (doc 04 §Authentication), disconnecting on failure; `traffic` is
-/// what the dial counts into, measured from here on. Shared by the direct
-/// dial above and the jump dial (`transport::jump`), which arrives with a
-/// handle built over a direct-tcpip channel instead of a TCP socket.
+/// what the dial counts into, measured from here on.
 pub(crate) async fn authenticated(
     handle: Handle<AppClientHandler>,
     params: &ConnectParams,

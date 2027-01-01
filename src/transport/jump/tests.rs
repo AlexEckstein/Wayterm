@@ -177,7 +177,7 @@ async fn ssh_w_spawn_path_against_a_closed_port() {
         .expect("spawning ssh must succeed; the failure comes through the stream");
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        connect_inner(stream, &Handshake::start(&target), &target, &auth),
+        dial_over(stream, &Handshake::start(&target), &target, &auth),
     )
     .await;
     match result {

@@ -3,8 +3,8 @@
 //! A session with `jump_session_id` dials by opening a direct-tcpip channel
 //! on the jump hop's [`SshConnection`] to the target and running the
 //! target's SSH session over that stream (`russh-config` ProxyCommand
-//! style). Each hop authenticates on its own; host-key verification runs on
-//! the inner hop through the same [`AppClientHandler`] path, never skipped.
+//! style). Each hop authenticates on its own; the inner hop's host-key
+//! verification is that of any hop ([`dial_over`]), never skipped.
 //!
 //! [`dial_with_jump`] is the connect flow's entry: [`dial_jump_host`]
 //! checks depth and dials the jump hop through the supervisor, and
@@ -19,11 +19,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::store::model::SessionConfig;
-use crate::transport::connection::{AppClientHandler, SshConnection};
+use crate::transport::connection::SshConnection;
 use crate::transport::handshake::Handshake;
-use crate::transport::hop::{ConnectParams, HopAuth, authenticated, client_config, connect_error};
+use crate::transport::hop::{ConnectParams, HopAuth, dial_over};
 use crate::transport::supervisor::ConnectionSupervisor;
-use crate::transport::traffic::{CountingStream, Traffic};
 use crate::transport::types::TransportError;
 
 pub use crate::transport::hop::{hop_auth_method, hop_params};
@@ -105,9 +104,9 @@ pub(crate) async fn dial_target(
 
 /// Dial `target` over an already-connected jump hop: open direct-tcpip to
 /// it, run its SSH session over the channel stream with the SAME dial
-/// semantics as a direct dial (host-key verification + auth chain via the
-/// supervisor's shared helpers), and return the target's connection, which
-/// holds `jump_conn` for as long as it runs over that channel.
+/// semantics as a direct dial (host-key verification + auth chain, via
+/// [`dial_over`]), and return the target's connection, which holds
+/// `jump_conn` for as long as it runs over that channel.
 ///
 /// When the direct-tcpip open fails and `ssh_w_fallback` is set
 /// (`sessions.ssh_options.ssh_w_fallback`), spawn `ssh -W` as the stream
@@ -142,7 +141,7 @@ pub async fn dial_via_jump(
         Err(timeout) => Err(timeout.into()),
         Ok(Ok(channel)) => {
             let stream = FailOnClose::new(channel.into_stream());
-            connect_inner(stream, &handshake, target, auth)
+            dial_over(stream, &handshake, target, auth)
                 .await
                 .map(|conn| conn.holding_jump(Arc::clone(jump_conn)))
         }
@@ -156,7 +155,7 @@ pub async fn dial_via_jump(
                 "direct-tcpip through the jump host failed; falling back to ssh -W"
             );
             match SshWStream::spawn(jump, &target.host, target.port).await {
-                Ok(stream) => connect_inner(stream, &handshake, target, auth).await,
+                Ok(stream) => dial_over(stream, &handshake, target, auth).await,
                 Err(err) => Err(err),
             }
         }
@@ -180,29 +179,6 @@ pub async fn dial_via_jump(
         ),
     }
     result
-}
-
-/// Run the target's SSH session over `stream`: the key exchange in what
-/// `handshake` has left, with full host-key verification (never skipped),
-/// then the standard auth chain, as a direct dial does.
-async fn connect_inner<S>(
-    stream: S,
-    handshake: &Handshake<'_>,
-    target: &ConnectParams,
-    auth: &HopAuth,
-) -> Result<SshConnection, TransportError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let traffic = Traffic::new(auth.compression);
-    let handler = AppClientHandler::new(target.host.clone(), target.port, auth.verifier.clone())
-        .with_traffic(Arc::clone(&traffic));
-    let stream = CountingStream::new(stream, Arc::clone(&traffic));
-    let handle = handshake
-        .connect(client_config(target, auth), stream, handler)
-        .await
-        .map_err(|err| connect_error(&target.host, err))?;
-    authenticated(handle, target, auth, traffic).await
 }
 
 /// `ssh -W host:port -- user@host` argv. No secrets ever appear here: the

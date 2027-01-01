@@ -11,10 +11,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::store::model::SessionHostKey;
-use crate::transport::connection::{AppClientHandler, SshConnection};
+use crate::transport::connection::SshConnection;
 use crate::transport::handshake::Handshake;
-use crate::transport::hop::{authenticated, client_config, connect_error};
-use crate::transport::traffic::{CountingStream, Traffic};
+use crate::transport::hop::{authenticated, connect_error, exchange_keys};
 use crate::transport::types::TransportError;
 
 pub use crate::transport::hop::{ConnectParams, HopAuth, Keepalive};
@@ -211,17 +210,11 @@ pub(crate) async fn dial_direct(
     auth: &HopAuth,
 ) -> Result<SshConnection, TransportError> {
     let session = auth.creds.session_id();
-    let traffic = Traffic::new(auth.compression);
-    let handler = AppClientHandler::new(params.host.clone(), params.port, auth.verifier.clone())
-        .with_traffic(Arc::clone(&traffic));
     tracing::info!(host = %params.host, port = params.port, session = %session, "connecting");
     let handshake = Handshake::start(params);
-    let handle = async {
+    let (handle, traffic) = async {
         let socket = handshake.tcp(auth.keepalive.allowed_silence()).await?;
-        let stream = CountingStream::new(socket, Arc::clone(&traffic));
-        handshake
-            .connect(client_config(params, auth), stream, handler)
-            .await
+        exchange_keys(socket, &handshake, params, auth).await
     }
     .await
     .map_err(|err| {
