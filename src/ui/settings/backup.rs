@@ -296,15 +296,18 @@ impl Ctx {
         );
     }
 
-    /// A Choose File… answer: a pick is imported, a dismissal says nothing,
-    /// and a failure says why on the status line.
+    /// A Choose File… answer: a local pick is imported, a pick with no local
+    /// path says why it cannot be imported, a dismissal says nothing, and a
+    /// failure says why, on the status line.
     fn import_chosen(&self, source: ImportSource, answer: Result<gio::File, glib::Error>) {
         match chooser_answer(answer) {
-            Ok(Some(file)) => {
-                if let Some(path) = file.path() {
-                    self.import(source, &path);
-                }
-            }
+            Ok(Some(file)) => match file.path() {
+                Some(path) => self.import(source, &path),
+                None => self.status.set_text(&format!(
+                    "{} has no local path, so it cannot be imported",
+                    file.uri()
+                )),
+            },
             Ok(None) => {}
             Err(message) => self.status.set_text(&message),
         }
@@ -375,18 +378,23 @@ impl Ctx {
         );
     }
 
-    /// An Export… answer: a pick is written, a dismissal says nothing, and
-    /// a failure says why on the status line.
+    /// An Export… answer: a local pick is written, a pick with no local path
+    /// says nothing was exported, a dismissal says nothing, and a failure
+    /// says why, on the status line.
     fn export_chosen(&self, json: &str, answer: Result<gio::File, glib::Error>) {
-        let path = match chooser_answer(answer) {
-            Ok(Some(file)) => file.path(),
+        let file = match chooser_answer(answer) {
+            Ok(Some(file)) => file,
             Ok(None) => return,
             Err(message) => {
                 self.status.set_text(&message);
                 return;
             }
         };
-        let Some(path) = path else {
+        let Some(path) = file.path() else {
+            self.status.set_text(&format!(
+                "{} has no local path, so nothing was exported",
+                file.uri()
+            ));
             return;
         };
         match write_private(&path, json.as_bytes()) {
@@ -641,6 +649,26 @@ pub(in crate::ui) mod gtk_tests {
             status.text(),
             "before",
             "a dismissed Export leaves the status alone"
+        );
+
+        let remote = gio::File::for_uri("wayterm-test://host/x");
+        assert!(remote.path().is_none());
+        let uri = remote.uri();
+
+        ctx.import_chosen(ImportSource::SshConfig, Ok(remote.clone()));
+        let expected = format!("{uri} has no local path, so it cannot be imported");
+        assert_eq!(
+            status.text(),
+            expected.as_str(),
+            "an Import with no local path says so"
+        );
+
+        ctx.export_chosen("{}", Ok(remote));
+        let expected = format!("{uri} has no local path, so nothing was exported");
+        assert_eq!(
+            status.text(),
+            expected.as_str(),
+            "an Export with no local path says nothing was exported"
         );
     }
 
