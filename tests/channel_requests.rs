@@ -335,6 +335,25 @@ async fn an_unanswered_subsystem_request_is_not_waited_for_forever() {
     opened.expect("the channel");
 }
 
+/// A sidebar may go while that answer is still owed, and the channel is not to
+/// stay behind on the server.
+#[tokio::test]
+async fn a_caller_that_gives_up_on_the_subsystem_leaves_no_channel_open() {
+    let (conn, mut seen) = connect(Answer::Silence).await;
+    let caller = Arc::clone(&conn);
+    let opening = tokio::spawn(async move { caller.open_sftp_channel().await });
+    let asked = timeout(LIMIT, seen.recv()).await;
+    assert!(matches!(asked, Ok(Some(Seen::Subsystem))), "{asked:?}");
+    opening.abort();
+    // `conn` is still held, so nothing but the channel's own close is due.
+    let closed = timeout(LIMIT, seen.recv()).await;
+    assert!(
+        matches!(closed, Ok(Some(Seen::Closed))),
+        "the channel was left open: {closed:?}"
+    );
+    assert!(!conn.is_closed());
+}
+
 /// A terminal tab on a server giving `answer` to the terminal request and
 /// `shell` to the shell's: its output up to the shell's prompt.
 async fn terminal_output(answer: Answer, shell: Answer) -> String {

@@ -61,7 +61,10 @@ impl SSHTransport {
     /// requests ask for a reply, which the reader gets: waiting for one here
     /// would hang on a server that never sends it.
     async fn open_terminal(&self) -> Result<Channel<Msg>, TransportError> {
-        let channel = self.connection.open_session_channel().await?;
+        // Held until both are on their way, so that a connect given up first
+        // leaves no channel open on the server.
+        let mut opened = self.connection.open_unclaimed_session().await?;
+        let channel = opened.channel()?;
         channel
             .request_pty(
                 true,
@@ -86,7 +89,7 @@ impl SSHTransport {
             None => channel.request_shell(true).await,
         };
         started.map_err(TransportError::from_russh)?;
-        Ok(channel)
+        opened.claim()
     }
 }
 
