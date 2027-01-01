@@ -27,6 +27,19 @@ pub use keyring::{KeyringSource, KeyringTrouble, UnlockOnce};
 mod saved;
 pub use saved::{SavedCredential, SavedCredentials};
 
+/// The secret types (doc 05 §Credential chain), each the `secret_type`
+/// attribute of a keyring item. The values are stored in users' keyrings, so
+/// changing one orphans what was saved under it.
+pub mod secret_types {
+    pub const PASSWORD: &str = "password";
+    pub const KEY_PASSPHRASE: &str = "key_passphrase";
+    pub const VNC_PASSWORD: &str = "vnc_password";
+    pub const RDP_PASSWORD: &str = "rdp_password";
+
+    /// All of them: what a session can have in the keyring.
+    pub const ALL: [&str; 4] = [PASSWORD, KEY_PASSPHRASE, VNC_PASSWORD, RDP_PASSWORD];
+}
+
 /// One place credentials can come from, consulted in priority order.
 pub trait CredentialSource: Send + Sync {
     /// `None` when the source has nothing (or the user cancelled a prompt).
@@ -193,12 +206,6 @@ impl CredentialManager {
         secret: &Zeroizing<Vec<u8>>,
     ) -> Result<bool, CredentialError> {
         self.sources[saved.source].replace(&self.session_id, secret_type, &saved.secret, secret)
-    }
-
-    pub fn lookup(&self, session_id: &str, secret_type: &str) -> Option<Zeroizing<Vec<u8>>> {
-        self.sources
-            .iter()
-            .find_map(|source| source.lookup(session_id, secret_type))
     }
 
     /// Store in the first source able to; an error other than

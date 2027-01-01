@@ -1,11 +1,13 @@
 //! Removing a deleted session's secrets from the keyring (doc 05
 //! §Saving and deleting).
 
-use super::{CredentialError, CredentialSource, KeyringSource, KeyringTrouble, UnlockOnce};
+use super::{
+    CredentialError, CredentialSource, KeyringSource, KeyringTrouble, UnlockOnce, secret_types,
+};
 
 /// Every secret type a session can have in the keyring (doc 05
 /// §Keyring).
-const SECRET_TYPES: [&str; 4] = ["password", "key_passphrase", "vnc_password", "rdp_password"];
+const SECRET_TYPES: [&str; 4] = secret_types::ALL;
 
 /// Remove a deleted session's keyring entries, one per secret type. A
 /// failure is logged and the rest still run: keyring trouble never blocks
@@ -161,6 +163,9 @@ mod keyring_cleanup_tests {
             .unwrap_or_else(|| panic!("no warning about the secrets in: {output}"));
         assert!(line.contains("WARN"), "{line}");
         assert!(line.contains("session=42"), "{line}");
+        // The refused unlock is logged too, and no source comes after the
+        // keyring here.
+        assert!(!output.contains("next source"), "{output}");
     }
 
     #[test]

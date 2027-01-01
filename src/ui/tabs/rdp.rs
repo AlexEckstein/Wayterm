@@ -43,7 +43,7 @@ use crate::app::{default_db_path, start_successor};
 use crate::rdp::cert::{PROBE_FINGERPRINT, parse_seen_fingerprint};
 use crate::rdp::{RdpProcess, RdpProcessEvent, RdpSpec, changed_fingerprint};
 use crate::store::model::SessionConfig;
-use crate::transport::credentials::CredentialManager;
+use crate::transport::credentials::{CredentialManager, secret_types};
 use crate::transport::types::TransportState;
 use crate::ui::dialogs::auth::run_on_gtk_main_thread;
 use crate::ui::tabs::{
@@ -63,7 +63,7 @@ use x11::*;
 /// The RDP default port (display `:0`-style: 3389).
 pub const DEFAULT_PORT: u16 = 3389;
 /// Password secret type in the credential chain (doc 05).
-const PASSWORD_SECRET: &str = "rdp_password";
+const PASSWORD_SECRET: &str = secret_types::RDP_PASSWORD;
 /// Page data key for the process slot.
 const ENGINE_KEY: &str = "wayterm-rdp-engine";
 /// Page data key: the connect being started is for a window of its own.

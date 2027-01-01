@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
+use crate::transport::hop::tests::{hop, host_key, params};
 
 /// Outlives its connection, so tests can assert "was disconnected".
 type Flag = Arc<AtomicBool>;
@@ -21,14 +22,6 @@ impl PooledConnection for FakeConn {
     }
 }
 
-fn params(host: &str) -> ConnectParams {
-    ConnectParams {
-        host: host.to_string(),
-        port: 22,
-        username: "u".to_string(),
-    }
-}
-
 fn key(host: &str) -> PoolKey {
     PoolKey {
         params: params(host),
@@ -38,32 +31,11 @@ fn key(host: &str) -> PoolKey {
     }
 }
 
-fn host_key(key: &str) -> SessionHostKey {
-    SessionHostKey {
-        key_type: "ssh-ed25519".to_string(),
-        key: key.to_string(),
-    }
-}
-
 /// `key("a")` for a session trusting `keys`.
 fn trusting(keys: &[&str]) -> PoolKey {
     PoolKey {
         session_keys: keys.iter().map(|key| host_key(key)).collect(),
         ..key("a")
-    }
-}
-
-/// A hop under `policy` whose session trusts `keys`.
-fn hop(policy: crate::store::model::HostKeyPolicy, keys: &[&str]) -> HopAuth {
-    use crate::transport::hostkey::{HostKeyDecision, SessionKeySet};
-    HopAuth {
-        method: AuthMethod::None,
-        creds: CredentialManager::new(Vec::new()),
-        verifier: HostKeyVerifier::new(policy, Arc::new(|_| HostKeyDecision::Reject), None)
-            .with_session_keys(SessionKeySet::new(keys.iter().map(|key| host_key(key)))),
-        responder: None,
-        keepalive: Keepalive::default(),
-        compression: false,
     }
 }
 
@@ -402,107 +374,6 @@ async fn a_closed_connection_is_redialled_even_while_held() {
     assert!(Arc::ptr_eq(&again, &fresh));
 }
 
-#[test]
-fn keepalive_reads_stored_options_over_the_default() {
-    let options = |interval, count| SshOptions {
-        compression: false,
-        keepalive_interval: interval,
-        keepalive_count: count,
-        ssh_w_fallback: false,
-    };
-    let default = Keepalive::default();
-    assert_eq!(Keepalive::from_options(None), default);
-    assert_eq!(Keepalive::from_options(Some(&options(None, None))), default);
-    assert_eq!(
-        Keepalive::from_options(Some(&options(Some(30), Some(5)))),
-        Keepalive {
-            interval: Some(Duration::from_secs(30)),
-            max: 5,
-        }
-    );
-    assert_eq!(
-        Keepalive::from_options(Some(&options(Some(0), None))),
-        Keepalive {
-            interval: None,
-            max: default.max,
-        }
-    );
-}
-
-#[test]
-fn client_config_carries_the_keepalive_and_the_hosts_key_types() {
-    let dir = tempfile::tempdir().unwrap();
-    let known_hosts = dir.path().join("known_hosts");
-    std::fs::write(&known_hosts, "a ssh-rsa AAAAB3NzaC1yc2E\n").unwrap();
-    let auth = HopAuth {
-        method: AuthMethod::None,
-        creds: CredentialManager::new(Vec::new()),
-        verifier: HostKeyVerifier::new(
-            crate::store::model::HostKeyPolicy::Strict,
-            Arc::new(|_| crate::transport::hostkey::HostKeyDecision::Reject),
-            Some(Arc::from(known_hosts)),
-        ),
-        responder: None,
-        keepalive: Keepalive {
-            interval: Some(Duration::from_secs(7)),
-            max: 2,
-        },
-        compression: false,
-    };
-    let config = client_config(&params("a"), &auth);
-    assert_eq!(config.keepalive_interval, Some(Duration::from_secs(7)));
-    assert_eq!(config.keepalive_max, 2);
-    assert!(matches!(
-        config.preferred.key[0],
-        russh::keys::Algorithm::Rsa { .. }
-    ));
-    let unknown = client_config(&params("b"), &auth);
-    assert_eq!(unknown.preferred.key[0], Preferred::DEFAULT.key[0]);
-    let sha1 = russh::keys::Algorithm::Rsa { hash: None };
-    for config in [config, unknown] {
-        assert!(!config.preferred.key.contains(&sha1));
-    }
-}
-
-/// russh's own offer, in its order, plus groups 16 and 18 before group 14.
-#[test]
-fn client_config_offers_dh_groups_16_and_18_before_14() {
-    use russh::kex::{DH_G14_SHA256, DH_G16_SHA512, DH_G18_SHA512};
-    let auth = hop(crate::store::model::HostKeyPolicy::Strict, &[]);
-    let offer = client_config(&params("a"), &auth).preferred.kex.to_vec();
-    let at = offer
-        .iter()
-        .position(|name| *name == DH_G16_SHA512)
-        .unwrap();
-    assert_eq!(
-        offer[at..at + 3],
-        [DH_G16_SHA512, DH_G18_SHA512, DH_G14_SHA256]
-    );
-    let mut rest = offer;
-    rest.drain(at..at + 2);
-    assert_eq!(rest, *Preferred::DEFAULT.kex);
-}
-
-/// Off offers only `none`; on puts delayed zlib first and keeps `none`
-/// for servers without it.
-#[test]
-fn client_config_offers_compression_only_when_asked() {
-    use russh::compression::{NONE, ZLIB_LEGACY};
-    let off = hop(crate::store::model::HostKeyPolicy::Strict, &[]);
-    assert_eq!(
-        &*client_config(&params("a"), &off).preferred.compression,
-        &[NONE]
-    );
-    let on = HopAuth {
-        compression: true,
-        ..off
-    };
-    assert_eq!(
-        &*client_config(&params("a"), &on).preferred.compression,
-        &[ZLIB_LEGACY, NONE]
-    );
-}
-
 #[tokio::test]
 async fn dial_errors_propagate_and_leave_no_entry() {
     let sup = ConnectionSupervisor::<FakeConn>::new();
@@ -514,30 +385,6 @@ async fn dial_errors_propagate_and_leave_no_entry() {
 
     assert!(matches!(result, Err(TransportError::ConnectionFailed(_))));
     assert!(sup.lookup(&key("boom")).is_none());
-}
-
-#[test]
-fn connect_error_classifies_host_key_rejection() {
-    let rejected = connect_error(
-        "example.test",
-        HandlerError::HostKeyRejected("example.test".into()),
-    );
-    assert!(matches!(rejected, TransportError::HostKeyRejected(h) if h == "example.test"));
-
-    let unknown = connect_error("example.test", russh::Error::UnknownKey.into());
-    assert!(matches!(unknown, TransportError::HostKeyRejected(_)));
-
-    // A message that merely reads like a rejection is still a failure.
-    let lookalike = russh::Error::from(std::io::Error::other("host key rejected for x"));
-    let lookalike = connect_error("example.test", lookalike.into());
-    assert!(matches!(lookalike, TransportError::ConnectionFailed(_)));
-
-    let failed = connect_error("example.test", russh::Error::SendError.into());
-    assert!(matches!(failed, TransportError::ConnectionFailed(_)));
-    let certificate = connect_error("example.test", HandlerError::HostCertificate);
-    assert!(
-        matches!(certificate, TransportError::ConnectionFailed(m) if m.contains("certificate"))
-    );
 }
 
 /// The captured line holding `message`, or a panic showing all of them.

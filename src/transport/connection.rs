@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::transport::auth::{AuthConfig, AuthOutcome, ChallengeResponder, authenticate_chain};
-use crate::transport::credentials::CredentialManager;
+use crate::transport::credentials::{CredentialManager, secret_types};
 use crate::transport::handshake::{HandshakeTimeout, ServerClock};
 use crate::transport::hostkey::{HostKeyDecision, HostKeyFacts, HostKeyVerifier};
 use crate::transport::keys::{KeyError, KeyFile, inspect, unlock};
@@ -77,13 +77,20 @@ enum Open {
     DirectTcpip { host: String, port: u16 },
 }
 
-/// A channel on its way to the caller of an open, closed if it never gets
-/// there: one dropped without a close stays open on the server.
-struct Unclaimed(Option<Channel<Msg>>);
+/// A channel on its way to its caller, from the confirmation of its open until
+/// it is set up. Closed if it is dropped on the way: one dropped without a
+/// close stays open on the server.
+pub(crate) struct Unclaimed(Option<Channel<Msg>>);
 
 impl Unclaimed {
-    fn claim(mut self) -> Option<Channel<Msg>> {
-        self.0.take()
+    /// The channel, to set it up while it is held here.
+    pub(crate) fn channel(&mut self) -> Result<&mut Channel<Msg>, TransportError> {
+        self.0.as_mut().ok_or_else(gone)
+    }
+
+    /// The channel for good: from here on, closing it is the caller's part.
+    pub(crate) fn claim(mut self) -> Result<Channel<Msg>, TransportError> {
+        self.0.take().ok_or_else(gone)
     }
 }
 
@@ -96,6 +103,12 @@ impl Drop for Unclaimed {
             });
         }
     }
+}
+
+/// Only a released connection has no channel to give, and no caller lives to
+/// see that: each one holds the connection.
+fn gone() -> TransportError {
+    TransportError::from_russh(russh::Error::Disconnect)
 }
 
 impl SshConnection {
@@ -147,6 +160,12 @@ impl SshConnection {
     /// Shell/exec/PTY channels (`SSHTransport`, the SFTP sidebar's shell
     /// probes).
     pub async fn open_session_channel(&self) -> Result<Channel<Msg>, TransportError> {
+        self.open_unclaimed_session().await?.claim()
+    }
+
+    /// The same, still held, for a caller with more to ask of the channel
+    /// before it has one to close.
+    pub(crate) async fn open_unclaimed_session(&self) -> Result<Unclaimed, TransportError> {
         self.open(Open::Session).await
     }
 
@@ -160,7 +179,7 @@ impl SshConnection {
         port: u16,
     ) -> Result<Channel<Msg>, TransportError> {
         let host = host.to_string();
-        self.open(Open::DirectTcpip { host, port }).await
+        self.open(Open::DirectTcpip { host, port }).await?.claim()
     }
 
     /// Open a channel in a task of its own. A caller may give up while the
@@ -169,7 +188,7 @@ impl SshConnection {
     /// open on the server. The task sees the open through and closes such a
     /// channel. It holds the russh handle but not this connection, and ends
     /// when the connection is let go.
-    async fn open(&self, request: Open) -> Result<Channel<Msg>, TransportError> {
+    async fn open(&self, request: Open) -> Result<Unclaimed, TransportError> {
         let handle = Arc::clone(&self.handle);
         let released = self.released.clone();
         let opening = tokio::spawn(async move {
@@ -187,14 +206,9 @@ impl SshConnection {
             };
             released.run_until_cancelled(open).await
         });
-        // `None` once released, which no caller lives to see: each one holds
-        // the connection.
-        let gone = || TransportError::from_russh(russh::Error::Disconnect);
         match opening.await {
-            Ok(Some(opened)) => opened
-                .map_err(TransportError::from_russh)?
-                .claim()
-                .ok_or_else(gone),
+            Ok(Some(opened)) => opened.map_err(TransportError::from_russh),
+            // `None` once released.
             Ok(None) => Err(gone()),
             Err(failed) => Err(TransportError::ChannelError(failed.to_string())),
         }
@@ -204,7 +218,10 @@ impl SshConnection {
     /// turns it into a session with `into_stream()` (doc 07). A server that
     /// refuses the subsystem is an error.
     pub async fn open_sftp_channel(&self) -> Result<Channel<Msg>, TransportError> {
-        let mut channel = self.open_session_channel().await?;
+        // Held until the answer is in, so that a caller which gives up while it
+        // is owed, or a refusal, closes the channel.
+        let mut opened = self.open_unclaimed_session().await?;
+        let channel = opened.channel()?;
         channel
             .request_subsystem(true, "sftp")
             .await
@@ -228,11 +245,9 @@ impl SshConnection {
         .await;
         // No answer at all is left to the SFTP handshake.
         if let Ok(Err(why)) = answer {
-            // A channel dropped without a close stays open on the server.
-            let _ = channel.close().await;
             return Err(TransportError::ChannelError(why.into()));
         }
-        Ok(channel)
+        opened.claim()
     }
 
     /// Whether the session has ended: a server disconnect, or a dead link
@@ -383,10 +398,10 @@ fn key_passphrase(
     creds: &CredentialManager,
 ) -> Result<Zeroizing<Vec<u8>>, TransportError> {
     creds
-        .lookup_saved("key_passphrase")
+        .lookup_saved(secret_types::KEY_PASSPHRASE)
         .map(|saved| saved.secret)
         .filter(|saved| !is_wrong_passphrase(path, saved))
-        .or_else(|| creds.ask("key_passphrase"))
+        .or_else(|| creds.ask(secret_types::KEY_PASSPHRASE))
         .ok_or(TransportError::Cancelled)
 }
 

@@ -55,12 +55,18 @@ fn lookup_returns_the_first_hit_in_priority_order() {
     let mgr = CredentialManager::new(vec![
         MockSource::boxed("empty", None),
         MockSource::boxed("keyring", Some(b"keyring-pw")),
-        MockSource::boxed("prompt", Some(b"prompt-pw")),
+        MockSource::boxed("bitwarden", Some(b"vault-pw")),
+        Box::new(PromptSource::new(Arc::new(|_, _| Some(secret(b"typed"))))),
     ]);
-    assert_eq!(&*mgr.lookup("s", "password").unwrap(), b"keyring-pw");
+    assert_eq!(
+        &*mgr.lookup_saved("password").unwrap().secret,
+        b"keyring-pw"
+    );
+    assert_eq!(&*mgr.ask("password").unwrap(), b"typed");
 
     let empty = CredentialManager::new(vec![MockSource::boxed("a", None)]);
-    assert!(empty.lookup("s", "password").is_none());
+    assert!(empty.lookup_saved("password").is_none());
+    assert!(empty.ask("password").is_none());
 }
 
 #[test]
@@ -321,6 +327,10 @@ impl KeyringBackend for FakeKeyring {
         doomed: &dyn Fn(&Attributes) -> bool,
     ) -> Result<usize, String> {
         self.check_write()?;
+        // A search of a locked collection finds nothing to delete.
+        if self.shut() {
+            return Ok(0);
+        }
         if let Some(reason) = self.undeletable {
             return Err(reason.to_string());
         }
@@ -501,11 +511,19 @@ fn an_unreachable_keyring_is_a_miss_not_a_secret() {
     let source = keyring(&fake);
     assert!(source.lookup("42", "password").is_none());
 
-    let mgr = CredentialManager::new(vec![
-        Box::new(keyring(&fake)),
-        MockSource::boxed("prompt", Some(b"prompted")),
-    ]);
-    assert_eq!(&*mgr.lookup("42", "password").unwrap(), b"prompted");
+    // A saved session's manager: under the placeholder the keyring would
+    // not be asked at all.
+    let mgr = CredentialManager::for_session(
+        "42",
+        vec![
+            Box::new(keyring(&fake)),
+            Box::new(PromptSource::new(Arc::new(|_, _| {
+                Some(secret(b"prompted"))
+            }))),
+        ],
+    );
+    assert!(mgr.lookup_saved("password").is_none());
+    assert_eq!(&*mgr.ask("password").unwrap(), b"prompted");
 }
 
 /// The captured line holding `message`, or a panic showing all of them.

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
-use super::{BitwardenSource, CredentialSource, KeyringTrouble, PromptSource};
+use super::{BitwardenSource, CredentialSource, KeyringTrouble, PromptSource, secret_types};
 
 /// What the prompt says when the keyring cannot be reached.
 pub const KEYRING_UNAVAILABLE_HINT: &str = "Keyring unavailable — prompting for credentials.";
@@ -51,7 +51,7 @@ pub fn saved_sources(
 /// The masked field's label for `secret_type`.
 pub fn prompt_label(secret_type: &str) -> &'static str {
     match secret_type {
-        "key_passphrase" => "Passphrase: ",
+        secret_types::KEY_PASSPHRASE => "Passphrase: ",
         _ => "Password: ",
     }
 }

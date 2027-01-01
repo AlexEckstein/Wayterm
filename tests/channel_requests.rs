@@ -1,21 +1,24 @@
 //! The requests that set a channel up (RFC 4254 §6): what they ask for, and
-//! that a refused `sftp` subsystem, terminal or shell is reported. Runs
-//! against an in-process russh server; needs no sshd.
+//! that a refused `sftp` subsystem, terminal or shell is reported. Also that a
+//! link which dies while one is sending is given up on. Runs against an
+//! in-process russh server; needs no sshd.
 
 mod common;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
 use russh::{Channel, ChannelId, Pty};
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use wayterm::transport::connection::SshConnection;
 use wayterm::transport::ssh::SSHTransport;
-use wayterm::transport::supervisor::{ConnectParams, ConnectionSupervisor};
+use wayterm::transport::supervisor::{ConnectParams, ConnectionSupervisor, HopAuth, Keepalive};
 use wayterm::transport::types::{Transport, TransportEvent, TransportState};
 
 /// Far more than any answer in here takes.
@@ -153,12 +156,22 @@ async fn connect_with(
     answer: Answer,
     shell: Answer,
 ) -> (Arc<SshConnection>, mpsc::UnboundedReceiver<Seen>) {
+    let (seen, sightings) = mpsc::unbounded_channel();
+    let addr = serve(server::Config::default(), answer, shell, seen).await;
+    (dial(addr, common::password_auth("any")).await, sightings)
+}
+
+/// Where a server with `config` and a host key of its own listens.
+async fn serve(
+    mut config: server::Config,
+    answer: Answer,
+    shell: Answer,
+    seen: mpsc::UnboundedSender<Seen>,
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let mut config = server::Config::default();
     config.keys.push(common::host_key());
     let config = Arc::new(config);
-    let (seen, sightings) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let config = Arc::clone(&config);
@@ -175,16 +188,113 @@ async fn connect_with(
             });
         }
     });
+    addr
+}
+
+/// An authenticated connection to the server at `addr`.
+async fn dial(addr: SocketAddr, auth: HopAuth) -> Arc<SshConnection> {
     let params = ConnectParams {
         host: addr.ip().to_string(),
         port: addr.port(),
         username: "user".into(),
     };
-    let conn = ConnectionSupervisor::new()
-        .get_or_connect(&params, &common::password_auth("any"))
+    ConnectionSupervisor::new()
+        .get_or_connect(&params, &auth)
         .await
-        .expect("connect to the in-process server");
-    (conn, sightings)
+        .expect("connect to the in-process server")
+}
+
+/// Forwards one connection to `server` until the client has sent `after`
+/// bytes, then reads neither side again and keeps both open. To the client that
+/// is a link gone silently dead: no answer, no reset and no end of stream. The
+/// receiver hears when that happens.
+async fn dying_link(server: SocketAddr, after: usize) -> (SocketAddr, oneshot::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (died, death) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut server = TcpStream::connect(server).await.unwrap();
+        let (mut from_client, mut to_client) = client.split();
+        let (mut from_server, mut to_server) = server.split();
+        let upstream = async {
+            let mut buffer = [0; 16 * 1024];
+            let mut forwarded = 0;
+            while forwarded < after {
+                let read = from_client.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "the client hung up");
+                to_server.write_all(&buffer[..read]).await.unwrap();
+                forwarded += read;
+            }
+        };
+        tokio::select! {
+            () = upstream => {}
+            _ = tokio::io::copy(&mut from_server, &mut to_client) => {}
+        }
+        let _ = died.send(());
+        // Both sockets stay open for as long as this task holds them.
+        std::future::pending::<()>().await;
+    });
+    (addr, death)
+}
+
+/// russh sends its keepalives between writes only, so while one waits for room
+/// in the socket a dead link goes unnoticed by them: the socket's own limit
+/// has to end it (doc 04 §Keepalives).
+#[tokio::test]
+async fn a_link_that_dies_during_a_send_is_given_up_on() {
+    // More than the kernel buffers on both sides, so that the send is still
+    // writing when the link dies, and less than the channel's window, so that
+    // it is the socket it waits for.
+    const UPLOAD: usize = 32 << 20;
+    let mut config = server::Config::default();
+    config.window_size = 2 * UPLOAD as u32;
+    let (seen, _sightings) = mpsc::unbounded_channel();
+    let server = serve(config, Answer::Grant, Answer::Grant, seen).await;
+    let (link, death) = dying_link(server, 1 << 20).await;
+    let keepalive = Keepalive {
+        interval: Some(Duration::from_secs(1)),
+        max: 2,
+    };
+    let auth = HopAuth {
+        keepalive,
+        ..common::password_auth("any")
+    };
+    let conn = dial(link, auth).await;
+    let (tx, mut rx) = mpsc::channel::<TransportEvent>(16);
+    let mut transport = SSHTransport::new(Arc::clone(&conn), tx, 24, 80);
+    timeout(LIMIT, transport.connect())
+        .await
+        .expect("the terminal waited for the answer")
+        .expect("connected");
+    // Handed back, so that the transport and its reader outlive the send.
+    let sending = tokio::spawn(async move {
+        let sent = transport.write(&vec![b'x'; UPLOAD]).await;
+        (transport, sent)
+    });
+    timeout(LIMIT, death)
+        .await
+        .expect("the send never got under way")
+        .expect("the link");
+
+    // Three seconds of silence are all these keepalives allow.
+    let lost = timeout(2 * LIMIT, async {
+        loop {
+            match rx.recv().await.expect("an event") {
+                TransportEvent::ConnectionLost => break,
+                TransportEvent::DataReceived(_) | TransportEvent::StateChanged(_) => {}
+                ending => panic!("ended some other way: {ending:?}"),
+            }
+        }
+    })
+    .await;
+    lost.expect("the dead link was never given up on");
+    assert!(conn.is_closed());
+    let (_transport, sent) = timeout(LIMIT, sending)
+        .await
+        .expect("the send is still waiting")
+        .expect("its task");
+    assert!(sent.is_err(), "the send claims to have gone through");
 }
 
 #[tokio::test]
@@ -223,6 +333,25 @@ async fn an_unanswered_subsystem_request_is_not_waited_for_forever() {
     tokio::time::pause();
     let opened = opening.await.expect("its task");
     opened.expect("the channel");
+}
+
+/// A sidebar may go while that answer is still owed, and the channel is not to
+/// stay behind on the server.
+#[tokio::test]
+async fn a_caller_that_gives_up_on_the_subsystem_leaves_no_channel_open() {
+    let (conn, mut seen) = connect(Answer::Silence).await;
+    let caller = Arc::clone(&conn);
+    let opening = tokio::spawn(async move { caller.open_sftp_channel().await });
+    let asked = timeout(LIMIT, seen.recv()).await;
+    assert!(matches!(asked, Ok(Some(Seen::Subsystem))), "{asked:?}");
+    opening.abort();
+    // `conn` is still held, so nothing but the channel's own close is due.
+    let closed = timeout(LIMIT, seen.recv()).await;
+    assert!(
+        matches!(closed, Ok(Some(Seen::Closed))),
+        "the channel was left open: {closed:?}"
+    );
+    assert!(!conn.is_closed());
 }
 
 /// A terminal tab on a server giving `answer` to the terminal request and

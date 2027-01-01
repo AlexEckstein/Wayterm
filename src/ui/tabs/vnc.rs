@@ -42,7 +42,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::store::model::{SessionConfig, VncOptions};
-use crate::transport::credentials::CredentialManager;
+use crate::transport::credentials::{CredentialManager, secret_types};
 use crate::transport::types::TransportState;
 use crate::ui::tabs::{
     NO_HOST, credential_manager, current_gen, current_page, filled, page_store, publish_status,
@@ -492,11 +492,13 @@ enum Dial {
 /// prompt is raised, no connection opened and no engine started, and a
 /// handshake under way is dropped with its socket.
 fn dial(creds: &CredentialManager, attempt: &CancellationToken, host: &str, port: u16) -> Dial {
-    let saved = creds.lookup_saved("vnc_password").map(|saved| saved.secret);
+    let saved = creds
+        .lookup_saved(secret_types::VNC_PASSWORD)
+        .map(|saved| saved.secret);
     if attempt.is_cancelled() {
         return Dial::Cancelled;
     }
-    let password = saved.or_else(|| creds.ask("vnc_password"));
+    let password = saved.or_else(|| creds.ask(secret_types::VNC_PASSWORD));
     let Some(password) = password.filter(|_| !attempt.is_cancelled()) else {
         return Dial::Cancelled;
     };
