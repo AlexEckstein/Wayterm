@@ -287,9 +287,7 @@ impl SessionTab {
     pub(crate) fn status_session(page: &gtk4::Widget) -> Option<SessionInfo> {
         let state = existing_state(page)?;
         let session = state.session()?;
-        let jump = session
-            .jump_session_id
-            .filter(|_| TabType::of(&session.session_type) == TabType::Ssh)
+        let jump = dial::jump_id(&session)
             .and_then(|id| state.store.get()?.get_session(id).ok())
             .map(|jump| jump.name);
         Some(SessionInfo {

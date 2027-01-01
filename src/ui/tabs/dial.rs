@@ -155,7 +155,7 @@ impl Dial {
 
 /// The session `session` dials through. VNC, RDP, local and serial connect
 /// elsewhere, so only SSH has one.
-fn jump_id(session: &SessionConfig) -> Option<i64> {
+pub(super) fn jump_id(session: &SessionConfig) -> Option<i64> {
     session
         .jump_session_id
         .filter(|_| TabType::of(&session.session_type) == TabType::Ssh)
