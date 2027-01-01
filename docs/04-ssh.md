@@ -137,6 +137,15 @@ session closes. Unset fields default to 15 s and 3, so a link that dies
 silently (Wi-Fi gone: no FIN, no RST) is caught within about a minute. An
 interval of 0 turns probes off; a count of 0 probes without ever closing.
 
+russh looks to its keepalive timer only between writes, so one waiting for
+room in the socket, as in a large upload or paste, sends no probe. Each
+socket Wayterm dials therefore also gets `TCP_USER_TIMEOUT` (tcp(7)) of
+`keepalive_interval` × (`keepalive_count` + 1): the kernel ends it once what
+was sent has made no headway for that long, which also ends a connection to
+a server that answers but takes no data for that long. It is left alone
+when probes are off or never close. A target behind a jump host has no
+socket of its own and ends with the jump host's session.
+
 The closed session ends every channel without an exit status, so each
 tab's reader reports `ConnectionLost` and the reconnect policy applies
 (doc 03 §Reconnect). A shared connection runs the keepalives of the
@@ -965,6 +974,11 @@ Re-verify these when bumping a dependency; these APIs have moved before.
 - A redial or new tab that starts before keepalives catch a dead link is
   handed that connection and waits on it; once keepalives close it, the
   attempt fails and the next one dials fresh.
+- A link that dies during a send can go unnoticed far longer than an idle
+  one in two places where Wayterm has no socket to limit: behind a jump
+  host, between it and the target, until the jump host gives that connection
+  up; and over the `ssh -W` fallback until `ssh` does (its
+  `ServerAliveInterval`, else TCP's retransmissions).
 - Only Local forwards: Remote (`ssh -R`) and Dynamic (SOCKS, `ssh -D`)
   rules can be stored and are shown marked, but never start. No agent or
   X11 forwarding.

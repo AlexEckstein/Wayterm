@@ -249,6 +249,17 @@ impl Keepalive {
                 .map_or(default.max, |count| count as usize),
         }
     }
+
+    /// How long a server may stay silent before the keepalives give it up:
+    /// `interval` × (`max` + 1). `None` when they never do.
+    pub(crate) fn allowed_silence(&self) -> Option<Duration> {
+        let intervals = u32::try_from(self.max)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        self.interval
+            .filter(|_| self.max > 0)
+            .map(|interval| interval.saturating_mul(intervals))
+    }
 }
 
 /// Compression offers (doc 04 §Compression): delayed zlib as OpenSSH's
@@ -317,7 +328,7 @@ pub(crate) async fn dial_direct(
     tracing::info!(host = %params.host, port = params.port, session = %session, "connecting");
     let handshake = Handshake::start(params);
     let handle = async {
-        let socket = handshake.tcp().await?;
+        let socket = handshake.tcp(auth.keepalive.allowed_silence()).await?;
         let stream = CountingStream::new(socket, Arc::clone(&traffic));
         handshake
             .connect(client_config(params, auth), stream, handler)

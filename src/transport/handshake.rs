@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
@@ -75,14 +76,23 @@ impl<'a> Handshake<'a> {
     }
 
     /// The TCP connection to the server: its name looked up, then its
-    /// addresses tried in order.
-    pub(crate) async fn tcp(&self) -> Result<TcpStream, HandlerError> {
+    /// addresses tried in order. With `give_up_after`, the kernel ends it once
+    /// what was sent has made no headway for that long.
+    pub(crate) async fn tcp(
+        &self,
+        give_up_after: Option<Duration>,
+    ) -> Result<TcpStream, HandlerError> {
         let io = |err| HandlerError::Ssh(russh::Error::IO(err));
         let lookup = lookup_host((self.params.host.as_str(), self.params.port));
         let addresses: Vec<SocketAddr> = self.within(lookup).await?.map_err(io)?.collect();
-        self.within(self.first_to_accept(&addresses))
+        let socket = self
+            .within(self.first_to_accept(&addresses))
             .await?
-            .map_err(io)
+            .map_err(io)?;
+        if let Some(limit) = give_up_after {
+            set_user_timeout(&socket, limit);
+        }
+        Ok(socket)
     }
 
     /// Connect to the first of `addresses` that takes the connection. Each
@@ -139,6 +149,26 @@ impl<'a> Handshake<'a> {
             .await??;
         cut_on_drop.disarm();
         Ok(handle)
+    }
+}
+
+/// Set `TCP_USER_TIMEOUT` (tcp(7)): the kernel ends `socket` once what was
+/// sent on it has gone `limit` without being acknowledged, or without the other
+/// end making room for it. russh looks to its keepalives between writes only,
+/// so this is what ends a link that dies while one is under way. Best effort:
+/// without it TCP's own retransmissions give up, after some 15 minutes.
+fn set_user_timeout(socket: &TcpStream, limit: Duration) {
+    let millis = libc::c_int::try_from(limit.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: setsockopt(2) reads the `c_int` it is told the size of, during
+    // the call only, and `socket` keeps the descriptor open.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            std::ptr::from_ref(&millis).cast(),
+            size_of_val(&millis) as libc::socklen_t,
+        );
     }
 }
 

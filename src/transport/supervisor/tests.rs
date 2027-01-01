@@ -430,6 +430,22 @@ fn keepalive_reads_stored_options_over_the_default() {
 }
 
 #[test]
+fn keepalives_allow_one_interval_of_silence_more_than_they_count() {
+    let secs = Duration::from_secs;
+    let allowed = |interval, max| Keepalive { interval, max }.allowed_silence();
+    assert_eq!(Keepalive::default().allowed_silence(), Some(secs(60)));
+    assert_eq!(allowed(Some(secs(1)), 2), Some(secs(3)));
+    // Probes that are off, or that never close the session, limit nothing.
+    assert_eq!(allowed(None, 3), None);
+    assert_eq!(allowed(Some(secs(15)), 0), None);
+    // No count makes the time shorter by running over.
+    assert_eq!(
+        allowed(Some(secs(1)), usize::MAX),
+        Some(secs(u32::MAX.into()))
+    );
+}
+
+#[test]
 fn client_config_carries_the_keepalive_and_the_hosts_key_types() {
     let dir = tempfile::tempdir().unwrap();
     let known_hosts = dir.path().join("known_hosts");
