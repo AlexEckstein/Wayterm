@@ -184,8 +184,9 @@ current.
 ### Reconnect
 
 The reader emits `ConnectionLost` (over SSH, a silently dead link is
-caught by keepalives, doc 04 §Keepalives) and a tray alert is posted
-(§Tray). The drop starts a reconnect run. With `reconnect_on_drop` on
+caught by keepalives or, during a send, by a limit on the socket, doc 04
+§Keepalives) and a tray alert is posted (§Tray). The drop starts a
+reconnect run. With `reconnect_on_drop` on
 (the default) it retries on its own; off, it asks before each attempt
 ("Reconnect to `host`? (attempt N)", No / Reconnect), the first time once
 the first backoff is over. The question comes unasked, maybe while the user

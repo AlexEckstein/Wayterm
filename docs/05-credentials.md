@@ -30,7 +30,7 @@ the chain), `src/transport/credentials/keyring.rs` (the keyring),
 
 An SSH password session tries keys that need no typing between the saved
 sources and the prompt (doc 04 §Password sessions), so
-`CredentialManager` also exposes the two halves: `lookup_saved`, which
+`CredentialManager` walks the chain in two halves: `lookup_saved`, which
 remembers the source that answered, and `ask`. A key passphrase uses them
 too: the first hit is not the last word when a saved passphrase does not
 open the key file (it was changed with `ssh-keygen -p`, say), and the
