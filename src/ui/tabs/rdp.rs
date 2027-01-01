@@ -27,7 +27,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -359,20 +359,26 @@ fn first_contact(
         return Err(Dial::Cancelled);
     }
     let accepted = (env.ask)(host, port, &seen, cancel).ok_or(Dial::Cancelled)?;
-    if let Err(err) = rdp_trust_record(
+    record_trust(
         &env.db,
         &accepted.host,
         accepted.port,
         &accepted.fingerprint,
-    ) {
+    );
+    Ok(accepted.fingerprint)
+}
+
+/// Record the accepted certificate trust in `db` or warn; a failure to
+/// record does not stop the session.
+fn record_trust(db: &Path, host: &str, port: u16, fingerprint: &str) {
+    if let Err(err) = rdp_trust_record(db, host, port, fingerprint) {
         tracing::warn!(
-            host = %accepted.host,
-            port = accepted.port,
+            host = %host,
+            port = port,
             error = %err,
             "failed to record the RDP certificate's trust"
         );
     }
-    Ok(accepted.fingerprint)
 }
 
 /// Spawn the real session: the runner task owns a process lock guard only
@@ -688,15 +694,7 @@ fn changed_cert(attempt: &Attempt, stored: &str, seen: &str) {
     };
     match choice {
         ChangeChoice::UpdateAndRetry => {
-            let db = default_db_path();
-            if let Err(err) = rdp_trust_record(&db, &attempt.host, attempt.port, seen) {
-                tracing::warn!(
-                    host = %attempt.host,
-                    port = attempt.port,
-                    error = %err,
-                    "failed to record the RDP certificate's trust"
-                );
-            }
+            record_trust(&default_db_path(), &attempt.host, attempt.port, seen);
             start(&attempt.notebook, &page, &attempt.session, bump_gen(&page));
         }
         ChangeChoice::KeepRefusing => attempt.fail(
