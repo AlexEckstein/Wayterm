@@ -228,7 +228,7 @@ impl SessionTab {
         let (session, dropped_tmux) = duplicate::tab_config(session, held);
         let session = Rc::new(session);
         let page = page_content(&session);
-        let tab_label = build_tab_label(notebook, &page, &session);
+        let tab_label = build_tab_label(notebook, &page, &session.name);
         let page_num = notebook.append_page(&page, Some(&tab_label));
         notebook.set_current_page(Some(page_num));
         let state = state(&page);
@@ -668,16 +668,12 @@ fn page_content(session: &Rc<SessionConfig>) -> gtk4::Widget {
 }
 
 /// The tab label; closing asks first when the transport is live (doc 03
-/// §Lifecycle, `confirm_close`).
-fn build_tab_label(
-    notebook: &gtk4::Notebook,
-    page: &gtk4::Widget,
-    session: &SessionConfig,
-) -> gtk4::Widget {
+/// §Lifecycle, `confirm_close`) and removes a page with no session at once.
+fn build_tab_label(notebook: &gtk4::Notebook, page: &gtk4::Widget, name: &str) -> gtk4::Widget {
     let notebook = notebook.clone();
     // Weak: the label belongs to the notebook, which owns the page.
     let page = page.downgrade();
-    label::build_tab_label(&session.name, move || {
+    label::build_tab_label(name, move || {
         if let Some(page) = page.upgrade() {
             request_close_page(&notebook, &page);
         }

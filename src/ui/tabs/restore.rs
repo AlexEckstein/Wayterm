@@ -1,6 +1,6 @@
 //! Keeping the open-tab list saved and reopening it at launch (doc 03
-//! §Restoring tabs). [`super::state`] owns the format and every
-//! display-free decision; this is the notebook side.
+//! §Restoring tabs). [`crate::store::open_tabs`] owns the stored format and
+//! [`super::state`] the display-free ordering rules; this is the notebook side.
 //!
 //! Saves happen on tab open, close, and rename, debounced so a rename is
 //! one write rather than one per keystroke, and once more on exit. Restored
@@ -17,7 +17,7 @@ use gtk4::prelude::*;
 
 use crate::store::SessionStore;
 use crate::ui::dialogs::host_picker::{LOCAL_SHELL_ID, local_shell_session};
-use crate::ui::tabs::label::{self, build_tab_label};
+use crate::ui::tabs::label;
 use crate::ui::tabs::state::{self, PageInfo, TabState};
 use crate::ui::tabs::{SessionTab, session_id_of};
 use crate::ui::widgets::{centered_label, data, set_data};
@@ -202,12 +202,7 @@ impl TabPersistence {
     fn open_detached(&self, label: &str) -> gtk4::Widget {
         let content: gtk4::Widget =
             centered_label(&format!("{label}\nrestored without a live session")).upcast();
-        let (notebook, page) = (self.notebook.clone(), content.clone());
-        let tab_label = build_tab_label(label, move || {
-            if let Some(page_num) = notebook.page_num(&page) {
-                notebook.remove_page(Some(page_num));
-            }
-        });
+        let tab_label = super::build_tab_label(&self.notebook, &content, label);
         self.notebook.append_page(&content, Some(&tab_label));
         content
     }
@@ -298,6 +293,53 @@ pub(in crate::ui) mod gtk_tests {
         // A blank label keeps the session's name, so no tab is nameless.
         assert_eq!(shown_names(&notebook), ["build box", "web logs", "web"]);
         close_all(&notebook);
+
+        a_restored_sessionless_tabs_close_button_removes_it();
+    }
+
+    /// A restored tab with no session behind it closes from its label's
+    /// close button at once, without a confirmation dialog.
+    fn a_restored_sessionless_tabs_close_button_removes_it() {
+        let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+        store
+            .save_open_tabs(&[TabState::detached("scratch", 42, 0)])
+            .unwrap();
+        let (notebook, tabs) = notebook_with_home(&store);
+        assert_eq!(tabs.restore(), 1);
+        assert_eq!(notebook.n_pages(), 2);
+
+        let page = notebook.nth_page(Some(1)).expect("the restored tab");
+        let tab_label = notebook.tab_label(&page).expect("its tab label");
+        assert_eq!(
+            label::name_label(&tab_label)
+                .map(|label| label.text().to_string())
+                .as_deref(),
+            Some("scratch")
+        );
+        let close = close_button_in(&tab_label).expect("a close button in the label");
+        close.emit_clicked();
+
+        assert_eq!(notebook.n_pages(), 1, "the close button left the tab open");
+        assert!(notebook.page_num(&page).is_none());
+
+        close_all(&notebook);
+        tabs.flush();
+    }
+
+    fn close_button_in(root: &gtk4::Widget) -> Option<gtk4::Button> {
+        if let Some(button) = root.downcast_ref::<gtk4::Button>()
+            && button.tooltip_text().as_deref() == Some("Close tab")
+        {
+            return Some(button.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(node) = child {
+            if let Some(button) = close_button_in(&node) {
+                return Some(button);
+            }
+            child = node.next_sibling();
+        }
+        None
     }
 
     /// Rename Tab on `tab_label`: type `typed`, if anything, and press OK.
