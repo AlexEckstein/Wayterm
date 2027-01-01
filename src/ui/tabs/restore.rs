@@ -1,6 +1,6 @@
 //! Keeping the open-tab list saved and reopening it at launch (doc 03
-//! §Restoring tabs). [`super::state`] owns the format and every
-//! display-free decision; this is the notebook side.
+//! §Restoring tabs). [`crate::store::open_tabs`] owns the stored format and
+//! [`super::state`] the display-free ordering rules; this is the notebook side.
 //!
 //! Saves happen on tab open, close, and rename, debounced so a rename is
 //! one write rather than one per keystroke, and once more on exit. Restored
@@ -17,7 +17,7 @@ use gtk4::prelude::*;
 
 use crate::store::SessionStore;
 use crate::ui::dialogs::host_picker::{LOCAL_SHELL_ID, local_shell_session};
-use crate::ui::tabs::label::{self, build_tab_label};
+use crate::ui::tabs::label;
 use crate::ui::tabs::state::{self, PageInfo, TabState};
 use crate::ui::tabs::{SessionTab, session_id_of};
 use crate::ui::widgets::{centered_label, data, set_data};
@@ -155,7 +155,7 @@ impl TabPersistence {
         let Some(tab_label) = self.notebook.tab_label(&content) else {
             return;
         };
-        for label in labels_in(&tab_label) {
+        if let Some(label) = label::name_label(&tab_label) {
             let weak = Rc::downgrade(self);
             label.connect_notify_local(Some("text"), move |_, _| {
                 if let Some(this) = weak.upgrade() {
@@ -202,12 +202,7 @@ impl TabPersistence {
     fn open_detached(&self, label: &str) -> gtk4::Widget {
         let content: gtk4::Widget =
             centered_label(&format!("{label}\nrestored without a live session")).upcast();
-        let (notebook, page) = (self.notebook.clone(), content.clone());
-        let (tab_label, _) = build_tab_label(label, move || {
-            if let Some(page_num) = notebook.page_num(&page) {
-                notebook.remove_page(Some(page_num));
-            }
-        });
+        let tab_label = super::build_tab_label(&self.notebook, &content, label);
         self.notebook.append_page(&content, Some(&tab_label));
         content
     }
@@ -219,7 +214,7 @@ impl TabPersistence {
         let tab_label = self.notebook.tab_label(&content);
         let shown = tab_label
             .as_ref()
-            .and_then(|tab_label| labels_in(tab_label).into_iter().next())
+            .and_then(label::name_label)
             .map(|label| label.text().to_string())
             .filter(|text| !text.trim().is_empty());
         let renamed = shown.is_some() && tab_label.as_ref().is_some_and(label::has_given_name);
@@ -235,17 +230,6 @@ impl TabPersistence {
             created_at: data::<i64>(&content, TAB_CREATED_AT_KEY).unwrap_or_else(state::now_ms),
         })
     }
-}
-
-/// Every `Label` at or below `widget`, depth first.
-fn labels_in(widget: &gtk4::Widget) -> Vec<gtk4::Label> {
-    let mut found: Vec<gtk4::Label> = widget.downcast_ref().cloned().into_iter().collect();
-    let mut child = widget.first_child();
-    while let Some(node) = child {
-        found.extend(labels_in(&node));
-        child = node.next_sibling();
-    }
-    found
 }
 
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
@@ -269,7 +253,7 @@ pub(in crate::ui) mod gtk_tests {
         (1..notebook.n_pages())
             .filter_map(|page_num| notebook.nth_page(Some(page_num)))
             .filter_map(|page| notebook.tab_label(&page))
-            .map(|tab_label| labels_in(&tab_label)[0].text().into())
+            .filter_map(|tab_label| label::name_label(&tab_label).map(|label| label.text().into()))
             .collect()
     }
 
@@ -309,6 +293,53 @@ pub(in crate::ui) mod gtk_tests {
         // A blank label keeps the session's name, so no tab is nameless.
         assert_eq!(shown_names(&notebook), ["build box", "web logs", "web"]);
         close_all(&notebook);
+
+        a_restored_sessionless_tabs_close_button_removes_it();
+    }
+
+    /// A restored tab with no session behind it closes from its label's
+    /// close button at once, without a confirmation dialog.
+    fn a_restored_sessionless_tabs_close_button_removes_it() {
+        let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+        store
+            .save_open_tabs(&[TabState::detached("scratch", 42, 0)])
+            .unwrap();
+        let (notebook, tabs) = notebook_with_home(&store);
+        assert_eq!(tabs.restore(), 1);
+        assert_eq!(notebook.n_pages(), 2);
+
+        let page = notebook.nth_page(Some(1)).expect("the restored tab");
+        let tab_label = notebook.tab_label(&page).expect("its tab label");
+        assert_eq!(
+            label::name_label(&tab_label)
+                .map(|label| label.text().to_string())
+                .as_deref(),
+            Some("scratch")
+        );
+        let close = close_button_in(&tab_label).expect("a close button in the label");
+        close.emit_clicked();
+
+        assert_eq!(notebook.n_pages(), 1, "the close button left the tab open");
+        assert!(notebook.page_num(&page).is_none());
+
+        close_all(&notebook);
+        tabs.flush();
+    }
+
+    fn close_button_in(root: &gtk4::Widget) -> Option<gtk4::Button> {
+        if let Some(button) = root.downcast_ref::<gtk4::Button>()
+            && button.tooltip_text().as_deref() == Some("Close tab")
+        {
+            return Some(button.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(node) = child {
+            if let Some(button) = close_button_in(&node) {
+                return Some(button);
+            }
+            child = node.next_sibling();
+        }
+        None
     }
 
     /// Rename Tab on `tab_label`: type `typed`, if anything, and press OK.
@@ -375,6 +406,61 @@ pub(in crate::ui) mod gtk_tests {
         tabs.restore();
         assert_eq!(shown_names(&notebook), ["shop", "logs"]);
         close_all(&notebook);
+
+        a_rename_is_saved_from_the_name_label();
+    }
+
+    /// A rename of a session tab's name label is saved under the new name,
+    /// marked as given by the user.
+    fn a_rename_is_saved_from_the_name_label() {
+        let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+        let mut session = SessionConfig {
+            name: "web".into(),
+            session_type: SessionType::VNC,
+            ..Default::default()
+        };
+        session.id = store.insert_session(&session).unwrap();
+
+        let (notebook, tabs) = notebook_with_home(&store);
+        tabs.install();
+        let page = SessionTab::open(&notebook, &session, &store);
+        tabs.flush();
+
+        let tab_label = notebook.tab_label(&page).expect("a tab label");
+        rename(&tab_label, Some("logs"));
+
+        let states = tabs.current_states();
+        assert_eq!(states.len(), 1);
+        assert_eq!(
+            (states[0].label.as_str(), states[0].renamed),
+            ("logs", true)
+        );
+        tabs.flush();
+        let saved = store.load_open_tabs().expect("saved tabs");
+        assert_eq!(saved.len(), 1);
+        assert_eq!((saved[0].label.as_str(), saved[0].renamed), ("logs", true));
+
+        name_label_on_built_and_bare_labels();
+
+        close_all(&notebook);
+        tabs.flush();
+    }
+
+    /// `name_label` finds the name label of a label built by
+    /// `build_tab_label`, and returns `None` for a bare `GtkLabel` or a
+    /// label box that did not come from `build_tab_label`.
+    fn name_label_on_built_and_bare_labels() {
+        let built = label::build_tab_label("start", || {});
+        let name = label::name_label(&built).expect("the built label's name label");
+        assert_eq!(name.text(), "start");
+        label::give_name(&built, "given");
+        assert_eq!(label::name_label(&built).unwrap().text(), "given");
+
+        let bare = gtk4::Label::new(Some("bare"));
+        assert!(label::name_label(bare.upcast_ref()).is_none());
+        let plain_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        plain_box.append(&bare);
+        assert!(label::name_label(plain_box.upcast_ref()).is_none());
     }
 
     /// A row that is there but cannot be read, as one a newer version wrote,

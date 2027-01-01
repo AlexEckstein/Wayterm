@@ -153,10 +153,13 @@ for anyone else, or nothing is opened. An empty or relative
 `XDG_CACHE_HOME` counts as unset, and `~/.cache` is used; without that or
 an absolute `HOME` there is no such place, and a shared temporary directory
 is never used.
-The copies are removed when the tab closes, or its session turns out to
-be a jumped one: a later save has nowhere to go, and fails in the editor
-rather than landing in a file nobody uploads. Whatever is left is removed
-when Wayterm starts and when it quits.
+The copies are removed when the tab closes, and so are copies with
+nothing unsent when the session turns out to be a jumped one: a later
+save has nowhere to go, and fails in the editor rather than landing in a
+file nobody uploads. A copy holding edits the server lacks is kept and
+stays watched on a jumped session, its file and path named beside the
+jump notice, and is uploaded when the tab later connects without a jump
+host. Whatever is left is removed when Wayterm starts and when it quits.
 
 Opening needs no new `SftpCommand`: it is a `Download`, then an `Upload`
 per save.
@@ -338,6 +341,10 @@ Rules both sources share:
 - A directory the SFTP user cannot list shows the usual inline error and
   leaves the listing where it was. A foreground process the probe cannot
   read (`su`, `sudo`) leaves the answer at the shell's own directory.
+- While a listing is unanswered, shell moves do not queue more listings:
+  only the newest reported directory is asked for once it answers, while a
+  directory the user opens by hand is listed at once and drops that
+  remembered one.
 
 Where probing cannot work, a prompt hook sending OSC 7 still does, e.g.
 bash's `PROMPT_COMMAND='printf "\e]7;file://%s%s\a" "$HOSTNAME" "$PWD"'`

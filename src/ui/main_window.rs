@@ -57,14 +57,8 @@ struct StatusRouter {
 }
 
 impl StatusRouter {
-    fn current(&self) -> Option<gtk4::Widget> {
-        self.notebook
-            .current_page()
-            .and_then(|num| self.notebook.nth_page(Some(num)))
-    }
-
     fn push(&mut self, page: &gtk4::Widget, status: PageStatus) {
-        if self.current().as_ref() == Some(page) {
+        if current_page(&self.notebook).as_ref() == Some(page) {
             self.show(page, status);
         }
     }
@@ -112,7 +106,7 @@ impl StatusRouter {
             .last
             .clone()
             .map(|(page, _)| page)
-            .or_else(|| self.current())
+            .or_else(|| current_page(&self.notebook))
         else {
             return;
         };

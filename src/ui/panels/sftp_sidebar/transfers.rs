@@ -66,36 +66,59 @@ impl Transfer {
     }
 }
 
-/// The local paths of `files`; one without a path is skipped.
-fn local_paths(files: impl IntoIterator<Item = gio::File>) -> Vec<String> {
-    let paths = files.into_iter().filter_map(|file| file.path());
-    paths
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect()
-}
-
 impl SidebarInner {
+    /// The local paths of `files`; each file without one is named in the
+    /// error line, and the rest are returned to be transferred.
+    pub(super) fn local_paths(&self, files: impl IntoIterator<Item = gio::File>) -> Vec<String> {
+        let mut paths = Vec::new();
+        let mut skipped = Vec::new();
+        for file in files {
+            if let Some(path) = file.path() {
+                paths.push(path.to_string_lossy().into_owned());
+            } else {
+                skipped.push(format!("{} has no local path", file.uri()));
+            }
+        }
+        if !skipped.is_empty() {
+            self.set_error(&skipped.join("; "));
+        }
+        paths
+    }
+
     /// Uploads from drops, as `GdkFileList` and as `text/uri-list`:
     /// gtk4-rs does not bind the one-target multi-type API.
     pub(super) fn connect_drops(self: &Rc<Self>) {
-        self.accept_drops(gdk::FileList::static_type(), |value| {
-            let list = value.get::<gdk::FileList>();
-            list.map(|list| local_paths(list.files()))
+        self.accept_drops(gdk::FileList::static_type(), |inner, value| {
+            value
+                .get::<gdk::FileList>()
+                .map(|list| inner.local_paths(list.files()))
                 .unwrap_or_default()
         });
-        self.accept_drops(glib::Type::STRING, |value| {
-            let text = value.get::<String>();
-            text.map(|text| parse_uri_list(&text)).unwrap_or_default()
+        self.accept_drops(glib::Type::STRING, |_, value| {
+            value
+                .get::<String>()
+                .map(|text| parse_uri_list(&text))
+                .unwrap_or_default()
         });
     }
 
-    fn accept_drops(self: &Rc<Self>, kind: glib::Type, paths: fn(&glib::Value) -> Vec<String>) {
+    fn accept_drops(
+        self: &Rc<Self>,
+        kind: glib::Type,
+        paths: fn(&SidebarInner, &glib::Value) -> Vec<String>,
+    ) {
         let target = gtk4::DropTarget::new(kind, gdk::DragAction::COPY);
-        let upload = self
-            .weakly(|inner, paths: Vec<String>| inner.queue_uploads(&inner.current_dir(), paths));
+        let weak = Rc::downgrade(self);
         target.connect_drop(move |_, value, _, _| {
-            let paths = paths(value);
-            !paths.is_empty() && upload(paths).is_some()
+            let Some(inner) = weak.upgrade() else {
+                return false;
+            };
+            let paths = paths(&inner, value);
+            if paths.is_empty() {
+                return false;
+            }
+            inner.queue_uploads(&inner.current_dir(), paths);
+            true
         });
         self.widgets.column_view.add_controller(target);
     }
@@ -269,7 +292,10 @@ impl SidebarInner {
             Ok(Some(files)) => {
                 let files = (0..files.n_items()).filter_map(|index| files.item(index));
                 let files = files.filter_map(|object| object.downcast::<gio::File>().ok());
-                sidebar.queue_uploads(&dir, local_paths(files));
+                let paths = sidebar.local_paths(files);
+                if !paths.is_empty() {
+                    sidebar.queue_uploads(&dir, paths);
+                }
             }
             // Dismissed, like any cancel: nothing is uploaded.
             Ok(None) => {}
@@ -291,18 +317,27 @@ impl SidebarInner {
             .initial_name(name.as_str())
             .modal(true)
             .build();
-        let sidebar = Rc::clone(self);
         dialog.save(
             Some(&parent),
             gio::Cancellable::NONE,
-            move |result| match chooser_answer(result) {
-                Ok(file) => {
-                    if let Some(local) = local_paths(file).pop() {
-                        sidebar.download(remote, local);
-                    }
-                }
-                Err(message) => sidebar.set_error(&message),
-            },
+            self.download_answer(remote),
         );
+    }
+
+    /// What to do with the answer of the download chooser.
+    pub(super) fn download_answer(
+        self: &Rc<Self>,
+        remote: String,
+    ) -> impl FnOnce(Result<gio::File, glib::Error>) + 'static {
+        let sidebar = Rc::clone(self);
+        move |result| match chooser_answer(result) {
+            Ok(Some(file)) => {
+                if let Some(local) = sidebar.local_paths([file]).into_iter().next() {
+                    sidebar.download(remote, local);
+                }
+            }
+            Ok(None) => {}
+            Err(message) => sidebar.set_error(&message),
+        }
     }
 }

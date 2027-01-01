@@ -110,8 +110,9 @@ pub(crate) fn show_failure(
     publish_status(page, TransportState::Error(message.to_string()), host, port);
 }
 
-/// The error message with Retry and Close Tab.
-// used by ui::tabs::vnc and ui::tabs::rdp
+/// The error message with Retry and Close Tab. Callers that also publish
+/// the failure to the status bar go through [`show_failure`], which calls
+/// this.
 pub(crate) fn show_error_view(
     notebook: &gtk4::Notebook,
     page: &gtk4::Widget,

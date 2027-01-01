@@ -55,6 +55,7 @@ pub(crate) mod key_offer;
 pub mod label;
 mod local;
 mod monitor;
+mod page_sidebar;
 pub mod rdp;
 pub mod resilience;
 pub mod restore;
@@ -74,7 +75,7 @@ use terminal::close_terminal;
 // used by ui::tabs::vnc and ui::tabs::rdp
 pub(crate) use views::{
     connecting_view, notice_view, set_terminal_area, show_connecting_view, show_disconnected,
-    show_error_view, show_failure,
+    show_failure,
 };
 
 /// Page data key: the tab's [`PageState`].
@@ -227,7 +228,7 @@ impl SessionTab {
         let (session, dropped_tmux) = duplicate::tab_config(session, held);
         let session = Rc::new(session);
         let page = page_content(&session);
-        let tab_label = build_tab_label(notebook, &page, &session);
+        let tab_label = build_tab_label(notebook, &page, &session.name);
         let page_num = notebook.append_page(&page, Some(&tab_label));
         notebook.set_current_page(Some(page_num));
         let state = state(&page);
@@ -238,13 +239,13 @@ impl SessionTab {
         (page, dropped_tmux)
     }
     pub fn sidebar_for_page(page: &gtk4::Widget) -> Option<SftpSidebar> {
-        ssh::sidebar_of(page)
+        page_sidebar::sidebar_of(page)
     }
 
     /// Give `page` its sidebar; the side dock hosts it while the page is
     /// current.
     pub(in crate::ui) fn set_sidebar_for_page(page: &gtk4::Widget, sidebar: SftpSidebar) {
-        ssh::set_sidebar(page, sidebar);
+        page_sidebar::set_sidebar(page, sidebar);
     }
 
     /// The last state `page` published, if it is a session tab.
@@ -286,9 +287,7 @@ impl SessionTab {
     pub(crate) fn status_session(page: &gtk4::Widget) -> Option<SessionInfo> {
         let state = existing_state(page)?;
         let session = state.session()?;
-        let jump = session
-            .jump_session_id
-            .filter(|_| TabType::of(&session.session_type) == TabType::Ssh)
+        let jump = dial::jump_id(&session)
             .and_then(|id| state.store.get()?.get_session(id).ok())
             .map(|jump| jump.name);
         Some(SessionInfo {
@@ -542,7 +541,7 @@ fn install_teardown_on_remove(notebook: &gtk4::Notebook) {
             // deterministically (`close_tab` removes the page, so it
             // lands here too).
             ssh::stop_forward_engine(page);
-            ssh::detach_sidebar(page);
+            page_sidebar::detach_sidebar(page);
             resilience::teardown_tab(tab_id);
         }
         terminal::focus_after_close(notebook);
@@ -663,27 +662,22 @@ fn page_content(session: &Rc<SessionConfig>) -> gtk4::Widget {
         .tab_id
         .set(NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed));
     if session.session_type.has_file_sidebar() {
-        ssh::install_sidebar(&page, session.session_type == SessionType::LocalShell);
+        page_sidebar::install_sidebar(&page, session.session_type == SessionType::LocalShell);
     }
     page
 }
 
 /// The tab label; closing asks first when the transport is live (doc 03
-/// §Lifecycle, `confirm_close`).
-fn build_tab_label(
-    notebook: &gtk4::Notebook,
-    page: &gtk4::Widget,
-    session: &SessionConfig,
-) -> gtk4::Widget {
+/// §Lifecycle, `confirm_close`) and removes a page with no session at once.
+fn build_tab_label(notebook: &gtk4::Notebook, page: &gtk4::Widget, name: &str) -> gtk4::Widget {
     let notebook = notebook.clone();
     // Weak: the label belongs to the notebook, which owns the page.
     let page = page.downgrade();
-    let (label, _) = label::build_tab_label(&session.name, move || {
+    label::build_tab_label(name, move || {
         if let Some(page) = page.upgrade() {
             request_close_page(&notebook, &page);
         }
-    });
-    label
+    })
 }
 
 /// Close `page` as its close button does: a session tab asks first while

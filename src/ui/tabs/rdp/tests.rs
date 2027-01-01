@@ -332,17 +332,20 @@ fn a_stored_pin_starts_the_session_with_no_probe_and_no_question() {
 
 #[test]
 fn an_unreadable_trust_store_starts_nothing() {
-    // A directory where the database should be.
-    let dialed = dial_stand_ins(Closed::Never, true, |db| {
-        std::fs::create_dir(db).expect("a directory");
-    });
-    assert!(
-        matches!(&dialed.end, End::Failed(why) if why.starts_with("RDP trust store unreadable")),
-        "{:?}",
-        dialed.end
-    );
-    assert_eq!(dialed.runs, []);
-    assert_eq!(dialed.asked, 0);
+    // A directory where the database should be, with or without a saved
+    // password: nothing is asked and nothing is run before the refusal.
+    for saved in [false, true] {
+        let dialed = dial_stand_ins(Closed::Never, saved, |db| {
+            std::fs::create_dir(db).expect("a directory");
+        });
+        assert!(
+            matches!(&dialed.end, End::Failed(why) if why.starts_with("RDP trust store unreadable")),
+            "{saved}: {:?}",
+            dialed.end
+        );
+        assert_eq!(dialed.runs, [], "saved password: {saved}");
+        assert_eq!(dialed.asked, 0, "saved password: {saved}");
+    }
 }
 
 #[test]

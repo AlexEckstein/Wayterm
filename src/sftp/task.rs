@@ -374,7 +374,7 @@ async fn list_dir(
     Ok(result)
 }
 
-/// russh-sftp 3 splits removal into file/dir calls, so stat first.
+/// russh-sftp 4 splits removal into file/dir calls, so stat first.
 async fn delete(sftp: &SftpSession, path: &str) -> Result<(), String> {
     let attrs = sftp.symlink_metadata(path).await.map_err(text)?;
     if attrs.is_dir() {

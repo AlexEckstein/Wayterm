@@ -285,11 +285,11 @@ pub(in crate::ui) fn opened_files_survive_a_reconnect() {
     let (old, mut rx) = editing_sidebar(tmp.path());
     let local = open_notes(&old, &mut rx, b"from the server");
 
-    let next = SftpSidebar::new();
-    next.adopt_open_files(&old);
-    old.detach();
+    let next = old.hand_over();
     drop(old);
     assert!(local.exists(), "the copy went with the old session");
+    assert!(next.is_shown(), "a shown sidebar's replacement is shown");
+    assert!(next.is_following(), "following did not carry over");
 
     std::fs::write(&local, b"saved while disconnected").unwrap();
     spin(|| next.inner.state.borrow().error.is_some());
@@ -354,6 +354,66 @@ pub(in crate::ui) fn follow_checkbox_toggles_following() {
     sidebar.set_following(true);
     assert!(inner.widgets.follow_check.is_active());
     assert_eq!(sidebar.path_text(), "/var/log", "ticked: catches up");
+
+    shell_reports_wait_for_one_listing();
+}
+
+/// While a listing is on its way, shell reports remember only the newest
+/// directory and ask for it when that listing answers. A directory opened
+/// by hand is asked for at once and not replaced by an older report.
+fn shell_reports_wait_for_one_listing() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let sidebar = SftpSidebar::new();
+    sidebar.attach_client(SftpClient::from_parts(
+        tx,
+        tokio_util::sync::CancellationToken::new(),
+    ));
+
+    sidebar.follow_shell("/one".into());
+    sidebar.follow_shell("/two".into());
+    sidebar.follow_shell("/three".into());
+    settle();
+    let (path, first) = expect_listing(&mut rx);
+    assert_eq!(path, "/one");
+    assert!(rx.try_recv().is_err(), "queued a listing per report");
+
+    first.send(Ok(Vec::new())).unwrap();
+    settle();
+    let (path, third) = expect_listing(&mut rx);
+    assert_eq!(path, "/three", "not the newest directory remembered");
+    third.send(Ok(Vec::new())).unwrap();
+    settle();
+    assert!(rx.try_recv().is_err(), "asked for an older report too");
+
+    // An older report is dropped when the user opens a directory by hand.
+    sidebar.follow_shell("/four".into());
+    sidebar.follow_shell("/five".into());
+    settle();
+    let (path, four) = expect_listing(&mut rx);
+    assert_eq!(path, "/four");
+    assert!(
+        rx.try_recv().is_err(),
+        "/five asked for while /four is pending"
+    );
+
+    sidebar.inner.widgets.path_entry.set_text("/manual");
+    sidebar
+        .inner
+        .widgets
+        .path_entry
+        .emit_by_name::<()>("activate", &[]);
+    let (path, manual) = expect_listing(&mut rx);
+    assert_eq!(path, "/manual", "the user's directory waited");
+
+    four.send(Ok(Vec::new())).unwrap();
+    manual.send(Ok(Vec::new())).unwrap();
+    settle();
+    assert!(
+        rx.try_recv().is_err(),
+        "an older shell report replaced the directory opened by hand"
+    );
+    sidebar.detach();
+    settle();
 }
 
 /// A local tab's sidebar reads nothing until it is shown. Then it
@@ -809,6 +869,89 @@ pub(in crate::ui) fn a_jumped_tab_keeps_its_notice() {
     drop_uris(inner, "file:///x/notes.txt\r\n");
     settle();
     assert_eq!(notice(), JUMPED_UNAVAILABLE, "after a drop");
+
+    jumped_placeholder_keeps_only_unsent_copies();
+}
+
+/// A tab that reconnects through a jump host keeps a copy holding edits the
+/// server lacks, names it and its copy beside the jump notice, and uploads
+/// it once a later session without a jump host gives it a client. A copy
+/// with nothing unsent goes.
+fn jumped_placeholder_keeps_only_unsent_copies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, mut old_rx) = editing_sidebar(tmp.path());
+    let kept = open_notes(&old, &mut old_rx, b"from the server");
+
+    // A second opened file, with nothing unsent in its copy.
+    let inner = &old.inner;
+    inner
+        .state
+        .borrow_mut()
+        .set_listing("/srv", &[entry("clean.txt", false)]);
+    inner.render();
+    inner
+        .widgets
+        .column_view
+        .emit_by_name::<()>("activate", &[&1u32]);
+    let (staged, reply) = expect_download(&mut old_rx);
+    std::fs::write(&staged, b"clean").unwrap();
+    reply.send(Ok(5)).unwrap();
+    settle();
+    let clean = old
+        .inner
+        .open_files
+        .launched
+        .borrow()
+        .last()
+        .map(|(path, _)| path.clone())
+        .expect("the second file launched");
+    assert_ne!(clean, kept);
+
+    // The session drops without clearing opened files, and an edit lands.
+    old.inner.attached.take();
+    std::fs::write(&kept, b"saved with no session").unwrap();
+
+    let next = old.hand_over();
+    drop(old);
+    next.show_jump_placeholder();
+    settle();
+
+    let label = &next.inner.widgets.error_label;
+    let notice = label.text().to_string();
+    assert!(
+        label.is_visible() && notice.contains(JUMPED_UNAVAILABLE),
+        "{notice}"
+    );
+    assert!(notice.contains("notes.txt"), "{notice}");
+    assert!(
+        notice.contains(&kept.to_string_lossy().into_owned()),
+        "the copy's path is not named: {notice}"
+    );
+    assert!(kept.exists(), "the unsent copy was removed");
+    assert!(!clean.exists(), "a copy with nothing unsent stayed");
+
+    // A later session without a jump host attaches and sends the edit.
+    let (tx, mut rx) = mpsc::channel(8);
+    next.attach_client(SftpClient::from_parts(
+        tx,
+        tokio_util::sync::CancellationToken::new(),
+    ));
+    next.inner.state.borrow_mut().attach();
+    next.inner.render();
+    next.inner.send_unsent_edits();
+    let (sent, remote, reply) = expect_upload(&mut rx);
+    assert_eq!(sent, kept);
+    assert_eq!(remote, "/srv/notes.txt");
+    reply.send(Ok(20)).unwrap();
+    expect_listing(&mut rx).1.send(Ok(Vec::new())).unwrap();
+    settle();
+    let notice = next.inner.widgets.error_label.text().to_string();
+    assert!(!notice.contains(JUMPED_UNAVAILABLE), "{notice}");
+    assert!(!notice.contains("notes.txt"), "{notice}");
+
+    next.detach();
+    assert!(!kept.exists(), "the copy outlived the tab");
+    settle();
 }
 
 /// Once the panel knows where `.` is, a file opened under a second
@@ -891,7 +1034,7 @@ pub(in crate::ui) fn a_copy_that_cannot_be_watched_is_kept() {
     let takes_over = |old: &SftpSidebar| {
         let next = SftpSidebar::new();
         next.inner.open_files.unwatchable.set(true);
-        next.adopt_open_files(old);
+        next.inner.adopt_open_files(&old.inner);
         old.detach();
         assert!(local.exists(), "the copy was removed");
         next
@@ -1002,6 +1145,53 @@ pub(in crate::ui) fn finished_transfers_share_a_listing() {
     assert!(rx.try_recv().is_err(), "nothing ended since that listing");
     // With none pending, a transfer that ends is listed at once.
     assert_eq!(upload(1, &mut rx).len(), 1);
+
+    chosen_files_without_a_local_path();
+}
+
+/// A chosen file with no local path (a network location) is named in the
+/// panel's error line, and the chosen files that have one are uploaded.
+fn chosen_files_without_a_local_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sidebar, mut rx) = editing_sidebar(tmp.path());
+    let local = tmp.path().join("kept.txt");
+    std::fs::write(&local, b"contents").unwrap();
+
+    let model = gio::ListStore::new::<gio::File>();
+    let pathless = gio::File::for_uri("wayterm-test://host/x");
+    assert!(pathless.path().is_none());
+    model.append(&pathless);
+    model.append(&gio::File::for_path(&local));
+
+    sidebar.inner.upload_answer()(Ok(model.upcast()));
+    settle();
+
+    let (sent, _, reply) = expect_upload(&mut rx);
+    assert_eq!(sent, local, "the file with a path was not uploaded");
+    drop(reply);
+    let label = &sidebar.inner.widgets.error_label;
+    let said = label.text().to_string();
+    assert!(label.is_visible(), "no error line for the skipped file");
+    assert!(
+        said.contains("wayterm-test://host/x") && said.contains("no local path"),
+        "the error line does not name the file and why: {said}"
+    );
+
+    // A download to a file with no local path is skipped and named too.
+    sidebar.inner.download_answer("/srv/remote.txt".into())(Ok(pathless));
+    settle();
+    let said = label.text().to_string();
+    assert!(
+        said.contains("wayterm-test://host/x") && said.contains("no local path"),
+        "download: {said}"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "a download went ahead without a path"
+    );
+
+    sidebar.detach();
+    settle();
 }
 
 /// With several transfers running, Cancel stops the one the bar names.

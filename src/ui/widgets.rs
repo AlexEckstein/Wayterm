@@ -12,6 +12,16 @@ pub fn window_of(widget: &impl IsA<gtk4::Widget>) -> Option<gtk4::Window> {
     widget.root()?.downcast::<gtk4::Window>().ok()
 }
 
+/// No widget has focus, or only a container of `widget` (GTK may hand focus
+/// to an ancestor when the focused widget is removed, or park it on the tab
+/// bar).
+pub fn focus_unclaimed(widget: &gtk4::Widget) -> bool {
+    match widget.root().and_then(|root| root.focus()) {
+        None => true,
+        Some(focus) => focus == *widget || widget.is_ancestor(&focus),
+    }
+}
+
 /// A clone of the value stored on `widget` under `key`, if any. Each key
 /// must only ever be stored with one type.
 pub fn data<T: Clone + 'static>(widget: &impl IsA<glib::Object>, key: &str) -> Option<T> {

@@ -46,8 +46,7 @@ use crate::transport::credentials::{CredentialManager, secret_types};
 use crate::transport::types::TransportState;
 use crate::ui::tabs::{
     NO_HOST, credential_manager, current_gen, current_page, filled, page_store, publish_status,
-    set_terminal_area, show_connecting_view, show_disconnected, show_error_view, show_failure,
-    state,
+    set_terminal_area, show_connecting_view, show_disconnected, show_failure, state,
 };
 use crate::ui::widgets::set_data;
 use crate::vnc::{
@@ -524,11 +523,11 @@ pub(crate) fn start(
     generation: u64,
 ) {
     retire_engine(page);
+    let port = session.port.unwrap_or(DEFAULT_PORT);
     let Some(host) = filled(&session.host) else {
-        return show_error_view(notebook, page, session, NO_HOST);
+        return show_failure(notebook, page, session, NO_HOST, "", port);
     };
     let host = host.to_string();
-    let port = session.port.unwrap_or(DEFAULT_PORT);
     show_connecting_view(page, &host, port);
     publish_status(page, TransportState::Connecting, &host, port);
 

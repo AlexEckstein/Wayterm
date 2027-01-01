@@ -11,14 +11,16 @@
 //! - [`hotkeys`]: the action registry and hotkey engine.
 //! - [`logging`]: diagnostics logging to stderr and a log file (doc 16).
 //! - [`macros`]: recording, editing data and playback of keystroke macros.
-//! - [`app`]: application startup and data paths; [`backpressure`]: the
-//!   GTK-side queue for bounded channels (doc 02 §Backpressure).
+//! - [`app`]: application startup; [`paths`]: the app id and data paths;
+//!   [`backpressure`]: the GTK-side queue for bounded channels (doc 02
+//!   §Backpressure).
 
 pub mod app;
 pub mod backpressure;
 pub mod hotkeys;
 pub mod logging;
 pub mod macros;
+pub mod paths;
 pub mod rdp;
 pub mod sftp;
 pub mod store;

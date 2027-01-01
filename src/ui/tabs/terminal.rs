@@ -15,11 +15,11 @@ use tokio::sync::mpsc::{self, Receiver, UnboundedReceiver, UnboundedSender, Weak
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::views::{set_terminal_area, show_error_view};
+use super::views::{set_terminal_area, show_error_view, show_failure};
 use super::{
     RedialReply, SessionTab, TabType, bump_gen, close_tab, current_gen, current_page, filled,
-    key_offer, local, publish_page_state, saved_session, set_endpoint, settle_redial, ssh,
-    start_connect, state,
+    key_offer, local, page_sidebar, publish_page_state, saved_session, set_endpoint, settle_redial,
+    ssh, start_connect, state,
 };
 use crate::macros::InputTap;
 use crate::store::model::SessionConfig;
@@ -37,7 +37,7 @@ use crate::ui::tabs::resilience;
 use crate::ui::tabs::terminal_tab::{Notification, TerminalTab};
 use crate::ui::translucency;
 use crate::ui::tray;
-use crate::ui::widgets::{centered_label, data, data_or_default, window_of};
+use crate::ui::widgets::{centered_label, data, data_or_default, focus_unclaimed, window_of};
 
 /// Page data key: the page's [`TerminalPageState`].
 const TERMINAL_PAGE_KEY: &str = "wayterm-terminal-page";
@@ -172,7 +172,10 @@ pub(super) async fn finish_connect(
     );
     let (terminal_tab, state_rx) = match wired {
         Ok(wired) => wired,
-        Err(err) => return show_error_view(notebook, page, session, &err.to_string()),
+        Err(err) => {
+            let (host, port) = status_endpoint(session, "");
+            return show_failure(notebook, page, session, &err.to_string(), &host, port);
+        }
     };
     let (host, port) = status_endpoint(session, terminal_tab.description());
     terminal_state(page)
@@ -213,15 +216,6 @@ pub(super) fn focus_after_connect(notebook: &gtk4::Notebook, page: &gtk4::Widget
     let requested = state(page).focus_on_connect.replace(false);
     if requested || focus_unclaimed(page) {
         focus_terminal(notebook, page);
-    }
-}
-
-/// No widget has focus, or only a container of `page` (GTK may hand focus
-/// to an ancestor when the focused terminal is removed).
-fn focus_unclaimed(page: &gtk4::Widget) -> bool {
-    match page.root().and_then(|root| root.focus()) {
-        None => true,
-        Some(focus) => focus == *page || page.is_ancestor(&focus),
     }
 }
 
@@ -519,7 +513,7 @@ fn release_connection(notebook: &gtk4::Notebook, page: &gtk4::Widget) {
     key_offer::hide(page);
     ssh::stop_forward_engine(page);
     close_terminal(page);
-    ssh::release_sidebar(notebook, page);
+    page_sidebar::release_sidebar(notebook, page);
 }
 
 /// Disconnect landed while a redial was in flight: drop the attempt.

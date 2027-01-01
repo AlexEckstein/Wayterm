@@ -126,7 +126,8 @@ signature, enum variant or channel carries a log.
 
 | Module | Role | Doc |
 |---|---|---|
-| `app` | startup: logging, tokio runtime, data paths, main window, tray | 01 |
+| `app` | startup: logging, tokio runtime, main window, tray | 01 |
+| `paths` | the app id and the data-directory paths | 01 |
 | `logging` | diagnostics logging: the log file and stderr, the `WAYTERM_LOG` filter, the panic hook | 16 |
 | `terminal` | `TerminalBackend`, `VteBackend`, `GhosttyBackend`, `FakeBackend`, color schemes | 02 |
 | `backpressure` | the GTK-side never-blocking sender | 02 |

@@ -89,6 +89,45 @@ pub fn place_download(staged: &Path, local: &Path) -> Option<FileStamp> {
     Some(stamp)
 }
 
+/// Where an ended download left the opened file's copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Landing {
+    /// The download replaced the copy.
+    Placed,
+    /// The download failed or a save overtook it: the copy stays as it was.
+    Kept,
+    /// The download arrived and was not overtaken, but could not replace
+    /// the copy.
+    Unwritten,
+}
+
+/// Land a finished download from `staged` onto the copy at `local`: stamp
+/// the copy, move `staged` over it unless it failed or was overtaken, and
+/// remove `staged` when it was not placed. Returns the [`Landing`] and
+/// whether the copy must now be looked at (and uploaded).
+pub fn land_download(
+    sync: &mut EditSync,
+    succeeded: bool,
+    staged: &Path,
+    local: &Path,
+) -> (Landing, bool) {
+    let overtaken = !sync.is_sent(FileStamp::of(local));
+    let placed = (succeeded && !overtaken)
+        .then(|| place_download(staged, local))
+        .flatten();
+    if placed.is_none() {
+        let _ = std::fs::remove_file(staged);
+    }
+    let landing = if placed.is_some() {
+        Landing::Placed
+    } else if succeeded && !overtaken {
+        Landing::Unwritten
+    } else {
+        Landing::Kept
+    };
+    (landing, sync.fetch_ended(placed) || overtaken)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Running {
     Fetch,

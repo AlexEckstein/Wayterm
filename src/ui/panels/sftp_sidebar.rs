@@ -81,6 +81,9 @@ struct SidebarInner {
     /// A transfer ended while one was: the directory is listed once more
     /// when the last of them has answered.
     relist_wanted: Cell<bool>,
+    /// The newest shell directory to list once the listings on their way
+    /// answer (doc 07 §Following the shell).
+    follow_pending: RefCell<Option<String>>,
 }
 
 /// One attached SFTP task: its client, and the never-blocking sender its
@@ -163,6 +166,7 @@ impl SftpSidebar {
             writers: Writers::default(),
             listings_pending: Cell::new(0),
             relist_wanted: Cell::new(false),
+            follow_pending: RefCell::new(None),
         });
         inner.connect_signals();
         inner.connect_drops();
@@ -237,7 +241,7 @@ impl SftpSidebar {
     /// reply comes, so dropping the last handle alone would let a transfer
     /// run on unseen. The local copies of files opened in an editor go
     /// too, unless another sidebar took them over first
-    /// ([`adopt_open_files`](Self::adopt_open_files)).
+    /// ([`hand_over`](Self::hand_over)).
     pub fn detach(&self) {
         self.inner.deferred.take();
         self.inner.open_files.clear();
@@ -249,21 +253,29 @@ impl SftpSidebar {
     /// Show the jumped-session state instead of attaching: no SFTP task
     /// runs over a jumped connection (doc 04 §Limitations), so any deferred
     /// connection is dropped and the previous client, if any, is replaced
-    /// by the limitation notice.
+    /// by the limitation notice. Copies with unsent versions stay open and
+    /// are named beside the notice (doc 07 §Opening files).
     pub fn show_jump_placeholder(&self) {
         self.inner.deferred.take();
         self.inner.attached.take();
-        self.inner.open_files.clear();
+        self.inner.open_files.keep_unsent();
         self.inner.state.borrow_mut().mark_jump_unsupported();
         self.inner.render();
     }
 
-    /// Take over the files `old` has open in editors, before it detaches:
-    /// the tab let go of its connection, and this sidebar replaces `old`.
-    /// Their copies stay watched, and a version saved while there is no
-    /// session is uploaded once this sidebar attaches.
-    pub fn adopt_open_files(&self, old: &SftpSidebar) {
-        self.inner.adopt_open_files(&old.inner);
+    /// A fresh sidebar to take this one's place when the tab lets go of
+    /// its connection or shell: of the same kind (local or not), as shown
+    /// and following, with this one's opened files taken over before it
+    /// detaches so their copies stay watched, and uploaded once the new
+    /// sidebar attaches (doc 07 §Layout, §Opening files). Leaves `self`
+    /// detached: it no longer browses, even though this borrows it only as
+    /// `&self`.
+    pub fn hand_over(&self) -> SftpSidebar {
+        let next = Self::build(self.inner.local, self.is_shown());
+        next.inner.adopt_open_files(&self.inner);
+        self.detach();
+        next.set_following(self.is_following());
+        next
     }
 
     /// The tab connected: follow its new shell, asking the remote through
@@ -512,15 +524,25 @@ impl SidebarInner {
     }
 
     /// The error line: the latest error, else what holds for as long as
-    /// an opened file's copy goes unwatched.
+    /// an opened file's copy goes unwatched. A jumped session also names
+    /// the unsent copies it kept.
     fn render_error(&self) {
         let state = self.state.borrow();
-        let notice = self.open_files.notice();
-        let error = state.error.as_deref().or(notice.as_deref());
+        let mut error = state.error.clone();
+        if state.is_jumped() {
+            if let Some(kept) = self.open_files.unsent_notice() {
+                error = Some(match error {
+                    Some(notice) => format!("{notice}\n{kept}"),
+                    None => kept,
+                });
+            }
+        } else if error.is_none() {
+            error = self.open_files.notice();
+        }
         let label = &self.widgets.error_label;
-        label.set_text(error.unwrap_or_default());
+        label.set_text(error.as_deref().unwrap_or_default());
         // Cut short in a narrow dock; hovering shows it all.
-        label.set_tooltip_text(error);
+        label.set_tooltip_text(error.as_deref());
         label.set_visible(error.is_some());
     }
 
@@ -639,6 +661,8 @@ impl SidebarInner {
 
     /// Queue a `Cd` and apply the listing (or the error) when it answers.
     fn cd(self: &Rc<Self>, path: String) {
+        // A listing going out now supersedes any remembered shell directory.
+        self.follow_pending.take();
         let path = if self.local {
             let home = glib::home_dir();
             local_target(
@@ -670,12 +694,19 @@ impl SidebarInner {
         }
     }
 
-    /// A listing answered. With none left on its way, send the one that
-    /// transfers ending meanwhile called for.
+    /// A listing answered. With none left on its way, list the newest shell
+    /// directory remembered meanwhile, or the one transfers ending asked for.
     fn listing_ended(self: &Rc<Self>) {
         self.listings_pending.set(self.listings_pending.get() - 1);
-        if self.listings_pending.get() == 0 && self.relist_wanted.take() && self.client().is_some()
-        {
+        if self.listings_pending.get() != 0 {
+            return;
+        }
+        if let Some(path) = self.follow_pending.take() {
+            if self.client().is_some() {
+                self.relist_wanted.set(false);
+                self.cd(path);
+            }
+        } else if self.relist_wanted.take() && self.client().is_some() {
             self.refresh();
         }
     }

@@ -1,9 +1,9 @@
 //! Display-free tests for the SFTP sidebar's model layer (doc 07).
 //!
 //! Everything exercised here is pure: row mapping, column formatting, the
-//! toolbar enable/disable rules, the `text/uri-list` fallback, the pending
-//! command queue and the whole [`SftpView`] state machine. The GTK layer only
-//! renders a view, so none of it needs a display.
+//! toolbar enable/disable rules, the `text/uri-list` fallback and the whole
+//! [`SftpView`] state machine. The GTK layer only renders a view, so none of
+//! it needs a display.
 
 use std::path::PathBuf;
 
@@ -280,6 +280,100 @@ fn a_failed_download_changes_nothing() {
         !sync.local_changed(stamp(22)),
         "the copy is what the server has"
     );
+}
+
+/// Put `content` through `land_download` once into `local`, so `sync`
+/// tracks the stamp of the copy on disk.
+fn land_initial(
+    sync: &mut EditSync,
+    dir: &std::path::Path,
+    local: &std::path::Path,
+    content: &[u8],
+) {
+    let staged = dir.join("first.part");
+    std::fs::write(&staged, content).unwrap();
+    assert_eq!(
+        land_download(sync, true, &staged, local),
+        (Landing::Placed, false)
+    );
+    assert_eq!(std::fs::read(local).unwrap(), content);
+}
+
+#[test]
+fn a_finished_download_lands_over_an_untouched_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (staged, local) = (tmp.path().join("f.part"), tmp.path().join("f"));
+    let mut sync = EditSync::fetching();
+    std::fs::write(&staged, b"from the server").unwrap();
+
+    assert_eq!(
+        land_download(&mut sync, true, &staged, &local),
+        (Landing::Placed, false)
+    );
+    assert_eq!(std::fs::read(&local).unwrap(), b"from the server");
+    assert!(!staged.exists(), "the staging file stayed");
+    assert!(sync.is_sent(FileStamp::of(&local)));
+}
+
+#[test]
+fn a_save_landing_during_a_download_stays_and_is_uploaded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (staged, local) = (tmp.path().join("f.part"), tmp.path().join("f"));
+    let mut sync = EditSync::fetching();
+    land_initial(&mut sync, tmp.path(), &local, b"server's version");
+    assert_eq!(sync.reopen(FileStamp::of(&local)), Reopen::Fetch);
+
+    // The editor saves the copy while the download runs; nothing told
+    // `EditSync` through `local_changed` first.
+    std::fs::write(&local, b"saved by the editor meanwhile").unwrap();
+    std::fs::write(&staged, b"downloaded version").unwrap();
+
+    assert_eq!(
+        land_download(&mut sync, true, &staged, &local),
+        (Landing::Kept, true)
+    );
+    assert_eq!(
+        std::fs::read(&local).unwrap(),
+        b"saved by the editor meanwhile"
+    );
+    assert!(!staged.exists(), "the overtaken download's staging stayed");
+    assert!(sync.local_changed(FileStamp::of(&local).unwrap()));
+    assert!(sync.is_busy(), "an upload of the save starts");
+}
+
+#[test]
+fn a_failed_download_leaves_the_copy_and_clears_the_staging_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (staged, local) = (tmp.path().join("f.part"), tmp.path().join("f"));
+    let mut sync = EditSync::fetching();
+    land_initial(&mut sync, tmp.path(), &local, b"server's version");
+    assert_eq!(sync.reopen(FileStamp::of(&local)), Reopen::Fetch);
+    std::fs::write(&staged, b"half").unwrap();
+
+    assert_eq!(
+        land_download(&mut sync, false, &staged, &local),
+        (Landing::Kept, false)
+    );
+    assert_eq!(std::fs::read(&local).unwrap(), b"server's version");
+    assert!(!staged.exists(), "the partial staging file stayed");
+    assert!(sync.is_sent(FileStamp::of(&local)));
+}
+
+#[test]
+fn a_download_that_cannot_replace_the_copy_is_unwritten() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (staged, local) = (tmp.path().join("f.part"), tmp.path().join("f"));
+    std::fs::create_dir(&local).unwrap();
+    std::fs::write(&staged, b"downloaded").unwrap();
+    let mut sync = EditSync::fetching();
+
+    assert_eq!(
+        land_download(&mut sync, true, &staged, &local),
+        (Landing::Unwritten, false)
+    );
+    assert!(local.is_dir(), "the directory at the copy's path went");
+    assert!(!staged.exists(), "the unplaced staging file stayed");
+    assert!(!sync.is_busy());
 }
 
 #[test]

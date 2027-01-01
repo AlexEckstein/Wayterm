@@ -3,6 +3,7 @@
 pub mod credential_settings;
 pub mod db;
 pub mod model;
+pub mod open_tabs;
 pub mod tree;
 
 pub use db::SessionStore;

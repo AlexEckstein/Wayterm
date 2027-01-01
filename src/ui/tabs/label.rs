@@ -10,11 +10,8 @@ const NAME_LABEL_KEY: &str = "wayterm-tab-name-label";
 const GIVEN_NAME_KEY: &str = "wayterm-tab-given-name";
 
 /// Name (double-click to rename) plus close button; `on_close` runs on
-/// the close button. Returns the label widget and its name label.
-pub fn build_tab_label(
-    session_name: &str,
-    on_close: impl Fn() + 'static,
-) -> (gtk4::Widget, gtk4::Label) {
+/// the close button. Returns the label widget.
+pub fn build_tab_label(session_name: &str, on_close: impl Fn() + 'static) -> gtk4::Widget {
     let box_ = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
 
     let name_label = gtk4::Label::new(Some(session_name));
@@ -44,7 +41,13 @@ pub fn build_tab_label(
         }
     });
     name_label.add_controller(click);
-    (label_widget, name_label)
+    label_widget
+}
+
+/// The name label inside a tab label built by [`build_tab_label`]; `None`
+/// for a bare `GtkLabel` or any widget that is not one of its labels.
+pub(super) fn name_label(label_widget: &gtk4::Widget) -> Option<gtk4::Label> {
+    data(label_widget, NAME_LABEL_KEY)
 }
 
 /// Show on `label_widget` (one built by [`build_tab_label`]) a name the user
@@ -65,7 +68,7 @@ pub fn has_given_name(label_widget: &gtk4::Widget) -> bool {
 /// built by [`build_tab_label`]): a double-click on the name, or the
 /// `rename_tab` action. No-op for any other label.
 pub fn prompt_rename(label_widget: &gtk4::Widget) {
-    let Some(name) = data::<gtk4::Label>(label_widget, NAME_LABEL_KEY) else {
+    let Some(name) = name_label(label_widget) else {
         return;
     };
     let parent = window_of(label_widget);

@@ -11,7 +11,8 @@ Code: `src/transport/types.rs`, `factory.rs`, `reconnect.rs` (display-free);
 `src/ui/tabs/` — `mod.rs` (the page core), the per-type connect flows,
 `terminal_tab.rs`, `resilience.rs`, `ended.rs`, `key_offer.rs` (doc 04 §The
 offer after a password sign-in), `label.rs`, `actions.rs`, `state.rs`,
-`restore.rs`; `src/ui/dialogs/host_picker.rs`,
+`restore.rs`, `page_sidebar.rs` (the page's SFTP sidebar and following the
+shell's directory); `src/ui/dialogs/host_picker.rs`,
 `src/ui/status_bar.rs`, `status_bar/segments.rs` and
 `status_bar/settings.rs`, `src/ui/tray.rs`.
 
@@ -284,7 +285,8 @@ The tab bar's "+" skips the picker and opens a local shell at once.
 ## Restoring tabs
 
 The open tabs are saved as one JSON array in the `open_tabs` settings row
-(`src/ui/tabs/state.rs`): per tab its session id (or none), label,
+(`src/store/open_tabs.rs` for the stored type and JSON,
+`src/ui/tabs/state.rs` for the ordering): per tab its session id (or none), label,
 whether the user gave it that name, creation time and position. Only
 identity is stored, never a credential or connection detail. Missing
 fields default and unknown ones are ignored, so lists from older and newer

@@ -27,7 +27,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +39,8 @@ use tokio_util::sync::CancellationToken;
 use x11rb::rust_connection::RustConnection;
 use zeroize::Zeroizing;
 
-use crate::app::{default_db_path, start_successor};
+use crate::app::start_successor;
+use crate::paths::default_db_path;
 use crate::rdp::cert::{PROBE_FINGERPRINT, parse_seen_fingerprint};
 use crate::rdp::{RdpProcess, RdpProcessEvent, RdpSpec, changed_fingerprint};
 use crate::store::model::SessionConfig;
@@ -49,7 +50,7 @@ use crate::ui::dialogs::auth::run_on_gtk_main_thread;
 use crate::ui::tabs::{
     NO_HOST, NO_USERNAME, bump_gen, connecting_view, credential_manager, current_gen, current_page,
     filled, notice_view, page_store, publish_status, set_terminal_area, show_disconnected,
-    show_error_view, show_failure, start_connect, state,
+    show_failure, start_connect, state,
 };
 use crate::ui::widgets::{centered_label, data_or_default, set_data};
 
@@ -258,10 +259,10 @@ fn ask_unknown_cert(
     run_on_gtk_main_thread(ask).flatten()
 }
 
-/// Resolve the password, then the certificate, then spawn. Blocks on the
-/// prompts and the probe, so it runs on the blocking pool. `base` is the
-/// session's spec without a certificate pin. Once `cancel` fires, nothing
-/// more is asked or started.
+/// Read the trust store, resolve the password, then the certificate, then
+/// spawn. Blocks on the prompts and the probe, so it runs on the blocking
+/// pool. `base` is the session's spec without a certificate pin. Once
+/// `cancel` fires, nothing more is asked or started.
 fn dial(
     env: &DialEnv,
     base: RdpSpec,
@@ -269,6 +270,14 @@ fn dial(
     creds: &CredentialManager,
     cancel: &CancellationToken,
 ) -> Dial {
+    // Fail closed: an unreadable store is not first contact. Treating it as
+    // one would re-prompt for — and let the user re-pin — a host whose
+    // stored pin we merely failed to read. Read it before asking anything,
+    // so an unreadable store never costs the user a password prompt.
+    let stored = match rdp_trust_lookup(&env.db, &base.host, base.port) {
+        Ok(stored) => stored,
+        Err(err) => return Dial::Failed(format!("RDP trust store unreadable: {err}")),
+    };
     let saved = creds
         .lookup_saved(PASSWORD_SECRET)
         .map(|saved| saved.secret);
@@ -281,13 +290,6 @@ fn dial(
     let binary = match &env.freerdp {
         Ok(binary) => binary,
         Err(message) => return Dial::Failed(message.clone()),
-    };
-    // Fail closed: an unreadable store is not first contact. Treating it as
-    // one would re-prompt for — and let the user re-pin — a host whose
-    // stored pin we merely failed to read.
-    let stored = match rdp_trust_lookup(&env.db, &base.host, base.port) {
-        Ok(stored) => stored,
-        Err(err) => return Dial::Failed(format!("RDP trust store unreadable: {err}")),
     };
     let pinned = match stored {
         // Known host: pass-through spawn, xfreerdp enforces the pin.
@@ -357,20 +359,26 @@ fn first_contact(
         return Err(Dial::Cancelled);
     }
     let accepted = (env.ask)(host, port, &seen, cancel).ok_or(Dial::Cancelled)?;
-    if let Err(err) = rdp_trust_record(
+    record_trust(
         &env.db,
         &accepted.host,
         accepted.port,
         &accepted.fingerprint,
-    ) {
+    );
+    Ok(accepted.fingerprint)
+}
+
+/// Record the accepted certificate trust in `db` or warn; a failure to
+/// record does not stop the session.
+fn record_trust(db: &Path, host: &str, port: u16, fingerprint: &str) {
+    if let Err(err) = rdp_trust_record(db, host, port, fingerprint) {
         tracing::warn!(
-            host = %accepted.host,
-            port = accepted.port,
+            host = %host,
+            port = port,
             error = %err,
             "failed to record the RDP certificate's trust"
         );
     }
-    Ok(accepted.fingerprint)
 }
 
 /// Spawn the real session: the runner task owns a process lock guard only
@@ -469,15 +477,16 @@ pub(crate) fn start(
     generation: u64,
 ) {
     retire_slot(page);
+    let port = session.port.unwrap_or(DEFAULT_PORT);
     let Some(host) = filled(&session.host) else {
-        return show_error_view(notebook, page, session, NO_HOST);
+        return show_failure(notebook, page, session, NO_HOST, "", port);
     };
     if filled(&session.username).is_none() {
-        return show_error_view(notebook, page, session, NO_USERNAME);
+        return show_failure(notebook, page, session, NO_USERNAME, host, port);
     };
     let (_, version) = match usable_freerdp() {
         Ok(probe) => probe,
-        Err(message) => return show_error_view(notebook, page, session, &message),
+        Err(message) => return show_failure(notebook, page, session, &message, host, port),
     };
     let attempt = Attempt::new(notebook, page, session, host, generation);
     if separate_window(page).get() {
@@ -685,15 +694,7 @@ fn changed_cert(attempt: &Attempt, stored: &str, seen: &str) {
     };
     match choice {
         ChangeChoice::UpdateAndRetry => {
-            let db = default_db_path();
-            if let Err(err) = rdp_trust_record(&db, &attempt.host, attempt.port, seen) {
-                tracing::warn!(
-                    host = %attempt.host,
-                    port = attempt.port,
-                    error = %err,
-                    "failed to record the RDP certificate's trust"
-                );
-            }
+            record_trust(&default_db_path(), &attempt.host, attempt.port, seen);
             start(&attempt.notebook, &page, &attempt.session, bump_gen(&page));
         }
         ChangeChoice::KeepRefusing => attempt.fail(
@@ -810,8 +811,9 @@ mod tests;
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
 #[cfg(test)]
 pub(in crate::ui) mod gtk_tests {
-    use super::maintain::{Maintainer, desktop_has_focus};
+    use super::maintain::Maintainer;
     use super::*;
+    use crate::ui::widgets::focus_unclaimed;
 
     pub(in crate::ui) fn the_certificate_dialogs_open_with_no_text_selected() {
         use crate::ui::dialogs::hostkey::gtk_tests::opens_unselected;
@@ -1426,7 +1428,10 @@ pub(in crate::ui) mod gtk_tests {
         take_clicks();
         press(4, child, 10, 10);
         take_clicks();
-        assert!(!desktop_has_focus(&area), "no click on the desktop");
+        assert!(
+            !focus_unclaimed(area.upcast_ref()),
+            "no click on the desktop"
+        );
         assert_eq!(focus(&maintainer), maintainer.gtk_focus);
         press(1, child, 10, 10);
         take_clicks();
@@ -1440,7 +1445,10 @@ pub(in crate::ui) mod gtk_tests {
         press(1, host, 5, 5);
         point(child, 10, 10);
         take_clicks();
-        assert!(!desktop_has_focus(&area), "the click was on the entry");
+        assert!(
+            !focus_unclaimed(area.upcast_ref()),
+            "the click was on the entry"
+        );
         assert_eq!(focus(&maintainer), maintainer.gtk_focus);
         press(1, child, 10, 10);
         point(host, 5, 5);
