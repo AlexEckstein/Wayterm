@@ -15,7 +15,9 @@ use super::{
     plan_offers,
 };
 use crate::transport::connection::AppClientHandler;
-use crate::transport::credentials::{CredentialError, CredentialManager, SavedSecret};
+use crate::transport::credentials::{
+    CredentialError, CredentialManager, SavedSecret, secret_types,
+};
 
 /// Key offers made before the password, a second hash for an RSA key
 /// included: sshd counts each against `MaxAuthTries` (6), which the
@@ -123,7 +125,7 @@ impl<'a> SessionPassword<'a> {
         if self.note(probe).is_accepted() {
             return Ok(Step::Accepted);
         }
-        self.saved = self.credentials.lookup_saved("password");
+        self.saved = self.credentials.lookup_saved(secret_types::PASSWORD);
         if self.saved.is_none() && self.try_keys(handle, username, unused).await {
             return Ok(Step::Accepted);
         }
@@ -338,7 +340,7 @@ impl<'a> SessionPassword<'a> {
         self.spent = true;
         match &self.saved {
             Some(saved) => Some(saved.secret.clone()),
-            None => self.credentials.ask("password"),
+            None => self.credentials.ask(secret_types::PASSWORD),
         }
     }
 
@@ -402,7 +404,10 @@ impl<'a> SessionPassword<'a> {
         if saved.secret == *correction {
             return;
         }
-        match self.credentials.replace(saved, "password", correction) {
+        match self
+            .credentials
+            .replace(saved, secret_types::PASSWORD, correction)
+        {
             Ok(true) => tracing::info!(
                 session = %self.credentials.session_id(),
                 "the saved password was replaced with the corrected one"

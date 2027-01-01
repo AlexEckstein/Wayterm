@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::transport::auth::{AuthConfig, AuthOutcome, ChallengeResponder, authenticate_chain};
-use crate::transport::credentials::CredentialManager;
+use crate::transport::credentials::{CredentialManager, secret_types};
 use crate::transport::handshake::{HandshakeTimeout, ServerClock};
 use crate::transport::hostkey::{HostKeyDecision, HostKeyFacts, HostKeyVerifier};
 use crate::transport::keys::{KeyError, KeyFile, inspect, unlock};
@@ -398,10 +398,10 @@ fn key_passphrase(
     creds: &CredentialManager,
 ) -> Result<Zeroizing<Vec<u8>>, TransportError> {
     creds
-        .lookup_saved("key_passphrase")
+        .lookup_saved(secret_types::KEY_PASSPHRASE)
         .map(|saved| saved.secret)
         .filter(|saved| !is_wrong_passphrase(path, saved))
-        .or_else(|| creds.ask("key_passphrase"))
+        .or_else(|| creds.ask(secret_types::KEY_PASSPHRASE))
         .ok_or(TransportError::Cancelled)
 }
 
