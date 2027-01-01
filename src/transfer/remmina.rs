@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use super::{FolderSet, ImportReport, Parsed, split_server};
+use super::{FolderSet, ImportError, ImportReport, Parsed, split_server};
 use crate::store::model::{AuthMethod, RDP_COLOR_DEPTHS, SessionConfig, SessionType};
 
 /// Remmina keys that hold a secret (encrypted or not).
@@ -44,7 +44,7 @@ fn unescape(value: &str) -> String {
     out
 }
 
-pub fn parse(text: &str) -> Parsed {
+pub fn parse(text: &str) -> Result<Parsed, ImportError> {
     let mut report = ImportReport::default();
     let mut fields: HashMap<String, String> = HashMap::new();
     let mut section: Option<String> = None;
@@ -91,7 +91,7 @@ pub fn parse(text: &str) -> Parsed {
             report.warn(format!(
                 "{name}: protocol \"{other}\" is not supported, skipped"
             ));
-            return (Vec::new(), Vec::new(), report);
+            return Ok((Vec::new(), Vec::new(), report));
         }
     };
     if protocol == "SFTP" {
@@ -100,7 +100,7 @@ pub fn parse(text: &str) -> Parsed {
     let Some(server) = server else {
         report.skipped += 1;
         report.warn(format!("{name}: no server, skipped"));
-        return (Vec::new(), Vec::new(), report);
+        return Ok((Vec::new(), Vec::new(), report));
     };
 
     let (server_user, host, port) = split_server(server);
@@ -108,7 +108,7 @@ pub fn parse(text: &str) -> Parsed {
     if host.trim().is_empty() {
         report.skipped += 1;
         report.warn(format!("{name}: no host, skipped"));
-        return (Vec::new(), Vec::new(), report);
+        return Ok((Vec::new(), Vec::new(), report));
     }
     let port = port.unwrap_or_else(|text| {
         report.warn(format!(
@@ -117,9 +117,10 @@ pub fn parse(text: &str) -> Parsed {
         None
     });
     let mut folders = FolderSet::default();
-    let folder = get("group")
-        .or(get("groups"))
-        .and_then(|g| folders.ensure(g.split('/')));
+    let folder = match get("group").or(get("groups")) {
+        Some(g) => folders.ensure(g.split('/'))?,
+        None => None,
+    };
     let mut session = SessionConfig {
         name: name.clone(),
         session_type: session_type.clone(),
@@ -182,7 +183,7 @@ pub fn parse(text: &str) -> Parsed {
     if get("ssh_tunnel_enabled") == Some("1") {
         report.warn(format!("{name}: SSH tunnel settings not imported"));
     }
-    (folders.folders, vec![session], report)
+    Ok((folders.folders, vec![session], report))
 }
 
 #[cfg(test)]
@@ -191,7 +192,7 @@ mod tests {
 
     #[test]
     fn unsupported_protocol_is_skipped() {
-        let (_, sessions, report) = parse("[remmina]\nname=x\nprotocol=SPICE\nserver=h\n");
+        let (_, sessions, report) = parse("[remmina]\nname=x\nprotocol=SPICE\nserver=h\n").unwrap();
         assert!(sessions.is_empty());
         assert_eq!(report.skipped, 1);
         assert!(report.warnings[0].text.contains("SPICE"));
@@ -199,7 +200,7 @@ mod tests {
 
     #[test]
     fn missing_server_is_skipped() {
-        let (_, sessions, report) = parse("[remmina]\nname=x\nprotocol=SSH\n");
+        let (_, sessions, report) = parse("[remmina]\nname=x\nprotocol=SSH\n").unwrap();
         assert!(sessions.is_empty());
         assert_eq!(report.skipped, 1);
     }
@@ -209,7 +210,8 @@ mod tests {
         for server in ["user@", ":22"] {
             let (_, sessions, report) = parse(&format!(
                 "[remmina]\nname=x\nprotocol=SSH\nserver={server}\n"
-            ));
+            ))
+            .unwrap();
             assert!(sessions.is_empty(), "{server}");
             assert_eq!(report.skipped, 1, "{server}");
             assert_eq!(report.warnings[0].text, "x: no host, skipped", "{server}");

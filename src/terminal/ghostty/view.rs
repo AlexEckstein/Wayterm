@@ -181,14 +181,19 @@ impl GhosttyView {
         view
     }
 
-    /// Ring for the program's BEL, holding the view weakly as
-    /// [`Self::install_clipboard`] does.
+    /// Ring for the program's BEL while the Audible bell option is on,
+    /// holding the view weakly as [`Self::install_clipboard`] does.
     fn install_bell(&self) {
         let view = self.downgrade();
         let watch = move || {
             let Some(view) = view.upgrade() else {
                 return;
             };
+            // Copied out, so no borrow of options is held while it rings.
+            let audible_bell = view.imp().options.borrow().audible_bell;
+            if !audible_bell {
+                return;
+            }
             let ring = view.imp().ring.borrow().clone();
             if let Some(ring) = ring {
                 ring(&view);

@@ -328,10 +328,7 @@ fn open_capture_dialog(
         .default_height(120)
         .modal(true)
         .build();
-    if let Some(parent) = list_box
-        .root()
-        .and_then(|root| root.downcast::<gtk4::Window>().ok())
-    {
+    if let Some(parent) = window_of(list_box) {
         dialog.set_transient_for(Some(&parent));
         dialog.set_destroy_with_parent(true);
     }

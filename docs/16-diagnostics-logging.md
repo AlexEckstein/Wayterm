@@ -121,10 +121,10 @@ holds a lock across an `.await`, or needs a channel of its own.
 - **Never fails startup.** If the log file cannot be created — no
   `XDG_STATE_HOME` or `HOME`, a read-only directory — one line on stderr
   says so and logging goes to stderr only.
-- **Flush.** The writer thread's guard lives in a static for the whole
-  run. `app::run` logs the shutdown and then drops the guard
-  (`logging::flush`), which writes out whatever is still queued before
-  the process exits.
+- **Flush.** A main-thread panic drops and replaces the file writer's
+  guard (§Panic hook). `app::run` logs the shutdown and then calls
+  `logging::flush`, which drops the guard and ends file logging for good,
+  writing out whatever is still queued before the process exits.
 
 ## Panic hook
 
@@ -138,11 +138,25 @@ The event is one line like any other, so a multi-line panic message is
 escaped in it (§Where it goes). The previous hook's report keeps the
 message's line breaks; it is on stderr only.
 
-A panic on the main thread ends the process, by unwinding out of `main` or
-by aborting at a GTK callback's FFI boundary, and the writer thread would
-race that exit. So for a main-thread panic the hook also flushes the file
-before it hands on. A panic on any other thread (a tokio task's is caught
-by the runtime) leaves the writer running.
+A panic on the main thread may end the process, by unwinding out of `main`
+or by aborting at a GTK callback's FFI boundary, or be caught and run on:
+glib catches a panic inside a future spawned on the main context. So for a
+main-thread panic the hook also flushes the file before it hands on, and
+then puts a new writer on the same file in place of the flushed one. The
+panic's line is on disk before the hook returns, and lines logged after a
+caught panic still reach the file. Only `flush()` (shutdown) ends file
+logging for good; after it, a main-thread panic leaves file logging
+stopped. A panic on any other thread (a tokio task's is caught by the
+runtime) leaves the writer running.
+
+The file layer asks a shared sink for its writer line by line
+(`MakeWriter`), so replacing the writer reaches later lines without
+changing the subscriber. The sink's lock is only held to clone or swap
+the writer and guard — never while a line is written, a file is opened or
+a guard is dropped — and the hook takes it with `try_lock` and keeps its
+handle without a lock, so the hook never waits on a lock the panicking
+thread can still hold. If the file cannot be opened again after a
+main-thread panic, file logging falls back to stderr only, as at startup.
 
 ## Testing
 
@@ -166,9 +180,13 @@ display and no process-global state except where noted:
   read-only directory — falling back without a panic;
 - `init` twice: this one test installs the process-wide subscriber and
   hook for the test binary, pointed at a buffer and a temporary file;
-- `describe_panic` on synthesized payloads. The hook itself is not
-  observed: a parallel test runner cannot install and watch a global hook
-  safely.
+- `describe_panic` on synthesized payloads, and a main-thread panic
+  caught with `catch_unwind` as glib catches one: run alone in a child
+  process of the test binary, so the real global subscriber and panic
+  hook are installed on the thread that panics without a parallel test
+  runner watching a global hook across threads. The file holds each
+  panic's line and the lines logged after it, in order, and `flush()`
+  afterwards still ends file logging.
 
 ## Limitations
 
@@ -205,9 +223,10 @@ display and no process-global state except where noted:
   (§Filter), so a D-Bus or SSH library problem shows only through the
   error Wayterm reports for it.
 - Only the shutdown path and a main-thread panic flush the file. A
-  process that is killed, or that aborts elsewhere, can lose the last
-  events still queued for the writer thread; and after a main-thread
-  panic has flushed, nothing further reaches the file.
+  process that is killed, or that aborts elsewhere (an uncaught panic on
+  another thread's FFI boundary, say), can lose the last events still
+  queued for the writer thread. If the file cannot be opened again after
+  a main-thread panic, file logging falls back to stderr only.
 - Under sustained load the non-blocking writer drops events rather than
   block the thread that logs.
 - Stderr is written on the thread that logs, as `eprintln!` was: a stderr

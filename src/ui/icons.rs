@@ -22,7 +22,7 @@ use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
 
 use crate::store::model::SessionType;
-use crate::ui::widgets::window_of;
+use crate::ui::widgets::{chooser_answer, window_of};
 
 /// The default folder icon.
 pub const FOLDER_ICON: &str = "wayterm-folder-symbolic";
@@ -274,20 +274,6 @@ fn rescan(display: &gdk::Display) {
     let paths = theme.search_path();
     let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
     theme.set_search_path(&paths);
-}
-
-/// What a file chooser answered: what was picked, or `None` when the user
-/// dismissed it. Any other failure, such as a missing file chooser portal,
-/// is logged and comes back as the message to show.
-pub(crate) fn chooser_answer<T>(answer: Result<T, glib::Error>) -> Result<Option<T>, String> {
-    match answer {
-        Ok(picked) => Ok(Some(picked)),
-        Err(err) if err.matches(gtk4::DialogError::Dismissed) => Ok(None),
-        Err(err) => {
-            tracing::warn!(error = %err, "file dialog failed");
-            Err(format!("The file chooser failed: {}", err.message()))
-        }
-    }
 }
 
 /// An icon chooser: a preview, the icon name (empty = the default), a grid

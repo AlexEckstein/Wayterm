@@ -20,15 +20,13 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 
-use super::customize;
+pub use super::apply::apply;
+use super::apply::save_and_apply;
 use crate::store::SessionStore;
-use crate::terminal::{
-    BackendKind, DEFAULT_BACKEND_SETTING, DEFAULT_COLOR_SCHEME_SETTING,
-    GHOSTTY_COLOR_SCHEME_SETTING, GHOSTTY_COMPILED, VTE_COLOR_SCHEME_SETTING,
-};
+use crate::terminal::{BackendKind, DEFAULT_BACKEND_SETTING, GHOSTTY_COMPILED};
 use crate::ui::panels::sftp_sidebar;
 use crate::ui::tabs::{self, key_offer, resilience};
-use crate::ui::{appearance, status_bar, tray};
+use crate::ui::tray;
 
 // ---------------------------------------------------------------------------
 // Display-free data layer
@@ -124,28 +122,6 @@ pub fn save_backend(store: &SessionStore, kind: BackendKind) -> rusqlite::Result
     store.set_setting(DEFAULT_BACKEND_SETTING, kind.as_setting())
 }
 
-/// Push the stored values to the modules that act on them, at startup and
-/// after every change. `minimize_to_tray` needs no push: the close handler
-/// reads it at each close.
-pub fn apply(store: &SessionStore) {
-    resilience::install_settings(
-        store.flag(resilience::CONFIRM_CLOSE_SETTING),
-        store.flag(resilience::RECONNECT_ON_DROP_SETTING),
-    );
-    sftp_sidebar::install_settings(store.flag(sftp_sidebar::SFTP_ON_CONNECT_SETTING));
-    sftp_sidebar::install_columns(sftp_sidebar::Columns::from_setting(
-        store.setting(sftp_sidebar::SFTP_COLUMNS_SETTING).as_deref(),
-    ));
-    crate::terminal::install_backend_preference(backend(store));
-    appearance::install_schemes(
-        store.setting(DEFAULT_COLOR_SCHEME_SETTING),
-        store.setting(VTE_COLOR_SCHEME_SETTING),
-        store.setting(GHOSTTY_COLOR_SCHEME_SETTING),
-    );
-    appearance::install_terminal_defaults(customize::terminal_defaults(store));
-    status_bar::install_items(customize::status_bar_items(store));
-}
-
 // ---------------------------------------------------------------------------
 // GTK layer
 // ---------------------------------------------------------------------------
@@ -172,20 +148,10 @@ pub fn page(store: Rc<SessionStore>) -> gtk4::Widget {
 
 /// title over subtitle | switch.
 fn toggle_row(toggle: Toggle, on: bool, store: &Rc<SessionStore>) -> gtk4::ListBoxRow {
-    let switch = gtk4::Switch::builder()
-        .active(on)
-        .valign(gtk4::Align::Center)
-        .build();
-    let text = super::described(toggle.title, Some(toggle.subtitle), &switch);
     let store = Rc::clone(store);
-    switch.connect_active_notify(move |switch| {
-        if let Err(err) = save(&store, toggle.key, switch.is_active()) {
-            tracing::warn!(key = %toggle.key, error = %err, "failed to save setting");
-            return;
-        }
-        apply(&store);
-    });
-    super::row(&[text.upcast_ref(), switch.upcast_ref()])
+    super::switch_list_row(toggle.title, toggle.subtitle, on, move |on| {
+        save_and_apply(&store, toggle.key, |store| save(store, toggle.key, on));
+    })
 }
 
 /// title over subtitle | Clear. Insensitive while no reminder is silenced.
@@ -255,11 +221,9 @@ fn backend_row(store: &Rc<SessionStore>) -> gtk4::ListBoxRow {
         } else {
             BackendKind::Vte
         };
-        if let Err(err) = save_backend(&store, kind) {
-            tracing::warn!(key = %DEFAULT_BACKEND_SETTING, error = %err, "failed to save setting");
-            return;
-        }
-        apply(&store);
+        save_and_apply(&store, DEFAULT_BACKEND_SETTING, |store| {
+            save_backend(store, kind)
+        });
     });
     let row = super::row(&[check.upcast_ref(), text.upcast_ref()]);
     if !GHOSTTY_COMPILED && let Some(line) = row.child() {

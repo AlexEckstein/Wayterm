@@ -120,6 +120,25 @@ pub enum ImportError {
 /// Parsed folders and sessions, plus what parsing skipped or warned about.
 pub type Parsed = (Vec<FolderSpec>, Vec<SessionConfig>, ImportReport);
 
+/// The most levels folders may nest. serde_json refuses the 128th nested
+/// object or array; with 61 folder levels a deepest folder's object sits at
+/// depth 123, and a session in it with forward rules or host keys reaches
+/// depth 127 at most, so every tree an import accepts survives an export and
+/// a new import. It also keeps folder paths small and the recursive tree
+/// walks far inside the stack.
+pub(super) const MAX_FOLDER_DEPTH: usize = 61;
+
+/// Refuse folder nesting past [`MAX_FOLDER_DEPTH`].
+fn check_folder_depth(levels: usize) -> Result<(), ImportError> {
+    if levels > MAX_FOLDER_DEPTH {
+        Err(ImportError::Parse(format!(
+            "folders nest more than {MAX_FOLDER_DEPTH} levels deep"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 /// Parse `text` from `source`. `base_dir` resolves `~/.ssh/config`'s
 /// relative `Include`s (normally `~/.ssh`); other sources ignore it.
 pub fn parse_source(
@@ -129,8 +148,8 @@ pub fn parse_source(
 ) -> Result<Parsed, ImportError> {
     let (folders, sessions, mut report) = match source {
         ImportSource::SshConfig => ssh_config::parse(text, base_dir),
-        ImportSource::Remmina => remmina::parse(text),
-        ImportSource::MobaXterm => mobaxterm::parse(text),
+        ImportSource::Remmina => remmina::parse(text)?,
+        ImportSource::MobaXterm => mobaxterm::parse(text)?,
         ImportSource::Asbru => asbru::parse(text)?,
         ImportSource::Wayterm => json::parse(text)?,
     };
@@ -295,10 +314,22 @@ struct FolderSet {
 impl FolderSet {
     /// The index of the folder at `path` (creating it and its ancestors),
     /// or `None` for the root (an empty path). Blank segments are dropped.
-    fn ensure<'a>(&mut self, path: impl IntoIterator<Item = &'a str>) -> Option<usize> {
+    /// A path deeper than [`MAX_FOLDER_DEPTH`] is refused before any folder
+    /// path is built.
+    fn ensure<'a>(
+        &mut self,
+        path: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Option<usize>, ImportError> {
+        let segments: Vec<&str> = path
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(MAX_FOLDER_DEPTH + 1)
+            .collect();
+        check_folder_depth(segments.len())?;
         let mut parent: Option<String> = None;
         let mut index = None;
-        for segment in path.into_iter().map(str::trim).filter(|s| !s.is_empty()) {
+        for segment in segments {
             let spec = FolderSpec {
                 name: segment.to_string(),
                 parent: parent.clone(),
@@ -313,7 +344,7 @@ impl FolderSet {
             index = Some(i);
             parent = Some(key);
         }
-        index
+        Ok(index)
     }
 }
 

@@ -165,7 +165,7 @@ pub fn parse(text: &str) -> Result<Parsed, ImportError> {
     let mut out = Collector::default();
     out.sessions(doc.sessions, None);
     for folder in doc.folders {
-        out.folder(folder, None);
+        out.folder(folder, None, 1)?;
     }
     Ok(out.finish())
 }
@@ -179,7 +179,13 @@ struct Collector {
 }
 
 impl Collector {
-    fn folder(&mut self, folder: ImportFolder, parent: Option<String>) {
+    fn folder(
+        &mut self,
+        folder: ImportFolder,
+        parent: Option<String>,
+        depth: usize,
+    ) -> Result<(), ImportError> {
+        super::check_folder_depth(depth)?;
         let spec = FolderSpec {
             name: folder.name,
             parent,
@@ -189,8 +195,9 @@ impl Collector {
         self.folders.push(spec);
         self.sessions(folder.sessions, Some(self.folders.len() - 1));
         for child in folder.children {
-            self.folder(child, Some(path.clone()));
+            self.folder(child, Some(path.clone()), depth + 1)?;
         }
+        Ok(())
     }
 
     fn sessions(&mut self, sessions: Vec<ImportSession>, folder: Option<usize>) {

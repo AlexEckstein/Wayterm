@@ -17,10 +17,10 @@ use super::key_file::{describe, start_folder};
 use super::{
     DialogFields, JUMP_NONE_LABEL, OVERRIDE_DEFAULT_LABEL, TYPE_INDEX_LOCAL, TYPE_INDEX_RDP,
     TYPE_INDEX_SERIAL, TYPE_INDEX_SSH, TYPE_INDEX_VNC, auth_index_for, backend_picker,
-    collect_folders, collect_peer_sessions, config_from_fields, default_tmux_session_name,
-    folder_labels, format_resolution, jump_candidates, jump_error, jump_missing_label,
-    jump_picker_model, parse_resolution, resolution_error, resolve_jump, scheme_picker,
-    session_type_from_index, type_index_for, type_save_error,
+    collect_folders, config_from_fields, default_tmux_session_name, folder_labels,
+    format_resolution, jump_candidates, jump_error, jump_missing_label, jump_picker_model,
+    parse_resolution, resolution_error, resolve_jump, scheme_picker, session_type_from_index,
+    type_index_for, type_save_error,
 };
 
 /// The key path is the shown one for the key method; any other method hides
@@ -1417,27 +1417,6 @@ fn empty_forward_editor_stores_no_rules() {
         config_from_fields(&fields, &folders, &peers).forward_rules,
         None
     );
-}
-
-#[test]
-fn collect_peer_sessions_walks_every_folder() {
-    let store = SessionStore::in_memory().expect("in-memory store");
-    let folder = store.insert_folder("ops", None).expect("folder");
-    let root = SessionConfig {
-        name: "root-box".to_string(),
-        ..Default::default()
-    };
-    store.insert_session(&root).expect("root session");
-    let nested = SessionConfig {
-        name: "nested-box".to_string(),
-        folder_id: Some(folder),
-        ..Default::default()
-    };
-    store.insert_session(&nested).expect("nested session");
-    let peers = collect_peer_sessions(&store);
-    let names: Vec<&str> = peers.iter().map(|s| s.name.as_str()).collect();
-    assert!(names.contains(&"root-box"), "root sessions: {names:?}");
-    assert!(names.contains(&"nested-box"), "nested sessions: {names:?}");
 }
 
 #[test]

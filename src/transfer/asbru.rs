@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 use saphyr::{LoadableYamlNode, Scalar, Yaml};
 use saphyr_parser::{BufferedInput, Event, Parser};
 
-use super::{FolderSet, ImportError, ImportReport, Parsed};
+use super::{FolderSet, ImportError, ImportReport, MAX_FOLDER_DEPTH, Parsed};
 use crate::store::model::{AuthMethod, SessionConfig, SessionType};
 
 /// The `parent` of a top-level entry.
@@ -109,8 +109,9 @@ pub(super) fn check_limits(text: &str) -> Result<(), ImportError> {
                 Some(node) => node,
                 None => continue,
             },
-            Event::Scalar(value, _, anchor, _) => {
-                let node = Extent::one(0, value.len());
+            Event::Scalar(value, _, anchor, tag) => {
+                let tag = tag.map_or(0, |tag| tag.handle.len() + tag.suffix.len());
+                let node = Extent::one(0, value.len() + tag);
                 total.add(node);
                 (anchor, node)
             }
@@ -186,10 +187,10 @@ pub fn parse(text: &str) -> Result<Parsed, ImportError> {
         if groups.contains_key(uuid.as_str()) {
             // Empty groups are kept too.
             path.push(name);
-            folders.ensure(path.iter().map(String::as_str));
+            folders.ensure(path.iter().map(String::as_str))?;
             continue;
         }
-        let folder = folders.ensure(path.iter().map(String::as_str));
+        let folder = folders.ensure(path.iter().map(String::as_str))?;
         for (key, value) in entry.as_mapping().into_iter().flatten() {
             let Some(key) = key.as_str() else { continue };
             let lowered = key.to_ascii_lowercase();
@@ -271,12 +272,16 @@ pub fn parse(text: &str) -> Result<Parsed, ImportError> {
     Ok((folders.folders, sessions, report))
 }
 
-/// Names of the groups from the root down to `parent`. A dangling or
-/// cyclic parent chain stops where it breaks.
+/// Names of the groups from the root down to `parent`, stopping one group
+/// past the folder depth limit so a long chain is not walked whole. A
+/// dangling or cyclic parent chain stops where it breaks.
 fn group_path(groups: &HashMap<&str, &Yaml>, mut parent: Option<String>) -> Vec<String> {
     let mut path = Vec::new();
     let mut seen = BTreeSet::new();
     while let Some(uuid) = parent.filter(|p| p != ROOT) {
+        if path.len() > MAX_FOLDER_DEPTH {
+            break;
+        }
         let Some(group) = groups.get(uuid.as_str()) else {
             break;
         };
