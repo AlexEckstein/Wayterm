@@ -485,7 +485,7 @@ impl CredentialSource for KeyringSource {
                         provider = "keyring",
                         session = %session_id,
                         error = %reason,
-                        "credential lookup failed; the next source answers"
+                        "credential lookup failed"
                     );
                     return None;
                 }
