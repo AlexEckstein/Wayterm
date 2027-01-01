@@ -9,17 +9,15 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use russh::client::{Config, Handle};
-use russh::{Preferred, compression, kex};
 
-use crate::store::model::{SessionHostKey, SshOptions};
-use crate::transport::auth::ChallengeResponder;
-use crate::transport::connection::{AppClientHandler, AuthMethod, HandlerError, SshConnection};
-use crate::transport::credentials::CredentialManager;
+use crate::store::model::SessionHostKey;
+use crate::transport::connection::{AppClientHandler, SshConnection};
 use crate::transport::handshake::Handshake;
-use crate::transport::hostkey::HostKeyVerifier;
+use crate::transport::hop::{authenticated, client_config, connect_error};
 use crate::transport::traffic::{CountingStream, Traffic};
 use crate::transport::types::TransportError;
+
+pub use crate::transport::hop::{ConnectParams, HopAuth, Keepalive};
 
 /// How often a release monitor checks for the last consumer (short in unit
 /// tests so release assertions stay fast).
@@ -27,14 +25,6 @@ use crate::transport::types::TransportError;
 const MONITOR_POLL: Duration = Duration::from_millis(250);
 #[cfg(test)]
 const MONITOR_POLL: Duration = Duration::from_millis(25);
-
-/// Where to dial: one identity on one endpoint.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ConnectParams {
-    pub host: String,
-    pub port: u16,
-    pub username: String,
-}
 
 /// What a pooled connection is shared under: its identity, whether its
 /// host key was checked, the host keys its session trusts beside
@@ -199,107 +189,6 @@ impl<T: PooledConnection> Drop for ConnectionSupervisor<T> {
     }
 }
 
-/// How one hop authenticates (doc 04 §Authentication): the method, where its secrets
-/// come from, the host-key check, and who answers challenges, plus the
-/// keepalives its connection runs and whether it offers compression. Each
-/// hop of a jumped connection brings its own.
-pub struct HopAuth {
-    pub method: AuthMethod,
-    pub creds: CredentialManager,
-    pub verifier: HostKeyVerifier,
-    pub responder: Option<ChallengeResponder>,
-    pub keepalive: Keepalive,
-    pub compression: bool,
-}
-
-/// SSH keepalives (doc 04 §Keepalives): a probe after `interval` with
-/// nothing from the server, and the session closes once more than `max`
-/// go unanswered. `max` 0 keeps probing but never closes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Keepalive {
-    pub interval: Option<Duration>,
-    pub max: usize,
-}
-
-impl Default for Keepalive {
-    fn default() -> Self {
-        Self {
-            interval: Some(Duration::from_secs(15)),
-            max: 3,
-        }
-    }
-}
-
-impl Keepalive {
-    /// A session's stored `ssh_options`, field by field over the default.
-    /// An interval of 0 turns probes off, as OpenSSH's `ServerAliveInterval`.
-    pub fn from_options(options: Option<&SshOptions>) -> Self {
-        let default = Self::default();
-        let Some(options) = options else {
-            return default;
-        };
-        Self {
-            interval: match options.keepalive_interval {
-                None => default.interval,
-                Some(0) => None,
-                Some(secs) => Some(Duration::from_secs(secs.into())),
-            },
-            max: options
-                .keepalive_count
-                .map_or(default.max, |count| count as usize),
-        }
-    }
-
-    /// How long a server may stay silent before the keepalives give it up:
-    /// `interval` × (`max` + 1). `None` when they never do.
-    pub(crate) fn allowed_silence(&self) -> Option<Duration> {
-        let intervals = u32::try_from(self.max)
-            .unwrap_or(u32::MAX)
-            .saturating_add(1);
-        self.interval
-            .filter(|_| self.max > 0)
-            .map(|interval| interval.saturating_mul(intervals))
-    }
-}
-
-/// Compression offers (doc 04 §Compression): delayed zlib as OpenSSH's
-/// `Compression yes` sends it, or none. `none` is always listed, so a
-/// server without zlib still connects.
-const COMPRESSED: &[compression::Name] = &[compression::ZLIB_LEGACY, compression::NONE];
-const UNCOMPRESSED: &[compression::Name] = &[compression::NONE];
-
-/// russh's key exchanges with DH groups 16 and 18 put back ahead of the
-/// weaker group 14 (doc 04 §Key exchange).
-fn key_exchanges() -> Vec<kex::Name> {
-    let mut offer = Preferred::DEFAULT.kex.to_vec();
-    let group14 = offer.iter().position(|name| *name == kex::DH_G14_SHA256);
-    let at = group14.unwrap_or(offer.len());
-    offer.splice(at..at, [kex::DH_G16_SHA512, kex::DH_G18_SHA512]);
-    offer
-}
-
-/// The russh client config for one dial to `params`, direct or through a
-/// jump host: the hop's keepalives and compression offer, the key
-/// exchanges, and the host-key algorithms in the order its known_hosts
-/// entries ask for (doc 04 §Host key verification).
-pub(crate) fn client_config(params: &ConnectParams, auth: &HopAuth) -> Arc<Config> {
-    let compression = if auth.compression {
-        COMPRESSED
-    } else {
-        UNCOMPRESSED
-    };
-    let mut config = Config::default();
-    config.keepalive_interval = auth.keepalive.interval;
-    config.keepalive_max = auth.keepalive.max;
-    config.preferred = Preferred {
-        kex: key_exchanges().into(),
-        key: auth.verifier.key_preference(&params.host, params.port),
-        compression: compression.into(),
-        ..Preferred::default()
-    };
-    Arc::new(config)
-}
-
 impl ConnectionSupervisor<SshConnection> {
     /// The pooled connection for `params`, dialing and authenticating with
     /// `auth` only when none is live.
@@ -349,45 +238,6 @@ pub(crate) async fn dial_direct(
     let conn = authenticated(handle, params, auth, traffic).await?;
     tracing::info!(host = %params.host, port = params.port, session = %session, "connected");
     Ok(conn)
-}
-
-/// Wrap a fresh russh handle in an [`SshConnection`] and run the auth chain
-/// on it (doc 04 §Authentication), disconnecting on failure; `traffic` is
-/// what the dial counts into, measured from here on. Shared by the direct
-/// dial above and the jump dial (`transport::jump`), which arrives with a
-/// handle built over a direct-tcpip channel instead of a TCP socket.
-pub(crate) async fn authenticated(
-    handle: Handle<AppClientHandler>,
-    params: &ConnectParams,
-    auth: &HopAuth,
-    traffic: Arc<Traffic>,
-) -> Result<SshConnection, TransportError> {
-    let conn = SshConnection::new(
-        handle,
-        params.host.clone(),
-        params.port,
-        params.username.clone(),
-    )
-    .with_traffic(Arc::clone(&traffic));
-    let authenticated = conn
-        .authenticate(&auth.method, &auth.creds, auth.responder.clone())
-        .await;
-    if let Err(err) = authenticated {
-        let _ = conn.disconnect().await;
-        return Err(err);
-    }
-    traffic.mark_authenticated();
-    Ok(conn)
-}
-
-/// A rejected host key is its own outcome (doc 04), not a connect failure.
-pub(crate) fn connect_error(host: &str, err: HandlerError) -> TransportError {
-    match err {
-        HandlerError::HostKeyRejected(_) | HandlerError::Ssh(russh::Error::UnknownKey) => {
-            TransportError::HostKeyRejected(host.to_string())
-        }
-        other => TransportError::ConnectionFailed(other.to_string()),
-    }
 }
 
 /// Disconnect and evict once every consumer has released the connection.

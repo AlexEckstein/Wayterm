@@ -2,7 +2,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 use crate::store::model::HostKeyPolicy;
+use crate::transport::connection::AuthMethod;
 use crate::transport::credentials::CredentialManager;
+use crate::transport::hop::tests::session;
 use crate::transport::hostkey::{HostKeyDecision, HostKeyVerifier};
 use crate::transport::supervisor::Keepalive;
 
@@ -12,18 +14,6 @@ fn verifier() -> HostKeyVerifier {
         Arc::new(|_| HostKeyDecision::Accept),
         None,
     )
-}
-
-fn session(id: i64, name: &str, jump: Option<i64>) -> SessionConfig {
-    SessionConfig {
-        id,
-        name: name.to_string(),
-        host: Some("example.test".to_string()),
-        port: Some(22),
-        username: Some("user".to_string()),
-        jump_session_id: jump,
-        ..SessionConfig::default()
-    }
 }
 
 #[test]
@@ -58,73 +48,6 @@ fn chain_rejects_self_jump() {
         matches!(err, TransportError::ConnectionFailed(ref msg) if msg.contains("itself")),
         "must refuse self-jump, got: {err}"
     );
-}
-
-#[test]
-fn hop_params_trims_defaults_to_port_22_and_rejects_blanks() {
-    let mut cfg = session(1, "s", None);
-    cfg.port = None;
-    let params = hop_params(&cfg).unwrap();
-    assert_eq!(params.port, 22);
-
-    cfg.host = Some(" h ".to_string());
-    cfg.username = Some("u ".to_string());
-    let params = hop_params(&cfg).unwrap();
-    assert_eq!((params.host, params.username), ("h".into(), "u".into()));
-
-    cfg.host = Some("   ".to_string());
-    assert!(matches!(
-        hop_params(&cfg),
-        Err(TransportError::ConnectionFailed(_))
-    ));
-    cfg.host = Some("h".to_string());
-    cfg.username = None;
-    assert!(matches!(
-        hop_params(&cfg),
-        Err(TransportError::ConnectionFailed(_))
-    ));
-}
-
-#[test]
-fn auth_methods_map_without_secrets() {
-    let mut cfg = session(1, "s", None);
-    cfg.key_path = Some("/k/id_ed25519".into());
-    for (stored, expected) in [
-        (None, "Password(\"\")"),
-        (Some(StoredMethod::Password), "Password(\"\")"),
-        (
-            Some(StoredMethod::Key),
-            "Key { path: \"/k/id_ed25519\", passphrase: None }",
-        ),
-        (Some(StoredMethod::Agent), "Agent"),
-        (
-            Some(StoredMethod::KeyboardInteractive),
-            "KeyboardInteractive",
-        ),
-        (Some(StoredMethod::None), "None"),
-    ] {
-        cfg.auth_method = stored;
-        assert_eq!(format!("{:?}", hop_auth_method(&cfg)), expected);
-    }
-}
-
-#[test]
-fn a_key_path_under_the_home_tilde_is_expanded() {
-    let mut cfg = session(1, "s", None);
-    cfg.auth_method = Some(StoredMethod::Key);
-    let home = Some(Path::new("/home/u"));
-    for (stored, dialed) in [
-        (Some("~/.ssh/id_ed25519"), "/home/u/.ssh/id_ed25519"),
-        (Some("/k/id_ed25519"), "/k/id_ed25519"),
-        (Some("~other/id_ed25519"), "~other/id_ed25519"),
-        (None, ""),
-    ] {
-        cfg.key_path = stored.map(str::to_string);
-        match auth_method_in_home(&cfg, home) {
-            AuthMethod::Key { path, .. } => assert_eq!(path, dialed),
-            other => panic!("expected the key method, got {other:?}"),
-        }
-    }
 }
 
 #[test]

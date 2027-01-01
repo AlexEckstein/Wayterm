@@ -12,8 +12,8 @@ A connection manager that auto-accepts host keys is a MITM hole: that is
 a release blocker, not a feature gap.
 
 Code: `src/transport/` — `connection.rs` (`SshConnection`, the russh
-handler), `supervisor.rs` (the pool), `handshake.rs` (the connect
-timeout), `ssh.rs` (`SSHTransport`),
+handler), `supervisor.rs` (the pool), `hop.rs` (one hop's dial),
+`handshake.rs` (the connect timeout), `ssh.rs` (`SSHTransport`),
 `hostkey.rs`, `auth.rs` (the chain; `auth/password.rs`,
 `auth/identities.rs`), `jump.rs`, `forward.rs`, `traffic.rs`,
 `host_stats.rs`, `bandwidth.rs`, `load.rs`, `disks.rs`, `remote_script.rs`;

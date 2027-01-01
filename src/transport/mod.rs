@@ -11,6 +11,7 @@ pub mod disks;
 pub mod factory;
 pub mod forward;
 pub mod handshake;
+pub mod hop;
 pub mod host_stats;
 pub mod hostkey;
 pub mod jump;
