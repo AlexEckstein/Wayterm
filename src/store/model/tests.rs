@@ -1,6 +1,6 @@
 //! Wire-format and round-trip tests for the session model.
 //!
-//! Every string asserted here is the exact vocabulary docs/06-session-store.md
+//! Every string asserted here is the exact vocabulary docs/09-sessions.md
 //! stores in its TEXT and JSON columns. Treat any change as a schema break:
 //! the database and on-disk exports depend on these spellings.
 

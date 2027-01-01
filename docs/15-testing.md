@@ -200,7 +200,8 @@ real VTE terminal, including a non-UTF-8 byte.
 
 GTK binds to the first thread that initializes it, so every widget check
 in the library runs from one ignored test, `ui::gtk_tests::widgets`, under
-xvfb, with GLib warnings and criticals made fatal for each check. It
+xvfb. A check can make GLib warnings and criticals fatal while it runs
+(`FatalWarnings` in `src/ui/mod.rs`); most only print them. The test
 covers the challenge dialog, the host-key and RDP certificate dialogs
 (focus on the text, none of it selected), session dialog, the key setup
 dialog (clicked through against the flow tests' server), Tunnels dialog,
