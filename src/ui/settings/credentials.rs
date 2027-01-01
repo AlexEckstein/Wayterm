@@ -10,6 +10,7 @@
 
 pub mod saved;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk4::glib;
@@ -20,71 +21,20 @@ use crate::transport::credentials::{
     BitwardenStatus, KeyringSource, SavedCredentials, bitwarden_status,
 };
 
+pub use crate::store::credential_settings::{
+    BITWARDEN_BIN_KEY, BITWARDEN_ENABLED_KEY, CredentialSettings, DEFAULT_BITWARDEN_BIN,
+    bitwarden_bin, bitwarden_enabled, save_bin, save_enabled,
+};
+// Kept as this page's path for saved.rs and key_setup's unedited imports.
+pub(crate) use crate::ui::widgets::on_runtime_pool;
+
 // ---------------------------------------------------------------------------
 // Display-free data layer
 // ---------------------------------------------------------------------------
 
-/// `1` turns the Bitwarden source on; anything else (or no row) is off.
-pub const BITWARDEN_ENABLED_KEY: &str = "bitwarden.enabled";
-/// The `bw` binary to run; blank or missing means [`DEFAULT_BITWARDEN_BIN`].
-pub const BITWARDEN_BIN_KEY: &str = "bitwarden.bin";
-pub const DEFAULT_BITWARDEN_BIN: &str = "bw";
-
-/// The credential settings the chain is built from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CredentialSettings {
-    pub bitwarden_enabled: bool,
-    pub bitwarden_bin: String,
-}
-
-impl Default for CredentialSettings {
-    fn default() -> Self {
-        Self {
-            bitwarden_enabled: false,
-            bitwarden_bin: DEFAULT_BITWARDEN_BIN.to_string(),
-        }
-    }
-}
-
-impl CredentialSettings {
-    /// The stored rows; an unreadable row counts as missing.
-    pub fn load(store: &SessionStore) -> Self {
-        Self {
-            bitwarden_enabled: bitwarden_enabled(store.setting(BITWARDEN_ENABLED_KEY).as_deref()),
-            bitwarden_bin: bitwarden_bin(store.setting(BITWARDEN_BIN_KEY).as_deref()),
-        }
-    }
-}
-
-/// Opt-in: only an explicit `1` (or `true`/`yes`/`on`) enables.
-pub fn bitwarden_enabled(raw: Option<&str>) -> bool {
-    raw.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
-/// The trimmed path, or the default when blank or missing.
-pub fn bitwarden_bin(raw: Option<&str>) -> String {
-    match raw.map(str::trim) {
-        Some(bin) if !bin.is_empty() => bin.to_string(),
-        _ => DEFAULT_BITWARDEN_BIN.to_string(),
-    }
-}
-
-pub fn save_enabled(store: &SessionStore, on: bool) -> rusqlite::Result<()> {
-    store.set_setting(BITWARDEN_ENABLED_KEY, if on { "1" } else { "0" })
-}
-
-pub fn save_bin(store: &SessionStore, bin: &str) -> rusqlite::Result<()> {
-    store.set_setting(BITWARDEN_BIN_KEY, bin.trim())
-}
-
 /// Whether the OS keyring answers.
 pub fn probe_keyring() -> bool {
-    KeyringSource::new("_live_connect", "").available()
+    KeyringSource::default().available()
 }
 
 /// The keyring status row.
@@ -148,16 +98,18 @@ pub fn page(store: Rc<SessionStore>) -> gtk4::Widget {
     list.append(&super::row(&[keyring_status.upcast_ref()]));
 
     probe_keyring_into(&keyring_status);
+    let probe = PendingProbe::default();
     if settings.bitwarden_enabled {
-        probe_bitwarden_into(&bitwarden_status, settings.bitwarden_bin.clone());
+        probe_bitwarden_into(&bitwarden_status, &probe, settings.bitwarden_bin.clone());
     }
 
     {
-        let (store, row, label, bin) = (
+        let (store, row, label, bin, probe) = (
             store.clone(),
             bitwarden_row.clone(),
             bitwarden_status.clone(),
             bin.clone(),
+            probe.clone(),
         );
         switch.connect_active_notify(move |switch| {
             let on = switch.is_active();
@@ -166,7 +118,7 @@ pub fn page(store: Rc<SessionStore>) -> gtk4::Widget {
             }
             row.set_visible(on);
             if on {
-                probe_bitwarden_into(&label, bitwarden_bin(Some(&bin.text())));
+                probe_bitwarden_into(&label, &probe, bitwarden_bin(Some(&bin.text())));
             }
         });
     }
@@ -179,10 +131,12 @@ pub fn page(store: Rc<SessionStore>) -> gtk4::Widget {
         });
     }
     {
-        let (switch, label) = (switch.clone(), bitwarden_status.clone());
+        // Weak: the switch's handler holds this entry, and the two would
+        // keep each other, and the store, past the window.
+        let (switch, label) = (switch.downgrade(), bitwarden_status.clone());
         bin.connect_activate(move |entry| {
-            if switch.is_active() {
-                probe_bitwarden_into(&label, bitwarden_bin(Some(&entry.text())));
+            if switch.upgrade().is_some_and(|switch| switch.is_active()) {
+                probe_bitwarden_into(&label, &probe, bitwarden_bin(Some(&entry.text())));
             }
         });
     }
@@ -216,91 +170,100 @@ fn probe_keyring_into(label: &gtk4::Label) {
     });
 }
 
-/// Run `call` on tokio's blocking pool: the keyring needs a runtime on its
-/// thread, which GLib's pool threads lack. `None` without a runtime, or when
-/// `call` panicked.
-pub(crate) async fn on_runtime_pool<T: Send + 'static>(
-    call: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    let runtime = tokio::runtime::Handle::try_current().ok()?;
-    runtime.spawn_blocking(call).await.ok()
-}
+/// The Bitwarden row's check still under way, if any.
+type PendingProbe = Rc<RefCell<Option<glib::JoinHandle<()>>>>;
 
-/// Run `<bin> status` off the UI thread and show the one-line result.
-fn probe_bitwarden_into(label: &gtk4::Label, bin: String) {
+/// Run `<bin> status` off the UI thread and show the one-line result. It
+/// takes `pending`'s place, so only the newest check writes `label`.
+fn probe_bitwarden_into(label: &gtk4::Label, pending: &PendingProbe, bin: String) {
     label.set_text("Bitwarden: checking…");
     let label = label.clone();
-    glib::MainContext::default().spawn_local(async move {
+    let check = glib::MainContext::default().spawn_local(async move {
         let status = gtk4::gio::spawn_blocking(move || bitwarden_status(&bin))
             .await
             .unwrap_or_else(|_| BitwardenStatus::NotDetected("probe failed".into()));
         label.set_text(&bitwarden_status_text(&status));
     });
+    if let Some(older) = pending.replace(Some(check)) {
+        older.abort();
+    }
+}
+
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(in crate::ui) mod gtk_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::ui::gtk_tests::FatalWarnings;
+    use crate::ui::settings::gtk_tests::{descendants, freed_with_its_window, wait_for};
+
+    /// No runtime is entered, so the page reaches no keyring.
+    pub(in crate::ui) fn closing_the_window_frees_the_page() {
+        let _fatal = FatalWarnings::new();
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        freed_with_its_window(page(Rc::clone(&store)));
+        assert_eq!(Rc::strong_count(&store), 1, "the store is still held");
+    }
+
+    /// An executable shell script standing in for `bw`.
+    fn fake_bw(dir: &Path, name: &str, script: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    /// A check that answers after a newer one leaves that one's answer.
+    pub(in crate::ui) fn only_the_newest_bitwarden_check_is_shown() {
+        let _fatal = FatalWarnings::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (started, done) = (dir.path().join("started"), dir.path().join("done"));
+        let slow = fake_bw(
+            dir.path(),
+            "slow",
+            &format!(
+                ": > '{}'\nsleep 1\necho '{{\"status\":\"unauthenticated\"}}'\n: > '{}'",
+                started.display(),
+                done.display()
+            ),
+        );
+        let fast = fake_bw(dir.path(), "fast", "echo '{\"status\":\"locked\"}'");
+
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        save_enabled(&store, true).unwrap();
+        save_bin(&store, &slow).unwrap();
+        let page = page(store);
+        let mut labels: Vec<gtk4::Label> = Vec::new();
+        descendants(&page, &mut labels);
+        let status = labels
+            .into_iter()
+            .find(|label| label.text().starts_with("Bitwarden:"))
+            .unwrap();
+        let mut entries: Vec<gtk4::Entry> = Vec::new();
+        descendants(&page, &mut entries);
+
+        // The path is changed while the first check still runs.
+        wait_for(|| started.exists());
+        entries[0].set_text(&fast);
+        entries[0].emit_activate();
+        let newest = bitwarden_status_text(&BitwardenStatus::Detected {
+            state: Some("locked".into()),
+        });
+        wait_for(|| status.text() == newest);
+        wait_for(|| done.exists());
+        // The slow check's answer follows its script's end.
+        let answered = Instant::now() + Duration::from_millis(500);
+        wait_for(|| Instant::now() > answered);
+        assert_eq!(status.text(), newest, "an older check had the last word");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn defaults_are_off_and_bw() {
-        let store = SessionStore::in_memory().unwrap();
-        assert_eq!(
-            CredentialSettings::load(&store),
-            CredentialSettings::default()
-        );
-        assert!(!CredentialSettings::default().bitwarden_enabled);
-        assert_eq!(CredentialSettings::default().bitwarden_bin, "bw");
-    }
-
-    #[test]
-    fn saved_rows_load_back() {
-        let store = SessionStore::in_memory().unwrap();
-        save_enabled(&store, true).unwrap();
-        save_bin(&store, "  /opt/bw/bin/bw ").unwrap();
-        assert_eq!(
-            store.get_setting(BITWARDEN_ENABLED_KEY).unwrap().as_deref(),
-            Some("1")
-        );
-        assert_eq!(
-            CredentialSettings::load(&store),
-            CredentialSettings {
-                bitwarden_enabled: true,
-                bitwarden_bin: "/opt/bw/bin/bw".into(),
-            }
-        );
-        save_enabled(&store, false).unwrap();
-        save_bin(&store, "").unwrap();
-        assert_eq!(
-            CredentialSettings::load(&store),
-            CredentialSettings::default()
-        );
-    }
-
-    #[test]
-    fn enabled_is_opt_in() {
-        assert!(!bitwarden_enabled(None));
-        assert!(!bitwarden_enabled(Some("")));
-        assert!(!bitwarden_enabled(Some("0")));
-        assert!(!bitwarden_enabled(Some("maybe")));
-        assert!(bitwarden_enabled(Some("1")));
-        assert!(bitwarden_enabled(Some(" On ")));
-    }
-
-    #[test]
-    fn blank_bin_falls_back_to_bw() {
-        assert_eq!(bitwarden_bin(None), "bw");
-        assert_eq!(bitwarden_bin(Some("   ")), "bw");
-        assert_eq!(bitwarden_bin(Some(" /usr/bin/bw ")), "/usr/bin/bw");
-    }
-
-    #[tokio::test]
-    async fn the_keyring_probe_runs_inside_the_runtime() {
-        let in_runtime = || tokio::runtime::Handle::try_current().is_ok();
-        assert_eq!(on_runtime_pool(in_runtime).await, Some(true));
-        let panicked: Option<bool> = on_runtime_pool(|| panic!("probe failed")).await;
-        assert_eq!(panicked, None);
-    }
 
     #[test]
     fn status_texts() {

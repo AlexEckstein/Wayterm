@@ -31,12 +31,18 @@ impl SidebarInner {
         }
     }
 
+    /// While a listing is on its way, remember only the newest shell
+    /// directory and list it when that listing answers.
     fn go_to_shell_dir(self: &Rc<Self>, path: String) {
-        if self.client().is_some() {
-            self.cd(path);
-        } else {
+        if self.client().is_none() {
+            self.follow_pending.take();
             self.state.borrow_mut().start_at(&path);
             self.sync_path_entry();
+        } else if self.listings_pending.get() > 0 {
+            self.follow_pending.replace(Some(path));
+        } else {
+            self.follow_pending.take();
+            self.cd(path);
         }
     }
 
@@ -45,6 +51,9 @@ impl SidebarInner {
     pub(super) fn set_following(self: &Rc<Self>, on: bool) {
         if self.state.borrow().following == on {
             return;
+        }
+        if !on {
+            self.follow_pending.take();
         }
         let target = self.state.borrow_mut().set_following(on);
         if let Some(target) = target {

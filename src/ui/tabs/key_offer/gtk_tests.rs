@@ -7,7 +7,7 @@ use gtk4::gio;
 use vte4::prelude::*;
 
 use super::*;
-use crate::hotkeys::engine::focus_within;
+use crate::hotkeys::dispatch::focus_within;
 use crate::macros::InputTap;
 use crate::terminal::create_terminal;
 use crate::transport::types::{TransportEvent, TransportState};

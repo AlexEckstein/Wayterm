@@ -1,3 +1,8 @@
+use std::ffi::CStr;
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::{FromRawFd, OwnedFd};
+
 use super::*;
 use crate::store::model::{
     SERIAL_DATA_BITS, SERIAL_FLOW_CONTROLS, SERIAL_PARITIES, SERIAL_STOP_BITS, SessionType,
@@ -156,6 +161,70 @@ async fn unknown_vocabulary_fails_connect() {
         matches!(err, TransportError::ConnectionFailed(ref m) if m.contains("flow control")),
         "{err:?}"
     );
+}
+
+/// A PTY pair: the master plays the far end of the line, and the slave is a
+/// real tty, opened here too so that the master never sees a hang-up.
+fn open_pty() -> (File, OwnedFd, String) {
+    let (mut master, mut slave) = (0, 0);
+    let mut name = [0 as libc::c_char; 128];
+    // SAFETY: `openpty` writes the two descriptors and the slave's path.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            name.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty: {}", io::Error::last_os_error());
+    // SAFETY: both descriptors were just opened and are owned by nothing else,
+    // and the path is NUL-terminated.
+    unsafe {
+        let path = CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned();
+        (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave), path)
+    }
+}
+
+/// The next bytes the transport reports.
+async fn received(rx: &mut mpsc::Receiver<TransportEvent>) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(TransportEvent::DataReceived(data)) = rx.recv().await {
+                return data;
+            }
+        }
+    })
+    .await
+    .expect("nothing arrived over the connection")
+}
+
+#[tokio::test]
+async fn an_ended_transport_connects_again() {
+    let (mut far, _slave, device) = open_pty();
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut transport = SerialTransport::new(&serial_config(&device), tx);
+    transport.connect().await.unwrap();
+
+    // As the reader leaves it when the connection is lost: it has returned,
+    // the state says disconnected and the port is still held.
+    transport.cancel_token.cancel();
+    transport.reader_task.take().unwrap().await.unwrap();
+    transport.state.set(TransportState::Disconnected);
+    transport.connect().await.unwrap();
+    // Or the reader is still there. It holds the port too, so what it has
+    // read shows that it was reading when `connect` had to wait for it.
+    far.write_all(b"1").unwrap();
+    received(&mut rx).await;
+    transport.state.set(TransportState::Disconnected);
+    transport.connect().await.unwrap();
+    assert_eq!(transport.state(), TransportState::Connected);
+
+    far.write_all(b"back").unwrap();
+    let data = received(&mut rx).await;
+    assert!(data.starts_with(b"b"), "{data:?}");
+    transport.disconnect().await.unwrap();
 }
 
 #[tokio::test]

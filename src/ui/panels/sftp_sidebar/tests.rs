@@ -1,12 +1,14 @@
 //! Display-free tests for the SFTP sidebar's model layer (doc 07).
 //!
 //! Everything exercised here is pure: row mapping, column formatting, the
-//! toolbar enable/disable rules, the `text/uri-list` fallback, the pending
-//! command queue and the whole [`SftpView`] state machine. The GTK layer only
-//! renders a view, so none of it needs a display.
+//! toolbar enable/disable rules, the `text/uri-list` fallback and the whole
+//! [`SftpView`] state machine. The GTK layer only renders a view, so none of
+//! it needs a display.
+
+use std::path::PathBuf;
 
 use super::*;
-use crate::sftp::DirEntry;
+use crate::sftp::{DirEntry, StartDir};
 
 fn entry(name: &str, is_dir: bool, size: u64) -> DirEntry {
     DirEntry {
@@ -110,6 +112,23 @@ fn stamp(len: u64) -> FileStamp {
         modified: None,
         len,
     }
+}
+
+#[test]
+fn copies_of_opened_files_never_land_under_the_current_directory() {
+    let root = |cache: Option<&str>, home: Option<&str>| {
+        edit_root_from(cache.map(Into::into), home.map(Into::into))
+    };
+    let cached = Some(PathBuf::from("/c/wayterm/sftp-edit"));
+    let at_home = Some(PathBuf::from("/h/.cache/wayterm/sftp-edit"));
+    assert_eq!(root(Some("/c"), Some("/h")), cached);
+    assert_eq!(root(None, Some("/h")), at_home);
+    // An empty or relative value counts as unset.
+    assert_eq!(root(Some(""), Some("/h")), at_home);
+    assert_eq!(root(Some("cache"), Some("/h")), at_home);
+    assert_eq!(root(None, Some("")), None);
+    assert_eq!(root(None, Some("home")), None);
+    assert_eq!(root(Some(""), None), None);
 }
 
 #[test]
@@ -263,6 +282,100 @@ fn a_failed_download_changes_nothing() {
     );
 }
 
+/// Put `content` through `land_download` once into `local`, so `sync`
+/// tracks the stamp of the copy on disk.
+fn land_initial(
+    sync: &mut EditSync,
+    dir: &std::path::Path,
+    local: &std::path::Path,
+    content: &[u8],
+) {
+    let staged = dir.join("first.part");
+    std::fs::write(&staged, content).unwrap();
+    assert_eq!(
+        land_download(sync, true, &staged, local),
+        (Landing::Placed, false)
+    );
+    assert_eq!(std::fs::read(local).unwrap(), content);
+}
+
+#[test]
+fn a_finished_download_lands_over_an_untouched_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (staged, local) = (tmp.path().join("f.part"), tmp.path().join("f"));
+    let mut sync = EditSync::fetching();
+    std::fs::write(&staged, b"from the server").unwrap();
+
+    assert_eq!(
+        land_download(&mut sync, true, &staged, &local),
+        (Landing::Placed, false)
+    );
+    assert_eq!(std::fs::read(&local).unwrap(), b"from the server");
+    assert!(!staged.exists(), "the staging file stayed");
+    assert!(sync.is_sent(FileStamp::of(&local)));
+}
+
+#[test]
+fn a_save_landing_during_a_download_stays_and_is_uploaded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (staged, local) = (tmp.path().join("f.part"), tmp.path().join("f"));
+    let mut sync = EditSync::fetching();
+    land_initial(&mut sync, tmp.path(), &local, b"server's version");
+    assert_eq!(sync.reopen(FileStamp::of(&local)), Reopen::Fetch);
+
+    // The editor saves the copy while the download runs; nothing told
+    // `EditSync` through `local_changed` first.
+    std::fs::write(&local, b"saved by the editor meanwhile").unwrap();
+    std::fs::write(&staged, b"downloaded version").unwrap();
+
+    assert_eq!(
+        land_download(&mut sync, true, &staged, &local),
+        (Landing::Kept, true)
+    );
+    assert_eq!(
+        std::fs::read(&local).unwrap(),
+        b"saved by the editor meanwhile"
+    );
+    assert!(!staged.exists(), "the overtaken download's staging stayed");
+    assert!(sync.local_changed(FileStamp::of(&local).unwrap()));
+    assert!(sync.is_busy(), "an upload of the save starts");
+}
+
+#[test]
+fn a_failed_download_leaves_the_copy_and_clears_the_staging_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (staged, local) = (tmp.path().join("f.part"), tmp.path().join("f"));
+    let mut sync = EditSync::fetching();
+    land_initial(&mut sync, tmp.path(), &local, b"server's version");
+    assert_eq!(sync.reopen(FileStamp::of(&local)), Reopen::Fetch);
+    std::fs::write(&staged, b"half").unwrap();
+
+    assert_eq!(
+        land_download(&mut sync, false, &staged, &local),
+        (Landing::Kept, false)
+    );
+    assert_eq!(std::fs::read(&local).unwrap(), b"server's version");
+    assert!(!staged.exists(), "the partial staging file stayed");
+    assert!(sync.is_sent(FileStamp::of(&local)));
+}
+
+#[test]
+fn a_download_that_cannot_replace_the_copy_is_unwritten() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (staged, local) = (tmp.path().join("f.part"), tmp.path().join("f"));
+    std::fs::create_dir(&local).unwrap();
+    std::fs::write(&staged, b"downloaded").unwrap();
+    let mut sync = EditSync::fetching();
+
+    assert_eq!(
+        land_download(&mut sync, true, &staged, &local),
+        (Landing::Unwritten, false)
+    );
+    assert!(local.is_dir(), "the directory at the copy's path went");
+    assert!(!staged.exists(), "the unplaced staging file stayed");
+    assert!(!sync.is_busy());
+}
+
 #[test]
 fn a_transfer_the_session_end_cut_off_is_not_counted() {
     let mut sync = opened(22);
@@ -326,6 +439,30 @@ fn parent_path_goes_above_the_start_path_with_dot_steps() {
     let into = join_path(&above, &rows[1].name);
     assert_eq!(into, "../docs");
     assert_eq!(parent_path(&into), Some(above));
+}
+
+/// The spellings the panel produces for one file compare equal once it
+/// knows where the server's relative paths start.
+#[test]
+fn file_key_is_one_spelling_per_file() {
+    let start = StartDir {
+        path: "/data/u".to_string(),
+        link: Some("/home/u".to_string()),
+    };
+    let key = |path| file_key(path, Some(&start));
+    for spelling in ["a", "./a", "/data/u/a", "/data//u/./a", "/home/u/a"] {
+        assert_eq!(key(spelling), "/data/u/a", "{spelling}");
+    }
+    assert_eq!(key("../a"), "/data/a", "`..` of the start directory");
+    assert_eq!(key("../../../a"), "/a", "nothing is above the root");
+    assert_eq!(key("/home/user2/a"), "/home/user2/a", "only a whole step");
+    // Behind a link `..` does not lead back, so it is kept.
+    assert_eq!(key("/srv/x/../a"), "/srv/x/../a");
+    assert_eq!(key("x/../a"), "/data/u/x/../a");
+
+    assert_eq!(file_key("./a", None), file_key("a", None));
+    assert_ne!(file_key("./a", None), file_key("/data/u/a", None));
+    assert_ne!(file_key("../a", None), file_key("a", None));
 }
 
 #[test]
@@ -771,26 +908,50 @@ fn a_success_does_not_hide_a_concurrent_failure() {
 }
 
 #[test]
-fn concurrent_transfers_show_the_last_updated_one_and_cancel_targets_the_newest() {
+fn the_bar_keeps_to_one_transfer_until_it_ends_and_cancel_stops_that_one() {
+    // The bar, and what Cancel stops, after one step.
+    #[track_caller]
+    fn named(view: &SftpView, id: u64, fraction: f64, text: &str) {
+        assert_eq!(view.bar(), bar(fraction, text));
+        assert_eq!(view.cancel_target(), Some(id), "Cancel stops what is named");
+    }
     let mut view = SftpView::detached();
     view.attach();
     view.begin_transfer(1, "Upload a".to_string());
+    named(&view, 1, 0.0, "Upload a — starting…");
     view.begin_transfer(2, "Upload b".to_string());
+    named(&view, 1, 0.0, "Upload a — starting…");
 
-    assert_eq!(view.cancel_target(), Some(2));
+    // The first to send a sample is followed, whoever sends the next.
     view.on_progress(2, 256, 1024);
-    view.on_progress(1, 512, 1024);
-    assert_eq!(view.bar(), bar(0.5, "Upload a — 512 B / 1.0 KB"));
+    named(&view, 2, 0.25, "Upload b — 256 B / 1.0 KB");
+    view.begin_transfer(3, "Upload c".to_string());
+    named(&view, 2, 0.25, "Upload b — 256 B / 1.0 KB");
+    view.on_progress(3, 768, 1024);
+    named(&view, 2, 0.25, "Upload b — 256 B / 1.0 KB");
+    view.on_progress(2, 512, 1024);
+    named(&view, 2, 0.5, "Upload b — 512 B / 1.0 KB");
 
-    view.end_transfer(1, &Ok(1024));
-    assert_eq!(
-        view.bar(),
-        bar(0.25, "Upload b — 256 B / 1.0 KB"),
-        "the bar falls back to the one still running, at its last sample"
-    );
-    assert_eq!(view.status, "Upload a — done — 1.0 KB");
-
+    // Then the oldest other that has sent one: not `a`, which is older.
     view.end_transfer(2, &Ok(1024));
+    named(&view, 3, 0.75, "Upload c — 768 B / 1.0 KB");
+    assert_eq!(view.status, "Upload b — done — 1.0 KB");
+    view.on_progress(1, 512, 1024);
+    named(&view, 3, 0.75, "Upload c — 768 B / 1.0 KB");
+    view.end_transfer(3, &Ok(1024));
+    named(&view, 1, 0.5, "Upload a — 512 B / 1.0 KB");
+
+    // With no sample from any, the oldest, until one sends the first.
+    view.begin_transfer(4, "Upload d".to_string());
+    view.begin_transfer(5, "Upload e".to_string());
+    view.end_transfer(1, &Ok(1024));
+    named(&view, 4, 0.0, "Upload d — starting…");
+    view.on_progress(5, 256, 1024);
+    named(&view, 5, 0.25, "Upload e — 256 B / 1.0 KB");
+    view.end_transfer(5, &Ok(1024));
+    named(&view, 4, 0.0, "Upload d — starting…");
+
+    view.end_transfer(4, &Ok(1024));
     assert_eq!(view.cancel_target(), None);
     assert_eq!(view.bar(), None);
 }

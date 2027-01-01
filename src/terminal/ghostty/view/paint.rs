@@ -137,20 +137,23 @@ impl GhosttyView {
             let (text, columns) = run_text(&cells[start..col]);
             let style = &cells[start];
             let off = self.imp().text_blink_off.get();
-            if style.hidden(off) || text.trim().is_empty() {
+            if style.hidden(off) {
                 continue;
             }
             let color = rgba(style.fg, style.alpha());
             let x = start as f32 * cw;
-            let baseline = graphene::Point::new(x, y + metrics.baseline);
-            self.draw_glyphs(
-                snapshot,
-                &text,
-                &columns,
-                &style.font(font),
-                &color,
-                &baseline,
-            );
+            // Blank cells have no glyph, and are still struck through.
+            if !text.trim().is_empty() {
+                let baseline = graphene::Point::new(x, y + metrics.baseline);
+                self.draw_glyphs(
+                    snapshot,
+                    &text,
+                    &columns,
+                    &style.font(font),
+                    &color,
+                    &baseline,
+                );
+            }
             if style.flags & ffi::CELL_STRIKE != 0 {
                 let (top, thickness) = metrics.strike;
                 let width = (col - start) as f32 * cw;

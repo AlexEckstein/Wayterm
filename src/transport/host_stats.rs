@@ -62,7 +62,9 @@ impl Wanted {
 /// (KiB), then the counters of the default route's interface (IPv4's,
 /// else IPv6's), looked up again each tick so a new route is followed and
 /// a host without one is asked again. Kernels before 3.14 have no `MemAvailable`; free plus buffers
-/// plus cache stands in.
+/// plus cache stands in. A tick ends with a `wayterm-tick` line that no
+/// parser reads: the script learns that its stream is gone only by writing,
+/// and may have nothing else to write.
 ///
 /// Every `{disk_ticks}` ticks it prints the mount table and starts two
 /// background `df` jobs, one for the local filesystems and one for the
@@ -178,6 +180,7 @@ while :; do
       printf 'wayterm-net:%s %s %s\n' "$i" "$1" "$9" || exit 0
     fi
   fi
+  printf 'wayterm-tick\n' || exit 0
   sleep {interval}
 done
 "#;
@@ -274,16 +277,23 @@ pub async fn stream_server(
     let _ = channel.close().await;
 }
 
+/// This machine's `sh`, to be fed the script.
+fn local_sh() -> tokio::process::Command {
+    let mut sh = tokio::process::Command::new("sh");
+    // The Bitwarden session key is for `bw` alone (doc 05).
+    sh.env_remove("BW_SESSION")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    sh
+}
+
 /// Send this machine's `wanted` figures to `samples` until its receiver is
 /// dropped or the script ends; the same script runs under this machine's
 /// `sh`.
 pub async fn stream_local(wanted: Wanted, samples: mpsc::Sender<Sample>) {
-    let spawned = tokio::process::Command::new("sh")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn();
+    let spawned = local_sh().spawn();
     let Ok(mut sh) = spawned else { return };
     let (Some(mut stdin), Some(stdout)) = (sh.stdin.take(), sh.stdout.take()) else {
         return;

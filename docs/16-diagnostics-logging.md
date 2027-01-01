@@ -43,11 +43,13 @@ escape anything.
 `WAYTERM_LOG` holds the filter, in `tracing_subscriber::EnvFilter`
 directive syntax: a bare level (`debug`), or comma-separated
 `target=level` pairs (`wayterm::sftp=debug,warn`). Levels are `error`,
-`warn`, `info`, `debug`, `trace`.
+`warn`, `info`, `debug`, `trace`. Spaces are ignored, except inside a span
+filter (`[…]`).
 
 - Unset or blank: `info`.
-- A value that does not parse (`wayterm=loud`): `info`, and one warning on
-  stderr naming the value.
+- A value that does not parse (`wayterm=loud`), or with a bare word that is
+  neither a level nor a `wayterm` target (`warning`): `info`, and one
+  warning on stderr naming the value.
 - `filter_for` resolves the value, so the tests drive the function
   production uses.
 
@@ -69,19 +71,19 @@ not captured either.
 | `transport::connection` | authentication succeeding, failing (with the chain's reason) or being cancelled; a rejected host key or host certificate; a disconnect |
 | `transport::reconnect` | each backoff wait and attempt of a reconnect run, and how the run ended (doc 03 §Reconnect) |
 | `transport::hostkey` | the reason a host key was rejected (doc 04 §Host key verification) |
-| `transport::credentials` | a keyring or Bitwarden lookup that failed: the provider consulted, the session's id and the failure, never the item or what a lookup returned (doc 05 §Credential sources) |
+| `transport::credentials` | a keyring or Bitwarden lookup that failed: the provider consulted, the session's id and the failure, never the item or what a lookup returned (doc 05 §Credential sources); a keyring entry that was not deleted with its session (doc 05 §Saving and deleting) |
 | `transport::jump` | a dial through a jump host starting and how it ended; the fall back to `ssh -W` (doc 04 §Jump hosts) |
 | `transport::forward` | a rule's listener starting and stopping; a bind or a channel open that failed; a rule skipped for its kind (doc 04 §Port forwarding) |
-| `sftp::task`, `sftp::transfer` | an SFTP session opened or failing to open; each upload and download starting, finishing (bytes, duration), failing (error, duration) or being cancelled, with its local and remote path (doc 07 §Transfers) |
-| `terminal::backend` | Ghostty asked for and VTE built instead (doc 02 §Backend selection) |
+| `sftp::task`, `sftp::local`, `sftp::transfer` | an SFTP session opened or failing to open; each upload and download (a local tab's copies under `sftp::local`) starting, finishing (bytes, duration), failing (error, duration) or being cancelled, with its local and remote path (one cancelled before its turn never starts and leaves no line, doc 07 §Transfers) |
+| `terminal::factory` | Ghostty asked for and VTE built instead (doc 02 §Backend selection) |
 | `terminal::options` | a color row that is not `#rrggbb`, with its key and value; a blank row is unset, not logged (doc 02 §View options) |
 | `terminal::ghostty` | a program's clipboard write that was dropped, with its size and never its contents; a link refused or failing to open, without the URI; a color scheme the engine refused (doc 02 §GhosttyBackend) |
 | `ui::appearance` | a scheme row (`default_color_scheme`, `vte.color_scheme`, `ghostty.color_scheme`) naming no scheme, with its key and value, and a session's override naming none, with the session's id and value, when its terminal is set up (doc 02 §Color schemes); the desktop's light/dark preference changing; no session bus, settings portal or theme directory watch to follow, and a GTK that cannot take the window's theme variant (doc 13 §Window theme) |
 | `ui::main_window`, `ui::icons`, `ui::tray` | a session that failed to load, tunnel rules or SFTP columns that failed to save; shortcuts with no action behind them (doc 11 §Handlers); built-in icons or the tray pixmap that failed to load; no tray watcher or host to show the icon, and the watcher leaving (doc 03 §Tray) |
-| `ui::tabs` | a saved tab list that could not be read or saved, and a saved tab whose session is gone (doc 03 §Restoring tabs); an SSH connect attempt dropped because it was cancelled, superseded or its tab closed (doc 04 §Connect timeout); reconnect or disconnect on a tab with no live transport; an accepted host key that was not saved to its session; an RDP certificate's trust that was not recorded, and an RDP window that cannot be resized (doc 08 §RDP); a notice's "don't show again" that failed to save; a tab bar without a tab strip |
+| `ui::tabs` | a saved tab list that could not be read or saved, and a saved tab whose session is gone or could not be read (doc 03 §Restoring tabs); a session that could not be read again for a new connect (doc 03 §Connect flow); an SSH connect attempt dropped because it was cancelled, superseded or its tab closed (doc 04 §Connect timeout); reconnect or disconnect on a tab with no live transport; an accepted host key that was not saved to its session; an RDP certificate's trust that was not recorded, and an RDP window that cannot be resized (doc 08 §RDP); a notice's "don't show again" that failed to save; a tab bar without a tab strip |
 | `ui::dialogs::host_picker` | sessions that failed to list or load for New Tab |
 | `ui::dialogs::session` | a secret that was not stored in or removed from the keyring on OK, with the session's id (doc 05 §Saving and deleting) |
-| `ui::panels` | the session tree or the macros failing to load; a tree change — a move, an edit, a delete — that failed; a keyring entry that was not deleted with its session (doc 05 §Saving and deleting) |
+| `ui::panels` | the session tree or the macros failing to load; a tree change — a move, an edit, a delete — that failed |
 | `ui::settings` | a settings row that failed to save, with its key; reminders that failed to clear; a hotkey that failed to reset or rebind, with its action and chord, and a captured key GDK cannot name; the first-run import check failing; a file dialog that failed |
 
 Connection events carry the host, the port and the session's id: the
@@ -119,10 +121,10 @@ holds a lock across an `.await`, or needs a channel of its own.
 - **Never fails startup.** If the log file cannot be created — no
   `XDG_STATE_HOME` or `HOME`, a read-only directory — one line on stderr
   says so and logging goes to stderr only.
-- **Flush.** The writer thread's guard lives in a static for the whole
-  run. `app::run` logs the shutdown and then drops the guard
-  (`logging::flush`), which writes out whatever is still queued before
-  the process exits.
+- **Flush.** A main-thread panic drops and replaces the file writer's
+  guard (§Panic hook). `app::run` logs the shutdown and then calls
+  `logging::flush`, which drops the guard and ends file logging for good,
+  writing out whatever is still queued before the process exits.
 
 ## Panic hook
 
@@ -136,11 +138,25 @@ The event is one line like any other, so a multi-line panic message is
 escaped in it (§Where it goes). The previous hook's report keeps the
 message's line breaks; it is on stderr only.
 
-A panic on the main thread ends the process, by unwinding out of `main` or
-by aborting at a GTK callback's FFI boundary, and the writer thread would
-race that exit. So for a main-thread panic the hook also flushes the file
-before it hands on. A panic on any other thread (a tokio task's is caught
-by the runtime) leaves the writer running.
+A panic on the main thread may end the process, by unwinding out of `main`
+or by aborting at a GTK callback's FFI boundary, or be caught and run on:
+glib catches a panic inside a future spawned on the main context. So for a
+main-thread panic the hook also flushes the file before it hands on, and
+then puts a new writer on the same file in place of the flushed one. The
+panic's line is on disk before the hook returns, and lines logged after a
+caught panic still reach the file. Only `flush()` (shutdown) ends file
+logging for good; after it, a main-thread panic leaves file logging
+stopped. A panic on any other thread (a tokio task's is caught by the
+runtime) leaves the writer running.
+
+The file layer asks a shared sink for its writer line by line
+(`MakeWriter`), so replacing the writer reaches later lines without
+changing the subscriber. The sink's lock is only held to clone or swap
+the writer and guard — never while a line is written, a file is opened or
+a guard is dropped — and the hook takes it with `try_lock` and keeps its
+handle without a lock, so the hook never waits on a lock the panicking
+thread can still hold. If the file cannot be opened again after a
+main-thread panic, file logging falls back to stderr only, as at startup.
 
 ## Testing
 
@@ -164,9 +180,13 @@ display and no process-global state except where noted:
   read-only directory — falling back without a panic;
 - `init` twice: this one test installs the process-wide subscriber and
   hook for the test binary, pointed at a buffer and a temporary file;
-- `describe_panic` on synthesized payloads. The hook itself is not
-  observed: a parallel test runner cannot install and watch a global hook
-  safely.
+- `describe_panic` on synthesized payloads, and a main-thread panic
+  caught with `catch_unwind` as glib catches one: run alone in a child
+  process of the test binary, so the real global subscriber and panic
+  hook are installed on the thread that panics without a parallel test
+  runner watching a global hook across threads. The file holds each
+  panic's line and the lines logged after it, in order, and `flush()`
+  afterwards still ends file logging.
 
 ## Limitations
 
@@ -188,9 +208,8 @@ display and no process-global state except where noted:
   widget test (`ui/panels/session_tree.rs`).
 - The events are those of §What is logged, which follow what used to be
   stderr notes plus the connection, store, SFTP and theme paths. The RDP
-  and VNC engines (`src/rdp`, `src/vnc`) and the local file task's copies
-  (doc 07 §Local tabs) log nothing; of RDP only the tab's trust-record and
-  window failures are logged.
+  and VNC engines (`src/rdp`, `src/vnc`) log nothing; of RDP only the
+  tab's trust-record and window failures are logged.
 - A scheme or color row that cannot be used is warned about each time the
   settings are applied, which is after any setting changes, not once per
   run. Other unusable rows, such as a cursor shape or a line height, keep
@@ -204,9 +223,10 @@ display and no process-global state except where noted:
   (§Filter), so a D-Bus or SSH library problem shows only through the
   error Wayterm reports for it.
 - Only the shutdown path and a main-thread panic flush the file. A
-  process that is killed, or that aborts elsewhere, can lose the last
-  events still queued for the writer thread; and after a main-thread
-  panic has flushed, nothing further reaches the file.
+  process that is killed, or that aborts elsewhere (an uncaught panic on
+  another thread's FFI boundary, say), can lose the last events still
+  queued for the writer thread. If the file cannot be opened again after
+  a main-thread panic, file logging falls back to stderr only.
 - Under sustained load the non-blocking writer drops events rather than
   block the thread that logs.
 - Stderr is written on the thread that logs, as `eprintln!` was: a stderr

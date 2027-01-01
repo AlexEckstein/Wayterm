@@ -14,7 +14,7 @@ use crate::terminal::ghostty::ffi;
 use crate::terminal::options::{DefaultColors, GhosttyCursor, GhosttyOptions, SearchColors};
 use crate::terminal::{
     BackendKind, GhosttyBackend, TRANSLUCENT_CLASS, TerminalBackend, TerminalDefaults,
-    create_terminal, install_backend_preference,
+    create_terminal, install_backend_preference, widget,
 };
 use crate::ui::appearance::install_terminal_defaults;
 use crate::ui::translucency::gtk_tests::alpha_at;
@@ -72,7 +72,6 @@ fn view_draws_sizes_and_types() {
     let (cell_w, cell_h) = view.cell_size();
     let (width, height) = (i32::from(cols) * cell_w, i32::from(rows) * cell_h);
     view.fit_grid(width, height);
-    backend.write(b"");
     let report = format!("\x1b[48;{rows};{cols};{height};{width}t").into_bytes();
     assert_eq!(rx.try_recv(), Ok(TerminalEvent::DataOut(report)));
     backend.write(b"\x1b[?2048l");
@@ -80,12 +79,12 @@ fn view_draws_sizes_and_types() {
     view.fit_grid(view.width(), view.height());
     while rx.try_recv().is_ok() {}
 
-    assert!(view.key(gdk::Key::a, gdk::ModifierType::empty()));
+    assert!(view.key(gdk::Key::a, 0, gdk::ModifierType::empty()));
     assert_eq!(
         rx.try_recv().unwrap(),
         TerminalEvent::DataOut(b"a".to_vec())
     );
-    assert!(!view.key(gdk::Key::Shift_L, gdk::ModifierType::empty()));
+    assert!(!view.key(gdk::Key::Shift_L, 0, gdk::ModifierType::empty()));
 
     // Shift+PageUp scrolls the viewport and sends nothing.
     for line in 0..200 {
@@ -97,9 +96,9 @@ fn view_draws_sizes_and_types() {
         frame.row_text(0)
     };
     let bottom = top_row();
-    assert!(view.key(gdk::Key::Page_Up, gdk::ModifierType::SHIFT_MASK));
+    assert!(view.key(gdk::Key::Page_Up, 0, gdk::ModifierType::SHIFT_MASK));
     assert_ne!(top_row(), bottom);
-    assert!(view.key(gdk::Key::End, gdk::ModifierType::SHIFT_MASK));
+    assert!(view.key(gdk::Key::End, 0, gdk::ModifierType::SHIFT_MASK));
     assert!(
         !std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(e, TerminalEvent::DataOut(_))),
         "scroll keys stay local"
@@ -112,6 +111,8 @@ fn view_draws_sizes_and_types() {
         TerminalEvent::DataOut(b"ls\r".to_vec())
     );
     mouse_routing(&backend, &view, &mut rx);
+    reports_leave_the_viewport(&backend, &view, &mut rx);
+    motion_within_a_cell(&backend, &view, &mut rx);
     other_buttons(&backend, &view, &mut rx);
     sideways_wheel(&backend, &view, &mut rx);
     glyphs_on_the_grid(&backend, &view);
@@ -131,6 +132,8 @@ fn view_draws_sizes_and_types() {
     links_hover_and_open(&backend, &view, &mut rx);
     shell_marks(&backend, &view, &mut rx);
     input_method(&backend, &view, &mut rx);
+    text_scale(&view);
+    bell_rings(&backend, &view, &mut rx);
     window.close();
 
     // The factory follows the installed preference; VTE is the default.
@@ -138,6 +141,85 @@ fn view_draws_sizes_and_types() {
     assert_eq!(create_terminal().backend.name(), "ghostty");
     install_backend_preference(BackendKind::Vte);
     assert_eq!(create_terminal().backend.name(), "vte");
+    a_tab_starts_its_shell_at_the_view_grid();
+}
+
+/// Run the main loop until `ready` has something.
+fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+    let context = glib::MainContext::default();
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "timed out");
+        if !context.iteration(false) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// The Ghostty view in `widget` or below it.
+fn find_view(widget: &gtk4::Widget) -> Option<GhosttyView> {
+    if let Some(view) = widget.downcast_ref::<GhosttyView>() {
+        return Some(view.clone());
+    }
+    let children = std::iter::successors(widget.first_child(), gtk4::Widget::next_sibling);
+    children.into_iter().find_map(|child| find_view(&child))
+}
+
+/// A local shell's tab starts its PTY at the grid of its allocated view:
+/// the size the shell finds before anything has resized it.
+fn a_tab_starts_its_shell_at_the_view_grid() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::store::db::SessionStore;
+    use crate::store::model::{SessionConfig, SessionType};
+    use crate::ui::tabs::SessionTab;
+
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let _entered = runtime.enter();
+    // A shell that notes its size, then reads what was sent to it.
+    let dir = tempfile::tempdir().expect("directory");
+    let shell = dir.path().join("shell");
+    let script = "#!/bin/sh\n\
+                  stty size >\"$0.part\" && mv \"$0.part\" \"$0.size\"\n\
+                  exec cat >/dev/null\n";
+    std::fs::write(&shell, script).expect("script");
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).expect("mode");
+    let session = SessionConfig {
+        name: "local".into(),
+        session_type: SessionType::LocalShell,
+        local_shell: Some(shell.to_string_lossy().into_owned()),
+        preferred_backend: Some("ghostty".into()),
+        ..Default::default()
+    };
+    let notebook = gtk4::Notebook::new();
+    let window = gtk4::Window::new();
+    window.set_default_size(640, 400);
+    window.set_child(Some(&notebook));
+    window.present();
+    let store = Rc::new(SessionStore::in_memory().expect("store"));
+    let page = SessionTab::open(&notebook, &session, &store);
+
+    let view = wait_for(|| find_view(&page));
+    // Input the shell has yet to read holds back whatever is sent after it,
+    // the size the first allocation reports included.
+    assert_eq!(view.width(), 0, "allocated before the input was queued");
+    view.shared().unwrap().input(b"x\n".repeat(128 * 1024));
+    let noted = dir.path().join("shell.size");
+    let size = wait_for(|| std::fs::read_to_string(&noted).ok());
+    let (cols, rows) = view.shared().unwrap().engine.size();
+    assert_ne!((cols, rows), (80, 24));
+    assert_eq!(size, format!("{rows} {cols}\n"));
+
+    notebook.remove_page(notebook.page_num(&page));
+    let context = glib::MainContext::default();
+    for _ in 0..100 {
+        context.iteration(false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    window.close();
 }
 
 /// Buttons, the wheel and focus changes go local or to the program as
@@ -238,6 +320,90 @@ fn mouse_routing(
     let reports = chunks();
     assert_eq!(reports.concat(), b"\x1b[O\x1b[I");
     assert!(reports.iter().all(|r| is_pointer_or_focus_report(r)));
+}
+
+/// Mouse and focus reports are not typing: a viewport scrolled back stays
+/// where it is, and the next key brings it to the cursor.
+fn reports_leave_the_viewport(
+    backend: &GhosttyBackend,
+    view: &GhosttyView,
+    rx: &mut mpsc::Receiver<TerminalEvent>,
+) {
+    let mut chunks = || {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|e| matches!(e, TerminalEvent::DataOut(_)))
+            .count()
+    };
+    let none = gdk::ModifierType::empty();
+    let (cell_w, cell_h) = view.cell_size();
+    let at = |col: i32, row: i32| (f64::from(col * cell_w), f64::from(row * cell_h));
+    let top_row = || {
+        let mut frame = Frame::default();
+        assert!(view.shared().unwrap().engine.snapshot(&mut frame));
+        frame.row_text(0).trim_end().to_string()
+    };
+    backend.reset();
+    for line in 0..200 {
+        backend.write(format!("line {line}\r\n").as_bytes());
+    }
+    backend.write(b"\x1b[?1004h\x1b[?1003h\x1b[?1006h");
+    chunks();
+    view.shared().unwrap().engine.scroll(Scroll::Top);
+
+    view.focus_changed(false);
+    view.focus_changed(true);
+    assert_eq!((chunks(), top_row().as_str()), (2, "line 0"), "focus");
+    view.press(none, 5000, at(1, 1));
+    view.drag_to(none, at(3, 1));
+    view.release(none, at(3, 1));
+    assert_eq!((chunks(), top_row().as_str()), (3, "line 0"), "buttons");
+    view.hover(none, at(5, 2));
+    assert_eq!((chunks(), top_row().as_str()), (1, "line 0"), "motion");
+    view.wheel(-1.0, gdk::ScrollUnit::Wheel, none);
+    assert_eq!((chunks(), top_row().as_str()), (3, "line 0"), "wheel");
+
+    assert!(view.key(gdk::Key::a, 0, none));
+    assert_ne!(top_row(), "line 0", "typing returns to the cursor");
+    backend.write(b"\x1b[?1004l\x1b[?1003l\x1b[?1006l");
+    chunks();
+}
+
+/// A format that counts cells reports the pointer once per cell; SGR-Pixels
+/// (1016) reports every move.
+fn motion_within_a_cell(
+    backend: &GhosttyBackend,
+    view: &GhosttyView,
+    rx: &mut mpsc::Receiver<TerminalEvent>,
+) {
+    let mut chunks = || {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|e| matches!(e, TerminalEvent::DataOut(_)))
+            .count()
+    };
+    let none = gdk::ModifierType::empty();
+    let (cell_w, cell_h) = view.cell_size();
+    let at = |col: i32, dx: i32| {
+        (
+            f64::from(col * cell_w + 1 + dx),
+            f64::from(cell_h + cell_h / 2),
+        )
+    };
+    backend.reset();
+    chunks();
+    for (modes, moves) in [
+        ("\x1b[?1006h", 1),
+        ("\x1b[?1016h", 2),
+        // The format set last counts.
+        ("\x1b[?1016h\x1b[?1006h", 1),
+    ] {
+        backend.write(format!("\x1b[?1003h{modes}").as_bytes());
+        view.hover(none, at(0, 0));
+        chunks();
+        view.hover(none, at(2, 0));
+        view.hover(none, at(2, 2));
+        assert_eq!(chunks(), moves, "{modes:?}");
+        backend.write(b"\x1b[?1003l\x1b[?1006l\x1b[?1016l");
+    }
 }
 
 /// The middle and right buttons reach a tracking program as the
@@ -469,17 +635,21 @@ fn sideways_wheel(
 fn shell_watchers(backend: &GhosttyBackend, view: &GhosttyView) {
     let seen: Rc<RefCell<Vec<String>>> = Rc::default();
     let log = Rc::clone(&seen);
-    view.connect_input(move |data| {
+    widget::connect_input(view.upcast_ref(), move |data| {
         log.borrow_mut()
             .push(format!("input {}", String::from_utf8_lossy(data)))
     });
     let log = Rc::clone(&seen);
-    view.connect_output(move || log.borrow_mut().push("output".into()));
+    widget::connect_output(view.upcast_ref(), move || {
+        log.borrow_mut().push("output".into())
+    });
     let log = Rc::clone(&seen);
-    view.connect_directory(move |uri| log.borrow_mut().push(format!("directory {uri}")));
+    widget::connect_directory(view.upcast_ref(), move |uri| {
+        log.borrow_mut().push(format!("directory {uri}"))
+    });
 
     backend.send_input(b"cd /tmp\r");
-    assert!(view.key(gdk::Key::a, gdk::ModifierType::empty()));
+    assert!(view.key(gdk::Key::a, 0, gdk::ModifierType::empty()));
     backend.write(b"\x1b]7;file://box/tmp\x07");
     assert_eq!(
         *seen.borrow(),
@@ -563,6 +733,12 @@ fn glyphs_on_the_grid(backend: &GhosttyBackend, view: &GhosttyView) {
             assert!(inked(x..x + 1, y..y + 1), "no line in cell {col}");
         }
     }
+
+    // Blank cells are struck through with no glyph beside them.
+    backend.write(b"\r\n\x1b[9m    \x1b[0m");
+    let y = 2 * ch + metrics.strike.0 as usize;
+    let x = cw + cw / 2;
+    assert!(render(view)(x..x + 1, y..y + 1), "no line over blank cells");
 }
 
 /// The cursor's shapes on an empty cell, the hollow block of an unfocused
@@ -867,6 +1043,13 @@ fn primary_selection(
     assert!(primary().is_some_and(|text| text.contains("alpha beta gamma")));
 
     view.primary_clipboard().set_text("a\nb");
+    // A desktop with middle-click paste turned off gets none.
+    let settings = view.settings();
+    let primary_paste = settings.is_gtk_enable_primary_paste();
+    settings.set_gtk_enable_primary_paste(false);
+    assert_eq!(pasted(none), b"", "gtk-enable-primary-paste is off");
+    assert_eq!(pasted(shift), b"", "with Shift too");
+    settings.set_gtk_enable_primary_paste(true);
     assert_eq!(pasted(none), b"a\rb");
     backend.write(b"\x1b[?2004h");
     assert_eq!(pasted(none), b"\x1b[200~a\nb\x1b[201~");
@@ -883,6 +1066,17 @@ fn primary_selection(
     assert_eq!(backend.selected_text().as_deref(), Some("beta"));
     backend.write(b"\x1b[?1000l");
     while rx.try_recv().is_ok() {}
+    settings.set_gtk_enable_primary_paste(primary_paste);
+
+    // Blank cells hold no text to copy: the clipboard keeps what it has.
+    view.clipboard().set_text("kept");
+    view.press(none, 40_000, at(0, 3));
+    view.drag_to(none, at(6, 3));
+    view.release(none, at(6, 3));
+    assert_eq!(backend.selected_text().as_deref(), Some(""));
+    backend.copy_selection();
+    let copied = context.block_on(view.clipboard().read_text_future());
+    assert_eq!(copied.unwrap().as_deref(), Some("kept"));
 }
 
 /// Hovering a link underlines it and sets the cursor, Ctrl+click opens
@@ -1054,7 +1248,7 @@ fn search_highlight(backend: &GhosttyBackend, view: &GhosttyView) {
     assert_eq!(color(0), background());
 
     backend.search("one", false);
-    assert!(view.key(gdk::Key::a, gdk::ModifierType::empty()));
+    assert!(view.key(gdk::Key::a, 0, gdk::ModifierType::empty()));
     assert_eq!(color(0), background());
 
     let popover = gtk4::Popover::new();
@@ -1150,6 +1344,106 @@ fn blinking_text(backend: &GhosttyBackend, view: &GhosttyView) {
     assert!(!timer() && !off());
     wait(phase * 2, &|| off());
     assert!(!timer() && !off(), "a blink-free frame toggled");
+}
+
+/// BEL rings the desktop's bell unless the Audible bell row is `0`, once
+/// for a chunk of output; the BEL that ends an OSC string is none. Either
+/// way `TerminalEvent::Bell` leaves the backend.
+fn bell_rings(
+    backend: &GhosttyBackend,
+    view: &GhosttyView,
+    rx: &mut mpsc::Receiver<TerminalEvent>,
+) {
+    let rings: Rc<std::cell::Cell<u32>> = Rc::default();
+    let count = Rc::clone(&rings);
+    let stub = Rc::new(move |_: &GhosttyView| count.set(count.get() + 1));
+    let desktop = view.imp().ring.replace(Some(stub));
+    assert!(desktop.is_some(), "GTK's bell is the default");
+
+    let install_row = |value: Option<&str>| {
+        install_terminal_defaults(TerminalDefaults {
+            ghostty: GhosttyOptions::from_rows(&|key| {
+                (key == "ghostty.audible_bell")
+                    .then(|| value.map(str::to_string))
+                    .flatten()
+            }),
+            ..Default::default()
+        });
+    };
+    let send_bel = |backend: &GhosttyBackend, rx: &mut mpsc::Receiver<TerminalEvent>| {
+        while rx.try_recv().is_ok() {}
+        backend.write(b"\x07");
+        let bells = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|event| matches!(event, TerminalEvent::Bell))
+            .count();
+        assert_eq!(bells, 1, "Bell leaves the backend even when silent");
+    };
+
+    install_row(None);
+    backend.write(b"\x1b]0;title\x07");
+    assert_eq!(rings.get(), 0);
+    send_bel(backend, rx);
+    assert_eq!(rings.get(), 1);
+    backend.write(b"\x07\x07\x07");
+    assert_eq!(rings.get(), 2, "one ring for a chunk of BELs");
+    while rx.try_recv().is_ok() {}
+
+    install_row(Some("0"));
+    send_bel(backend, rx);
+    assert_eq!(rings.get(), 2, "switched off, an open view rings nothing");
+
+    install_row(Some("1"));
+    send_bel(backend, rx);
+    assert_eq!(
+        rings.get(),
+        3,
+        "switched back on, the open view rings again"
+    );
+
+    install_row(Some("0"));
+    let (later_tx, mut later_rx) = mpsc::channel(16);
+    let later = GhosttyBackend::new(later_tx).expect("engine");
+    let later_view = later.widget().downcast::<GhosttyView>().unwrap();
+    let later_rings: Rc<std::cell::Cell<u32>> = Rc::default();
+    let later_count = Rc::clone(&later_rings);
+    later_view
+        .imp()
+        .ring
+        .replace(Some(Rc::new(move |_: &GhosttyView| {
+            later_count.set(later_count.get() + 1);
+        })));
+    send_bel(&later, &mut later_rx);
+    assert_eq!(later_rings.get(), 0, "a view built while off is silent");
+    install_row(Some("1"));
+    send_bel(&later, &mut later_rx);
+    assert_eq!(later_rings.get(), 1, "and follows a change to on");
+
+    install_terminal_defaults(TerminalDefaults::default());
+    view.imp().ring.replace(desktop);
+}
+
+/// A new text scale, as Large Text sets it, measures the cell again and
+/// refits the grid to the same window.
+fn text_scale(view: &GhosttyView) {
+    let settings = gtk4::Settings::default().expect("settings");
+    let dpi = settings.gtk_xft_dpi();
+    let cols = || view.shared().unwrap().engine.size().0;
+    let pump = || {
+        let context = glib::MainContext::default();
+        for _ in 0..50 {
+            context.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    let (cell, fitted) = (view.cell_size(), cols());
+    // In GTK's 1024ths of a dot; 96 where nothing set one.
+    settings.set_gtk_xft_dpi(2 * if dpi > 0 { dpi } else { 96 * 1024 });
+    pump();
+    assert!(view.cell_size().0 > cell.0, "{cell:?}");
+    assert!(cols() < fitted);
+    settings.set_gtk_xft_dpi(dpi);
+    pump();
+    assert_eq!((view.cell_size(), cols()), (cell, fitted));
 }
 
 /// Options installed as Settings does reach an open view at once and a
@@ -1514,6 +1808,33 @@ fn kitty_images(backend: &GhosttyBackend, view: &GhosttyView) {
         }
     }
     assert!(frames.len() >= 3, "{frames:?}");
+
+    // A redraw waiting for a slow animation does not hold up a fast one.
+    fresh();
+    let animate = |id: u32, gap_ms: u32| {
+        frame(&format!("a=T,i={id}"), [255, 0, 0]);
+        frame(&format!("a=f,i={id},z={gap_ms}"), [0, 255, 0]);
+        backend.write(format!("\x1b_Ga=a,i={id},r=1,z={gap_ms},q=2\x1b\\").as_bytes());
+        backend.write(format!("\x1b_Ga=a,i={id},s=3,q=2\x1b\\").as_bytes());
+    };
+    // The frames of image `id` drawn while the main loop runs.
+    let drawn = |id: u32, ms: u64| {
+        let mut frames = std::collections::HashSet::new();
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(ms) {
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(2));
+            let shown = view.imp().frame.borrow();
+            let of_id = shown.placements.iter().filter(|p| p.image_id == id);
+            frames.extend(of_id.map(|p| p.generation));
+        }
+        frames
+    };
+    animate(12, 10_000);
+    assert_eq!(drawn(12, 100).len(), 1);
+    animate(13, 40);
+    let fast = drawn(13, 500);
+    assert!(fast.len() >= 2, "{fast:?}");
     backend.reset();
 }
 
@@ -1719,8 +2040,8 @@ fn shell_marks(
     backend.reset();
     view.primary_clipboard().set_text("before");
     backend.write(b"plain\r\nbash");
-    assert!(view.key(gdk::Key::O, keys));
-    assert!(view.key(gdk::Key::Up, keys));
+    assert!(view.key(gdk::Key::O, 0, keys));
+    assert!(view.key(gdk::Key::Up, 0, keys));
     assert_eq!(backend.selected_text(), None);
     assert_eq!(top_row(), "plain");
     assert_eq!(primary().as_deref(), Some("before"));
@@ -1736,17 +2057,21 @@ fn shell_marks(
         backend.write(b"\x1b]133;D;0\x07");
     }
     backend.write(b"\x1b]133;A\x07$ \x1b]133;B\x07");
-    assert!(view.key(gdk::Key::Up, keys));
+    assert!(view.key(gdk::Key::Up, 0, keys));
     assert_eq!(top_row(), "$ second");
-    assert!(view.key(gdk::Key::Up, keys));
+    assert!(view.key(gdk::Key::Up, 0, keys));
     assert_eq!(top_row(), "$ first");
-    assert!(view.key(gdk::Key::Down, keys));
+    assert!(view.key(gdk::Key::Down, 0, keys));
     assert_eq!(top_row(), "$ second");
 
-    assert!(view.key(gdk::Key::O, keys));
+    assert!(view.key(gdk::Key::O, 0, keys));
     let selected = backend.selected_text().expect("the command's output");
     assert!(selected.starts_with("second 0\n"), "{selected:?}");
     assert_eq!(primary().as_deref(), Some(selected.as_str()));
+    // On a Cyrillic layout, by the key the US layout types O on.
+    view.shared().unwrap().engine.clear_selection();
+    assert!(view.key(gdk::Key::Cyrillic_SHCHA, 32, keys));
+    assert_eq!(backend.selected_text().as_deref(), Some(selected.as_str()));
 
     // The keys are local: the selection survives and nothing is sent.
     assert!(
@@ -1843,7 +2168,7 @@ fn input_method(
     // Plain typing: the committed text rides on the key. Kitty's mode 8
     // shows it went through the encoder, not out as text.
     let typed = |im: &FakeIm, key, text: &'static str| {
-        assert!(view.key_event(key, none, || {
+        assert!(view.key_event(key, 0, none, || {
             im.commit(text);
             true
         }));
@@ -1852,7 +2177,7 @@ fn input_method(
     assert_eq!(sent(), [b"a".to_vec()]);
     backend.write(b"\x1b[>8u");
     typed(&im, gdk::Key::a, "a");
-    assert!(view.key(gdk::Key::a, none));
+    assert!(view.key(gdk::Key::a, 0, none));
     let reports = sent();
     assert_eq!(reports.len(), 2);
     assert_eq!(reports[0], reports[1]);
@@ -1860,12 +2185,12 @@ fn input_method(
 
     // A dead key shows and sends nothing; its letter sends the composed
     // text as text, under Kitty's mode too.
-    assert!(view.key_event(gdk::Key::dead_acute, none, || {
+    assert!(view.key_event(gdk::Key::dead_acute, 0, none, || {
         im.compose("\u{b4}", None);
         true
     }));
     assert_eq!(sent(), [] as [Vec<u8>; 0]);
-    assert!(view.key_event(gdk::Key::e, none, || {
+    assert!(view.key_event(gdk::Key::e, 0, none, || {
         im.compose("", None);
         im.commit("é");
         true
@@ -1879,7 +2204,7 @@ fn input_method(
 
     // A composed syllable and the Enter the input method declined.
     im.compose("하", None);
-    assert!(view.key_event(gdk::Key::Return, none, || {
+    assert!(view.key_event(gdk::Key::Return, 0, none, || {
         im.compose("", None);
         im.commit("하");
         false
@@ -1889,18 +2214,30 @@ fn input_method(
     // A key the input method declines reaches the program mid-composition.
     im.compose("ni", None);
     let ctrl = gdk::ModifierType::CONTROL_MASK;
-    assert!(view.key_event(gdk::Key::c, ctrl, || false));
+    assert!(view.key_event(gdk::Key::c, 0, ctrl, || false));
     assert_eq!(sent(), [b"\x03".to_vec()]);
     im.compose("", None);
 
+    // On a Cyrillic layout the chord goes by where the key sits.
+    assert!(view.key_event(gdk::Key::Cyrillic_es, 54, ctrl, || false));
+    assert_eq!(sent(), [b"\x03".to_vec()]);
+
+    // Shift+1 on the display's US layout: the key reported is 1, not the
+    // "!" it types.
+    backend.write(b"\x1b[>9u");
+    let shift = gdk::ModifierType::SHIFT_MASK;
+    assert!(view.key(gdk::Key::exclam, 10, shift));
+    assert_eq!(sent(), [b"\x1b[49;2u".to_vec()]);
+    backend.write(b"\x1b[<u");
+
     // An asynchronous answer: the press is kept and the commit comes later.
-    assert!(view.key_event(gdk::Key::a, none, || true));
+    assert!(view.key_event(gdk::Key::a, 0, none, || true));
     assert_eq!(sent(), [] as [Vec<u8>; 0]);
     im.commit("你好");
     assert_eq!(sent(), ["你好".as_bytes().to_vec()]);
 
     // Keys nothing wants still propagate.
-    assert!(!view.key_event(gdk::Key::Shift_L, none, || false));
+    assert!(!view.key_event(gdk::Key::Shift_L, 0, none, || false));
 
     // The unfinished text covers the cell, the cursor included, and goes
     // with the composition; the input method's own attributes apply.

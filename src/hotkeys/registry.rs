@@ -178,12 +178,7 @@ impl ActionRegistry {
                 reason: unparsable_reason(new_key),
             });
         }
-        let mut conflicts: Vec<String> = self
-            .conflicts_for(id, new_key)
-            .into_iter()
-            .map(|a| a.id.clone())
-            .collect();
-        conflicts.sort();
+        let conflicts = self.conflicting_ids(id, new_key);
         if !conflicts.is_empty() && policy == ConflictPolicy::Reject {
             return Err(RebindError::Conflict {
                 key: new_key.to_string(),
@@ -202,19 +197,45 @@ impl ActionRegistry {
         Ok(conflicts)
     }
 
-    /// Per-row "Reset to Default" (doc 11 §Settings page).
-    pub fn reset_to_default(&mut self, id: &str) -> Result<(), RebindError> {
-        let action = self.get_mut(id)?;
-        action.current_key = action.default_key.clone();
-        action.enabled = true;
-        action.is_default = true;
+    /// Per-row "Reset to Default" (doc 11 §Settings page): a checked rebind
+    /// to the compiled-in key, so a default another action took meanwhile
+    /// is handled per `policy` too. Returns the ids an override displaced.
+    pub fn reset_to_default(
+        &mut self,
+        id: &str,
+        policy: ConflictPolicy,
+    ) -> Result<Vec<String>, RebindError> {
+        let default_key = self.get_mut(id)?.default_key.clone();
+        self.rebind_checked(id, &default_key, policy)
+    }
+
+    /// Enable or disable without touching the binding. Enabling is refused
+    /// while another action holds the chord.
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), RebindError> {
+        if enabled {
+            let action = self.get_mut(id)?;
+            let (key, context) = (action.current_key.clone(), action.context);
+            let conflicts = self.conflicting_ids(id, &key);
+            if !conflicts.is_empty() {
+                return Err(RebindError::Conflict {
+                    key,
+                    context,
+                    conflicts,
+                });
+            }
+        }
+        self.get_mut(id)?.enabled = enabled;
         Ok(())
     }
 
-    /// Enable or disable without touching the binding.
-    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), RebindError> {
-        self.get_mut(id)?.enabled = enabled;
-        Ok(())
+    fn conflicting_ids(&self, id: &str, key: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .conflicts_for(id, key)
+            .into_iter()
+            .map(|a| a.id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Apply a stored binding as-is (doc 11 §Persistence).
@@ -231,12 +252,6 @@ impl ActionRegistry {
 
     pub fn action(&self, id: &str) -> Option<&Action> {
         self.actions.get(id)
-    }
-
-    /// Mutable access for metadata; rebind through [`Self::rebind`] so
-    /// `is_default` cannot go stale.
-    pub fn action_mut(&mut self, id: &str) -> Option<&mut Action> {
-        self.actions.get_mut(id)
     }
 
     fn get_mut(&mut self, id: &str) -> Result<&mut Action, RebindError> {

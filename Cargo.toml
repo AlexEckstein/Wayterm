@@ -48,6 +48,9 @@ vnc-rs = "=0.6.0"
 x11rb = { version = "0.14", features = ["xinput"] }
 gdk4-x11 = "0.11"
 saphyr = { version = "0.4", default-features = false }
+# saphyr's parser, whose events give an Asbru file's nesting and size before
+# saphyr reads it (doc 10 §Asbru-CM).
+saphyr-parser = "0.4.1"
 # Secret Service / Flatpak portal keyring (doc 05).
 oo7 = "0.7"
 pollster = "1.0"

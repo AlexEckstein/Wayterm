@@ -75,7 +75,11 @@ Disabled and unbound actions hold no chord. Chords compare by key, not by
 spelling (§Trigger parsing): a captured `Ctrl+Shift+t` collides with
 `new_tab`'s `Ctrl+Shift+T`. A rebind onto a taken chord is refused (the UI
 then asks "*Ctrl+Shift+T* is already bound to 'New Tab'. Override?");
-overriding takes the chord and unbinds and disables the loser.
+overriding takes the chord and unbinds and disables the loser. Reset to
+default is a rebind to the compiled-in key and passes the same check: a
+default another action took meanwhile is taken back only by overriding.
+Enabling a disabled action is refused while another action holds its
+chord; disabling is never refused.
 
 ## Default actions
 
@@ -178,30 +182,37 @@ Bindings are stored in canonical UI format and converted for GTK:
 ## HotkeyEngine
 
 `HotkeyEngine` (`src/hotkeys/engine.rs`) wraps the registry with the
-checked rebind (`Reject` or `Override`), reset, enable/disable,
+checked rebind and reset (`Reject` or `Override`), enable/disable,
 persistence and JSON export.
 
 `install(window, hosts)` adds the dispatcher (§Dispatch) to the main
-window. Each `ContextHost` says when one context is active, checked at
-each key press; the main window hosts `terminal` (a live terminal, focus
-not in a text field), and `session_tree` and `sftp` on their panels'
-widgets. Global needs no host; a context without one stays unbound.
-Disabled and unbound actions hold a never-trigger. Installing again
-replaces the controller.
+window. It is the GTK side of the engine and lives, with `ContextHost`,
+in `src/hotkeys/dispatch.rs`. Each `ContextHost` says when one context is
+active, checked at each key press; the main window hosts `terminal` (a
+live terminal, focus not in a text field), and `session_tree` and `sftp`
+on their panels' widgets. Global needs no host; a context without one
+stays unbound. Disabled and unbound actions hold a never-trigger.
+Installing again replaces the controller.
 
-Once installed, `rebind`/`rebind_with`, `reset_to_default` and
-`set_enabled` swap only the triggers they changed (an override also its
-losers), in place. `load_from_db` rebuilds the rows it applied and the
-actions they displaced, and `import_json` re-syncs every binding. The
-settings page goes through these methods, so a change takes effect live.
+Once installed, `rebind`/`rebind_with`,
+`reset_to_default`/`reset_to_default_with` and `set_enabled` swap only the
+triggers they changed (an override also its losers), in place.
+`load_from_db` rebuilds the rows it applied and the actions they
+displaced, and `import_json` re-syncs every binding. The settings page
+goes through these methods, so a change takes effect live.
 
 ## Settings page
 
 The Keyboard Shortcuts page of the Settings window
 (`src/ui/settings/hotkeys.rs`, doc 13) lists every action (name | key |
 context) with Capture and Reset buttons. Capture opens a small modal that
-records the next chord (Escape cancels; bare modifiers are ignored).
-Conflicts raise the Override? prompt; every change is saved immediately.
+records the next chord (Escape cancels; bare modifiers are ignored: the
+modifier and lock keys, `AltGr` and the other level and layout switches,
+Compose, and any key the layout itself calls a modifier). A key or chord
+that cannot be bound is refused in that window, which waits for another.
+Conflicts raise the Override? prompt, from Capture and from Reset; every
+change is saved immediately, and a failed save is reported: the change is
+in effect, but may be gone after a restart.
 A `ListBox` stands in for a `ColumnView`: the same columns, less machinery
 for 34 rows.
 
@@ -221,9 +232,10 @@ to the *current* binding, oldest first:
 - Keys load canonical, so a row that spells a default chord differently is
   that default again.
 
-Saving writes one `is_default = 0` row per rebound or disabled action
-(replacing any earlier row inside a `BEGIN IMMEDIATE` transaction) and
-deletes the row of every action back at its default.
+Saving writes one `is_default = 0` row per rebound or disabled action,
+replacing any earlier one, and deletes the row of every action back at its
+default, all in one `BEGIN IMMEDIATE` transaction: if a write fails, the
+stored layout stays as it was.
 
 The compiled-in table is the only source of defaults: the store holds no
 row for an action at its default.
@@ -231,8 +243,9 @@ row for an action at its default.
 Layouts export as JSON (`{"version": 1, "bindings": [...]}`,
 `src/hotkeys/transfer.rs`), deviations only, so an import onto a newer
 build keeps that build's defaults. Imported chords override what holds
-them; unknown actions, changed contexts, and keys that no longer bind are
-skipped and reported.
+them, but a disabled binding holds no chord and takes none; unknown
+actions, changed contexts, and keys that no longer bind are skipped and
+reported.
 
 ## Limitations
 

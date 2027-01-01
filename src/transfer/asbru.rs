@@ -1,20 +1,38 @@
 //! An Asbru-CM YAML export → folders and sessions. Entries live under
 //! `environments` (or at the top level), keyed by uuid; `_is_group` marks
 //! a folder and `parent` names its parent's uuid (`__PAC__ROOT__` = the
-//! root). Any field naming a password or passphrase is never copied.
+//! root). Any field naming a password or passphrase is never copied, apart
+//! from `passphrase user`, which holds the login of a public key entry.
 
 use std::collections::{BTreeSet, HashMap};
 
 use saphyr::{LoadableYamlNode, Scalar, Yaml};
+use saphyr_parser::{BufferedInput, Event, Parser};
 
-use super::{FolderSet, ImportError, ImportReport, Parsed};
+use super::{FolderSet, ImportError, ImportReport, MAX_FOLDER_DEPTH, Parsed};
 use crate::store::model::{AuthMethod, SessionConfig, SessionType};
 
 /// The `parent` of a top-level entry.
 const ROOT: &str = "__PAC__ROOT__";
 
-/// Fields read here (or deliberately structural).
-const KNOWN_FIELDS: [&str; 10] = [
+/// The most levels that lists and mappings may nest, an alias counting with
+/// the levels of what it names. The YAML reader calls itself for every level
+/// with no bound of its own.
+pub(super) const MAX_DEPTH: usize = 1024;
+
+/// The most nodes the YAML reader may have to build: every value, list and
+/// mapping, keys included. An alias is a copy of all it names, and the reader
+/// keeps one more of each anchored node for the aliases to come. 10,000
+/// sessions of 60 fields each are some 1.2 million.
+pub(super) const MAX_NODES: usize = 3_000_000;
+
+/// The most bytes of values and tags in those nodes, copies included. At both
+/// limits, the reader and the sessions made from it take about 1 GB.
+pub(super) const MAX_TEXT: usize = 64 << 20;
+
+/// Fields read here (or deliberately structural). `passphrase user` is a
+/// user name, whatever its key says.
+const KNOWN_FIELDS: [&str; 11] = [
     "_is_group",
     "name",
     "parent",
@@ -25,9 +43,112 @@ const KNOWN_FIELDS: [&str; 10] = [
     "user",
     "auth type",
     "public key",
+    "passphrase user",
 ];
 
+/// What the YAML reader builds for a node, all that is in it included.
+#[derive(Clone, Copy, Default)]
+struct Extent {
+    /// Levels of lists and mappings.
+    levels: usize,
+    nodes: usize,
+    /// Bytes of values and tags.
+    text: usize,
+}
+
+impl Extent {
+    /// One node: a value, or a list or mapping that has just opened.
+    fn one(levels: usize, text: usize) -> Self {
+        Self {
+            levels,
+            nodes: 1,
+            text,
+        }
+    }
+
+    /// Count `other` in, stopping at the top: an alias of an alias doubles the
+    /// count, and so on with every line.
+    fn add(&mut self, other: Self) {
+        self.nodes = self.nodes.saturating_add(other.nodes);
+        self.text = self.text.saturating_add(other.text);
+    }
+}
+
+/// Refuse `text` if what the reader would build from it nests past
+/// [`MAX_DEPTH`] or is larger than [`MAX_NODES`] or [`MAX_TEXT`]. The parser
+/// hands out one event at a time, without calling itself or copying what an
+/// alias names, so this finds out before the reader starts on the file.
+pub(super) fn check_limits(text: &str) -> Result<(), ImportError> {
+    let too_deep = || {
+        ImportError::Parse(format!(
+            "lists and mappings nest more than {MAX_DEPTH} levels deep"
+        ))
+    };
+    // The open lists and mappings: each one's anchor and what it holds so far.
+    let mut open: Vec<(usize, Extent)> = Vec::new();
+    // What the node each anchor names holds.
+    let mut anchored: HashMap<usize, Extent> = HashMap::new();
+    // All the reader would hold.
+    let mut total = Extent::default();
+    for event in Parser::new(BufferedInput::new(text.chars())) {
+        let (event, _) = event.map_err(|e| ImportError::Parse(e.to_string()))?;
+        // A node that is now complete.
+        let (anchor, node) = match event {
+            Event::SequenceStart(anchor, tag) | Event::MappingStart(anchor, tag) => {
+                // The reader keeps the tag of a list or mapping.
+                let tag = tag.map_or(0, |tag| tag.handle.len() + tag.suffix.len());
+                let node = Extent::one(1, tag);
+                total.add(node);
+                open.push((anchor, node));
+                if open.len() > MAX_DEPTH {
+                    return Err(too_deep());
+                }
+                continue;
+            }
+            Event::SequenceEnd | Event::MappingEnd => match open.pop() {
+                Some(node) => node,
+                None => continue,
+            },
+            Event::Scalar(value, _, anchor, tag) => {
+                let tag = tag.map_or(0, |tag| tag.handle.len() + tag.suffix.len());
+                let node = Extent::one(0, value.len() + tag);
+                total.add(node);
+                (anchor, node)
+            }
+            Event::Alias(id) => {
+                // The reader makes one bad value of a node that is still open.
+                let open_node = Extent::one(0, 0);
+                let node = anchored.get(&id).copied().unwrap_or(open_node);
+                if open.len() + node.levels > MAX_DEPTH {
+                    return Err(too_deep());
+                }
+                total.add(node);
+                (0, node)
+            }
+            _ => continue,
+        };
+        // Anchors are numbered from 1.
+        if anchor > 0 {
+            anchored.insert(anchor, node);
+            total.add(node);
+        }
+        if let Some((_, parent)) = open.last_mut() {
+            parent.levels = parent.levels.max(node.levels + 1);
+            parent.add(node);
+        }
+    }
+    if total.nodes > MAX_NODES || total.text > MAX_TEXT {
+        return Err(ImportError::Parse(format!(
+            "the file holds more than {MAX_NODES} values or {} MiB of text, \
+             an alias counting with what it names",
+            MAX_TEXT >> 20
+        )));
+    }
+    Ok(())
+}
+
 pub fn parse(text: &str) -> Result<Parsed, ImportError> {
+    check_limits(text)?;
     let docs = Yaml::load_from_str(text).map_err(|e| ImportError::Parse(e.to_string()))?;
     let top = match docs.as_slice() {
         [doc] if doc.is_mapping() => doc,
@@ -66,18 +187,19 @@ pub fn parse(text: &str) -> Result<Parsed, ImportError> {
         if groups.contains_key(uuid.as_str()) {
             // Empty groups are kept too.
             path.push(name);
-            folders.ensure(path.iter().map(String::as_str));
+            folders.ensure(path.iter().map(String::as_str))?;
             continue;
         }
-        let folder = folders.ensure(path.iter().map(String::as_str));
+        let folder = folders.ensure(path.iter().map(String::as_str))?;
         for (key, value) in entry.as_mapping().into_iter().flatten() {
             let Some(key) = key.as_str() else { continue };
             let lowered = key.to_ascii_lowercase();
+            if KNOWN_FIELDS.contains(&lowered.as_str()) || is_blank(value) {
+                continue;
+            }
             if lowered.contains("pass") || lowered.contains("secret") {
-                if !is_blank(value) {
-                    secrets.insert(key.to_string());
-                }
-            } else if !KNOWN_FIELDS.contains(&lowered.as_str()) && !is_blank(value) {
+                secrets.insert(key.to_string());
+            } else {
                 unknown.insert(key.to_string());
             }
         }
@@ -124,6 +246,10 @@ pub fn parse(text: &str) -> Result<Parsed, ImportError> {
                 Some("publickey") => {
                     session.auth_method = Some(AuthMethod::Key);
                     session.key_path = text_field(entry, "public key");
+                    // Asbru keeps the login of such an entry apart.
+                    if let Some(user) = text_field(entry, "passphrase user") {
+                        session.username = Some(user);
+                    }
                 }
                 Some("userpass") => session.auth_method = Some(AuthMethod::Password),
                 _ => {}
@@ -146,12 +272,16 @@ pub fn parse(text: &str) -> Result<Parsed, ImportError> {
     Ok((folders.folders, sessions, report))
 }
 
-/// Names of the groups from the root down to `parent`. A dangling or
-/// cyclic parent chain stops where it breaks.
+/// Names of the groups from the root down to `parent`, stopping one group
+/// past the folder depth limit so a long chain is not walked whole. A
+/// dangling or cyclic parent chain stops where it breaks.
 fn group_path(groups: &HashMap<&str, &Yaml>, mut parent: Option<String>) -> Vec<String> {
     let mut path = Vec::new();
     let mut seen = BTreeSet::new();
     while let Some(uuid) = parent.filter(|p| p != ROOT) {
+        if path.len() > MAX_FOLDER_DEPTH {
+            break;
+        }
         let Some(group) = groups.get(uuid.as_str()) else {
             break;
         };

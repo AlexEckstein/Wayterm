@@ -11,7 +11,8 @@ Code: `src/transport/types.rs`, `factory.rs`, `reconnect.rs` (display-free);
 `src/ui/tabs/` — `mod.rs` (the page core), the per-type connect flows,
 `terminal_tab.rs`, `resilience.rs`, `ended.rs`, `key_offer.rs` (doc 04 §The
 offer after a password sign-in), `label.rs`, `actions.rs`, `state.rs`,
-`restore.rs`; `src/ui/dialogs/host_picker.rs`,
+`restore.rs`, `page_sidebar.rs` (the page's SFTP sidebar and following the
+shell's directory); `src/ui/dialogs/host_picker.rs`,
 `src/ui/status_bar.rs`, `status_bar/segments.rs` and
 `status_bar/settings.rs`, `src/ui/tray.rs`.
 
@@ -34,8 +35,9 @@ it.
 
 Opening a session that already has a tab adds a second, independent tab.
 Each page gets a unique tab id, so the resilience registry, reconnects and
-disconnects work per tab, not per session. A duplicate SSH tab connects
-without tmux (doc 04 §Tmux session persistence).
+disconnects work per tab, not per session. An SSH tab opened while another
+of its session uses tmux connects without it (doc 04 §Tmux session
+persistence).
 
 ## The Transport trait
 
@@ -66,7 +68,8 @@ pub enum TransportError { ConnectionFailed(String), HostKeyRejected(String),
 
 - There is no `read()`. Each transport's **reader task** pushes
   `DataReceived` for every chunk and, on close, `SessionEnded` if the
-  shell exited or `ConnectionLost` if not.
+  shell exited or `ConnectionLost` if not. The SSH reader sends `Error`
+  instead when the server refuses the shell or tmux (doc 04 §SSHTransport).
 - A transport owns one channel, never the SSH session: that is a shared
   `SshConnection` (doc 04 §Connection supervisor).
 - `HostKeyRejected` is distinct from `AuthFailed`. `Cancelled` means the
@@ -114,14 +117,23 @@ before reading its rows and columns, never a hardcoded 80×24.
 
 ## Connect flow
 
-`start_connect` (`src/ui/tabs/mod.rs`) runs for a new tab, Retry, and every
-reconnect:
+`start_connect` (`src/ui/tabs/mod.rs`) runs for a new tab, Retry, `r`, and
+every reconnect:
 
 1. It bumps the page's **generation**. Each attempt is tagged with it, so
    a cancelled or superseded attempt (Cancel, Retry, close) drops its
    result, and an SSH one also ends its dial (doc 04 §Connect timeout).
 2. It stops the old forward engine and closes the old terminal.
-3. It hands the page to its type's flow (§Tab kinds).
+3. It reads the session's row again and the page keeps that copy, so an
+   edit made while the tab was open applies to this connect, and the status
+   bar, the alerts and the forwards go by it. A live connection is not
+   touched by an edit. A row that was deleted or cannot be read leaves the
+   page its copy; the "+" shell has no row. A page is built for its
+   session's type, so a session whose type was changed is not connected:
+   the error view says to open it again, and a reconnect run ends there.
+   The tab's label stays, and a tab opened without tmux stays without it
+   (doc 04 §Tmux session persistence).
+4. It hands the page to its type's flow (§Tab kinds).
 
 A terminal flow ends in `finish_connect` (`src/ui/tabs/terminal.rs`):
 create the backend (doc 02 §Backend selection) and apply its color scheme,
@@ -135,11 +147,15 @@ back if nothing else holds it, so it never pulls focus out of the SFTP
 sidebar or the session tree. Moving to a tab with `next_tab`,
 `prev_tab` or `goto_tab_N` (doc 11 §Handlers) puts focus in its terminal
 too, since the user asked for that tab; left alone, GTK parks it on the
-tab bar.
+tab bar. On a VNC page it goes to the desktop (doc 08 §Tabs): there, when
+closing another tab leaves that one current, and when hiding the side
+panel hands the focus back (doc 01 §Side dock).
 
 Every page shows one of the shared status views (`src/ui/tabs/views.rs`):
 connecting (with Cancel), disconnected, or an error with Retry and Close
-Tab.
+Tab. A view that replaces a terminal takes it off the page, so the
+terminal shortcuts and the macro recorder leave it alone (doc 11
+§Dispatch).
 
 ## Lifecycle
 
@@ -169,32 +185,57 @@ current.
 ### Reconnect
 
 The reader emits `ConnectionLost` (over SSH, a silently dead link is
-caught by keepalives, doc 04 §Keepalives) and a tray alert is posted
-(§Tray). With `reconnect_on_drop` on (the default) the reconnect driver
-retries on its own; off, it asks before each attempt ("Reconnect to
-`host`? (attempt N)", No / Reconnect). Every attempt is a fresh connect
-through the supervisor, so a tmux session reattaches.
+caught by keepalives or, during a send, by a limit on the socket, doc 04
+§Keepalives) and a tray alert is posted (§Tray). The drop starts a
+reconnect run. With `reconnect_on_drop` on
+(the default) it retries on its own; off, it asks before each attempt
+("Reconnect to `host`? (attempt N)", No / Reconnect), the first time once
+the first backoff is over. The question comes unasked, maybe while the user
+types, so No is its default button and has the focus: neither Enter nor
+Space accepts it, and Escape means No too. The dialog sits over the window
+and names where the attempt would go by the session as saved when it asks
+(the host, a serial line's `device@baud` or a local shell's path), as
+several tabs can drop at once. Every attempt is a fresh connect through the
+supervisor, so a tmux session reattaches, and goes by the session as saved
+then (§Connect flow).
 
 - **Backoff:** 1 s, 2 s, 5 s, 10 s, then every 60 s, applied before every
-  attempt, the first included. Attempts are unlimited while the tab is
-  open; each publishes `Reconnecting { attempt }`.
-- A connect that fails with `Cancelled`, a declined prompt, or a cancelled
-  token ends the run; a declined or exhausted run leaves the tab
-  `Disconnected`.
+  attempt, the first included. Attempts go on while the tab is open, up
+  to the limit below; each publishes `Reconnecting { attempt }`, and the
+  tab's status stays that while the attempt connects.
+- A connect that fails with `Cancelled` or `HostKeyRejected` (denied at
+  the prompt or refused by the host key policy, doc 04 §Host key
+  verification), a declined prompt, or a cancelled token ends the run. A
+  run declined after an attempt, or one a rejected key ended, leaves the
+  tab `Disconnected`; one declined before its first attempt leaves it as
+  it was.
+- **Refused sign-ins:** with `reconnect_on_drop` on, a run gives up at its
+  third attempt that fails with `AuthFailed`, since one more sign-in a
+  minute could lock the account. Other failures neither count nor start
+  the count over, so a machine without a network keeps trying; each run
+  counts from zero. The tab keeps its error view with Retry, which says
+  that Wayterm has stopped trying because the server refused the sign-in.
+  `AuthFailed` is every sign-in that did not succeed, so one that failed
+  on this machine (an unreadable key file, no agent) counts too; the view
+  shows the reason. With the setting off every attempt is asked for, and
+  there is no limit.
 - A connect the user starts (Retry, `r`) ends the run, even one waiting
   out its backoff, so the run's next attempt never replaces the
   connection the user made. Only the run stops: the tab's token stays.
+  The tab counts as disconnected until that connect is through, so closing
+  it after one that failed or was cancelled asks nothing.
 - The `reconnect` action starts a run on the current tab (a second press
-  while one runs does nothing); `disconnect` cancels its token.
+  while one runs does nothing), which publishes the same states as a run
+  a drop started. `disconnect` cancels the tab's token.
 
-Disconnect, a lost connection (whether or not a run starts), the shell's
-exit (§Session end) and a transport that fails to connect (§Wiring) all
-release the tab's hold on its connection: the forward engine stops
-(doc 04 §Port forwarding), the terminal's transport closes and the
-sidebar ends its SFTP task, or a local tab's its file task (doc 07
-§Layout). Once no other tab shares the
-connection, the supervisor disconnects it (doc 04 §Connection
-supervisor), and the next attempt dials fresh.
+Disconnect, a lost connection (at once, whatever its run does next), the
+shell's exit (§Session end) and a transport that fails to connect
+(§Wiring) all release the tab's hold on its connection: the forward
+engine stops (doc 04 §Port forwarding), the terminal's transport closes
+and the sidebar ends its SFTP task, or a local tab's its file task (doc
+07 §Layout). Once no other tab shares the connection, the supervisor
+disconnects it (doc 04 §Connection supervisor), and the next attempt
+dials fresh.
 
 `transport::reconnect` holds the policy and driver, display-free and
 tested against paused time; `ui::tabs::resilience` holds the dialogs, the
@@ -214,7 +255,9 @@ as Retry), `q` closes the tab (`ui::tabs::ended`).
 A label is the session name plus a close button (`src/ui/tabs/label.rs`).
 It does not follow the terminal's window title (OSC 0/2): only the user
 changes it. Double-clicking the name, or `rename_tab`, opens a "Rename
-Tab" prompt; an empty name is ignored.
+Tab" prompt; an empty name is ignored, and OK on the name as it was does
+not make it one the user gave (§Restoring tabs). An open tab keeps its
+name when its session is renamed.
 
 ## Tab bar
 
@@ -242,19 +285,29 @@ The tab bar's "+" skips the picker and opens a local shell at once.
 ## Restoring tabs
 
 The open tabs are saved as one JSON array in the `open_tabs` settings row
-(`src/ui/tabs/state.rs`): per tab its session id (or none), label,
-creation time and position. Only identity is stored, never a credential
-or connection detail. Missing fields default and unknown ones are
-ignored, so lists from older and newer builds both restore.
+(`src/store/open_tabs.rs` for the stored type and JSON,
+`src/ui/tabs/state.rs` for the ordering): per tab its session id (or none), label,
+whether the user gave it that name, creation time and position. Only
+identity is stored, never a credential or connection detail. Missing
+fields default and unknown ones are ignored, so lists from older and newer
+builds both restore.
 
 `TabPersistence` (`src/ui/tabs/restore.rs`) saves on tab open, close and
-rename, debounced by 2 s so a rename is one write, and once more on exit.
+rename, debounced by 2 s so a rename is one write, and once more on exit:
+as the window closes and, since the tray's Quit and the relaunch under X11
+close no window, as the application shuts down.
 At launch it reopens the saved tabs in order (by position, then age, then
-session id) and focuses the last one. Restored session tabs connect as
-they open, like new ones but without the duplicate-tmux notice and the key
-login offer (doc 04 §The offer after a password sign-in); a tab whose
-session no longer exists reopens detached (label and close button only). A
-corrupt list costs one launch's layout, never the launch.
+session id) and focuses the last one. A name the user gave a tab with
+Rename Tab survives the restart; any other tab comes back under its
+session's name as it is by then, or under its saved label if there is no
+session to read it from. Restored session tabs connect as they open, like
+new ones but without the duplicate-tmux notice and the key login
+offer (doc 04 §The offer after a password sign-in); a tab whose session no
+longer exists reopens detached (label and close button only). One whose
+session is there but cannot be read, as after a downgrade from a version
+that wrote a new kind of value, reopens detached too, but keeps its session
+id, and connects again at a launch that can read the row. A corrupt list
+costs one launch's layout, never the launch.
 
 ## Status bar
 
@@ -352,6 +405,11 @@ window quits.
 A dropped connection posts a desktop notification through
 `gio::Notification`: "Wayterm" / "`session` connection lost".
 
+Wayterm has one window. A notification has no action of its own, so
+clicking it activates the application, as launching Wayterm again does;
+both show the window of the running instance, out of the tray too, and
+build no other.
+
 A program's own notifications reach the tray too (doc 02:
 `TerminalEvent::Notification`): OSC 9 and OSC 777 (`notify`) from a
 remote shell arrive as `(title, body)`, raised as engine effects like
@@ -362,8 +420,10 @@ back; an alert is dropped when its body says nothing to say, when
 the tab is the one in view, and when the queue has shed it. The
 text arrives from the remote side: control characters — a NUL would
 cut GDK's string short — are stripped, so titles and bodies are
-single lines of text; a blank title falls back to the session's
-name. The id is stable per tab, in the pattern of the disconnect
+single lines of text, and the bidirectional controls, which would
+change the order it is shown in, go too (Unicode's Bidi_Control, the
+same ones a server's challenges lose, doc 04 §Challenges); a blank
+title falls back to the session's name. The id is stable per tab, in the pattern of the disconnect
 alert's, so repeated alerts replace each other.
 
 ## Limitations
@@ -372,6 +432,9 @@ alert's, so repeated alerts replace each other.
   shortcut context for them (doc 11 §Dispatch). A focused RDP desktop
   takes those too (doc 08 §Keyboard focus).
 - Reconnect is never automatic after `SessionEnded`, by design.
+- A process that ends without shutting the application down, as on a
+  signal or a lost display server, makes no final save: tab changes from its
+  last 2 s are lost.
 - The tray answers `ProvideXdgActivationToken` but does not use the
   token, so on Wayland a restored window may not take focus.
 - A host that registers after the item was registered does not make the

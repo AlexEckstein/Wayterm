@@ -12,8 +12,8 @@ A connection manager that auto-accepts host keys is a MITM hole: that is
 a release blocker, not a feature gap.
 
 Code: `src/transport/` — `connection.rs` (`SshConnection`, the russh
-handler), `supervisor.rs` (the pool), `handshake.rs` (the connect
-timeout), `ssh.rs` (`SSHTransport`),
+handler), `supervisor.rs` (the pool), `hop.rs` (one hop's dial),
+`handshake.rs` (the connect timeout), `ssh.rs` (`SSHTransport`),
 `hostkey.rs`, `auth.rs` (the chain; `auth/password.rs`,
 `auth/identities.rs`), `jump.rs`, `forward.rs`, `traffic.rs`,
 `host_stats.rs`, `bandwidth.rs`, `load.rs`, `disks.rs`, `remote_script.rs`;
@@ -29,7 +29,13 @@ A transport owns one channel, never the SSH session. The session is an
 `SshConnection`: one authenticated russh handle that opens session
 channels (`SSHTransport`), SFTP subsystem and exec channels (doc 07), and
 direct-tcpip channels for jump hosts and local forwards. It is a module
-boundary (AGENTS.md).
+boundary (AGENTS.md). Channels open independently of one another: one the
+server is slow to answer (a forward to a target that drops packets is
+answered only when the server gives up on it) holds up no other use of the
+connection. Whoever asked may give up first (a stopped forward, a cancelled
+or timed-out dial), so each open runs in a task of its own, which closes a
+channel the server confirms after that. The task holds the russh handle,
+not the `SshConnection`, and ends when the connection is let go.
 
 `ConnectionSupervisor` (one per window) shares one connection per
 (host, port, username), kept apart by whether its host key was checked,
@@ -49,13 +55,16 @@ included.
   a server disconnect, or a dead link caught by §Keepalives) evicts it and
   dials fresh, even while other consumers still hold it;
 - concurrent dials for one key may race; the loser disconnects its own
-  connection and adopts the winner's;
+  connection and adopts the winner's, unless the winner's has closed by
+  then, which the new one replaces;
 - each dial belongs to one tab's attempt, and ending the attempt ends only
   that dial (§Connect timeout);
 - dialing runs host-key verification and the auth chain. Because prompts
   block until answered, the UI runs the dial on tokio's blocking pool and
   each prompt hops to the GTK main thread; a gone main loop means reject
-  or cancel.
+  or cancel. russh asks about the host key from a task of its own, on a
+  runtime worker, so the verifier runs on the blocking pool too: an open
+  question holds up no other I/O.
 
 So two tabs to the same user@host share one connection, and the SFTP
 sidebar never logs in a second time.
@@ -69,6 +78,10 @@ direct-tcpip channel on. When they run out the dial fails with "timed out
 after 30 s waiting for `host:port`", a `ConnectionFailed` like a refused
 connection, so an automatic reconnect tries again (doc 03 §Reconnect).
 
+A name with several addresses has them tried in order. Each but the last
+gets an equal share of the time left when its turn comes, so that a silent
+one (a firewalled IPv6 address, say) cannot use up the 30 s.
+
 The clock stops during the host-key check (§Host key verification), which
 happens inside the key exchange and may be waiting on the user, and
 authentication comes after it, so no prompt counts against the limit.
@@ -81,16 +94,30 @@ that task and closes the socket or channel.
 An attempt that is cancelled, superseded or whose tab closes (doc 03
 §Connect flow) drops its dial at once. If the user is then being asked
 about a host key, the dial is dropped after they answer, so that a key
-they accept is still saved. A password prompt blocks the dial's own
-thread, so its dial ends after the answer too.
+they accept is still saved. A password prompt, and the desktop's prompt to
+unlock the keyring (doc 05 §Keyring), block the dial's own thread, so the
+dial ends after the answer too.
 
 ## SSHTransport
 
 `connect` opens a session channel, requests an `xterm-256color` PTY with
-the terminal's measured grid, then starts either the login shell or tmux
-(§Tmux session persistence), and splits the channel: the reader task owns
-the read half, `write`/`resize` use the write half. stderr is shown inline
-with stdout.
+the terminal's measured grid and UTF-8 input (`IUTF8`, RFC 8160, so that a
+Backspace in canonical mode erases a whole character), then starts either
+the login shell or tmux (§Tmux session persistence), and splits the
+channel: the reader task owns the read half, `write`/`resize` use the write
+half. stderr is shown inline with stdout.
+
+The PTY request and the one that starts the shell or tmux each ask for a
+reply, which `connect` does not wait for, so a server that never sends one
+holds nothing up. Replies come in the order of the requests, which is how
+the two are told apart. A refused PTY (a `no-pty` key, say) is noted in
+the terminal as it arrives, and the session goes on without one, as
+OpenSSH's does. Without its shell, or tmux, there is no session: the
+refusal ends the tab with an `Error` that says so, and nothing redials it.
+
+The `sftp` subsystem (doc 07) is asked for before its channel is handed
+out: a refusal is an error at once and closes the channel. A server that
+sends no reply within 10 s is left to the SFTP handshake.
 
 The reader tells an ending apart from a drop: an exit status or signal
 followed by the close is `SessionEnded`; a close without one is
@@ -109,6 +136,15 @@ a probe, and once more than `keepalive_count` probes go unanswered the
 session closes. Unset fields default to 15 s and 3, so a link that dies
 silently (Wi-Fi gone: no FIN, no RST) is caught within about a minute. An
 interval of 0 turns probes off; a count of 0 probes without ever closing.
+
+russh looks to its keepalive timer only between writes, so one waiting for
+room in the socket, as in a large upload or paste, sends no probe. Each
+socket Wayterm dials therefore also gets `TCP_USER_TIMEOUT` (tcp(7)) of
+`keepalive_interval` × (`keepalive_count` + 1): the kernel ends it once what
+was sent has made no headway for that long, which also ends a connection to
+a server that answers but takes no data for that long. It is left alone
+when probes are off or never close. A target behind a jump host has no
+socket of its own and ends with the jump host's session.
 
 The closed session ends every channel without an exit status, so each
 tab's reader reports `ConnectionLost` and the reconnect policy applies
@@ -267,7 +303,10 @@ is trusted:
 The stream holds the connection only while its channel opens, so it
 never keeps a released connection alive. Switching tabs, a drop or a
 disconnect drops the receiver; the stream then closes its channel, and
-the server's script ends on its next write. A jumped tab samples the
+the server's script ends on its next write. Only a write tells it, so
+each 2 s tick ends with a `wayterm-tick` line that no parser reads: the
+script ends even with nothing else to report, as when only the bandwidth
+is wanted and there is no default route. A jumped tab samples the
 target.
 
 ## Host key verification
@@ -367,7 +406,10 @@ the type.
   offer names only `rsa-sha2-512` and `rsa-sha2-256`: SHA-1 signatures are
   not accepted.
 - **Recording.** A new known_hosts entry (an unknown host only) goes in as
-  `host` or `[host]:port` and the key, the name as the session spells it.
+  `host` or `[host]:port` and the key, the name as the session spells it,
+  on a line of its own. Wayterm writes it itself, unbuffered and synced, so
+  that a write that fails (a full disk, a quota) is reported; what part of
+  the entry went in is cut off again.
   A name that would read in the file as anything but one plain name is
   never recorded and so never accepted, whatever the session trusts:
   blanks, control characters and any of `,*?!|#@[]`, which would make it a
@@ -410,6 +452,12 @@ A leading `~/` in `key_path` is resolved against the home directory at
 connect time, for a jump host's key too; the row keeps the path as entered,
 and `~user/` and `$VARS` are not expanded.
 
+A key file is read only when it is a regular file of at most 1 MiB, far
+above any key, since a path (an imported one, say) may name a FIFO, which
+would hold the dial, or a device that never ends. Such a `key_path` fails
+the key method before anything is sent, and such a default key file
+(§Keys and agents) is passed over.
+
 An RSA key never signs with SHA-1 (§RSA signatures).
 
 The result is `Success`, `Cancelled` (any prompt dismissed: the connect
@@ -444,9 +492,9 @@ cancelled.
 
 A server's texts are cleaned before they reach GTK
 (`Challenge::from_server`, `src/transport/auth/challenge.rs`): control
-characters and the bidirectional embedding, override and isolate characters
-are removed, though line breaks stay in instructions and prompts, because
-servers send menus and notices that way. A name longer than 100 characters,
+characters and the bidirectional marks, embeddings, overrides and isolates
+(Unicode's Bidi_Control) are removed, though line breaks stay in
+instructions and prompts, because servers send menus and notices that way. A name longer than 100 characters,
 or instructions or a prompt longer than 1000, lose their middle. A round
 with more than 16 prompts fails the method without a dialog. All of it is
 shown as plain text, never as markup.
@@ -463,8 +511,9 @@ Then:
    key files (§Keys and agents). At most 3 offers are made, an RSA key's
    second hash (§RSA signatures) counting as one, and none once the
    server stops listing `publickey`, so that the password and its retry
-   still fit in sshd's `MaxAuthTries` (6). Encrypted key files are skipped,
-   since unlocking one is a prompt too.
+   still fit in sshd's `MaxAuthTries` (6). A server that wants two keys
+   lists it again after the first, and so gets the next one. Encrypted key
+   files are skipped, since unlocking one is a prompt too.
 3. **The prompt**, only when no key was accepted and the server takes a
    password. Cancelling it cancels the connect.
 
@@ -516,6 +565,12 @@ lists at least one key within 5 s:
 Only sockets owned by the current user are used. Without an agent, an
 `agent` session fails with "no SSH agent found", or with "the SSH agent
 holds no keys" when one answered empty.
+
+An `agent` session offers the keys one by one until the server signs it in
+or stops listing `publickey`. A server that wants two keys lists it again
+after the first, and so gets the next one. When the server accepted a key
+and the sign-in still fails, the reason is that it wants another factor
+too, as for a `key` session.
 
 The default key files are `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa`. A
 key the agent holds as well is offered once. Only password sessions use
@@ -662,8 +717,9 @@ offer to forget the saved password.
 The saved password stays in the keyring as the way back. **Forget Saved
 Password** on the last page removes it at once, and the page says whether
 that worked, and when a password that another tool saved under the session's
-name is left (doc 05 §Limitations); closing the window removes nothing. Tabs that are open keep
-their connection and method; the next one opened uses the key.
+name is left (doc 05 §Limitations); closing the window removes nothing. A
+tab that is open keeps its connection and method until it next connects;
+from then on it uses the key, as new tabs do.
 
 ### The offer after a password sign-in
 
@@ -697,11 +753,16 @@ leading `wayterm-` on save, and follows the Name field until the user
 edits it. tmux applies to SSH only; local and serial sessions ignore the
 flag.
 
-Two tabs attaching to one tmux name would mirror each other, so only the
-first tab of a session uses tmux: duplicates connect with a plain shell,
-and a notice says so ("tmux disabled for this tab") unless the user ticked
-its "Do not show me again" (`duplicate_tmux_notice`). Restored tabs follow
-the same rule without the notice.
+Two tabs attaching to one tmux name would mirror each other, so only one
+tab of a session uses tmux at a time: a tab opened while another of the
+session uses it connects with a plain shell, and a notice says so ("tmux
+disabled for this tab") unless the user ticked its "Do not show me again"
+(`duplicate_tmux_notice`). A Retry or reconnect reads the session again
+(doc 03 §Connect flow), but a tab opened that way stays without tmux,
+whatever the session says by then, and a tab that finds tmux switched on
+takes it only while no other tab of the session uses it. Once the tab using
+tmux is closed, the next tab opened uses it again. Restored tabs follow the
+same rule without the notice.
 
 Disconnecting or closing a tab never kills the tmux session: persistence
 is the point, so it is left for the user to end. tmux scrollback persists
@@ -719,14 +780,20 @@ and run the target's SSH session over that stream.
   both hops, and a changed key accepted on either is saved to that hop's
   session.
 - Depth > 1 and self-jump are connect errors
-  (`transport::jump::check_jump_chain`), also refused in the session
-  dialog.
+  (`transport::jump::check_jump_chain`), and so is a jump host that is not
+  an SSH session. The session dialog refuses all three, and also refuses to
+  give a session that another jumps through a type other than SSH.
 - The jump hop comes from the supervisor like any connection. The target
   connection is never pooled — the pool key describes a TCP endpoint, not
   a connection backed by a jump channel — and the tab holds only the
   target. The target holds the jump hop's `Arc` for its whole life, so the
   supervisor's monitor releases the bastion only after the last target
   over it is dropped.
+- A jump host that closes the channel ends the target's session, also while
+  the session waits for window to send more. russh tells a waiting writer
+  nothing about a close, and the session's keepalives do not run while it
+  waits, so the stream over the channel watches for the end itself
+  (`transport::jump`).
 - Each hop has its own connect timeout (§Connect timeout).
 - No SFTP task runs over a jumped connection; the sidebar says so instead
   of attaching.
@@ -734,31 +801,39 @@ and run the target's SSH session over that stream.
 **`ssh -W` fallback.** With `ssh_options.ssh_w_fallback` set, a target
 whose direct-tcpip channel the jump hop refuses (not one it leaves
 unanswered, which times out) is reached through
-`ssh -W target:port -o BatchMode=yes -- user@jump` as the stream (OpenSSH
-never prompts on a tty Wayterm does not own; after `--` a stored user name
-is never read as an option). The child carries no secrets, `BW_SESSION`
-included (doc 05), and is killed when the connection drops. The stream does not use the jump
-hop's connection, so the target does not hold it. Trust note: on that hop
-OpenSSH — not Wayterm — verifies the host key and authenticates (its
-`known_hosts`, agent and config); the target hop is still verified and
-authenticated by Wayterm.
+`ssh -W target:port -o BatchMode=yes -- user@jump` as the stream. An IPv6
+target goes as `[address]:port`, which `ssh` needs to tell the port off.
+OpenSSH never prompts on a tty Wayterm does not own; after `--` a stored
+user name is never read as an option. The child carries no secrets,
+`BW_SESSION` included (doc 05), and is killed when the connection drops.
+The stream does not use the jump hop's connection, so the target does not
+hold it. Trust note: on that hop OpenSSH — not Wayterm — verifies the host
+key and authenticates (its `known_hosts`, agent and config); the target hop
+is still verified and authenticated by Wayterm.
 
 ## Port forwarding
 
 Rules live in `sessions.forward_rules` (doc 09 §Schema): kind, bind
 address and port, remote host and port, enabled. An empty bind address
-means loopback, never `0.0.0.0`.
+means 127.0.0.1, never `0.0.0.0`.
 
 The SSH tab's connect flow owns one `ForwardEngine` per live connection
 (`src/transport/forward.rs`):
 
-- `start(rules)` serves every enabled Local rule: one `TcpListener` each;
-  every accepted connection opens one direct-tcpip channel to the rule's
-  remote and pipes both directions with `copy_bidirectional`. A refused
-  remote closes only that socket; the listener keeps serving.
+- `start(rules)` serves every enabled Local rule: one `TcpListener` for
+  each address the bind address resolves to, as `ssh -L` does, so
+  `localhost` is served on 127.0.0.1 and ::1 alike. A rule is listening
+  once one of them is bound, and fails only when none can be. Every
+  accepted connection opens one direct-tcpip channel to the rule's remote
+  and pipes both directions until both have ended. A server that closes
+  the channel ends the connection as soon as what it had sent is written
+  to the local socket, so an upload still in progress fails there. A
+  refused remote closes only that socket; the listeners keep serving.
 - `set_enabled` toggles one rule live; `stop` closes listeners and aborts
-  the per-connection tasks. Both close the listening socket before they
-  return and report `Stopped`, so the next engine can bind the same port.
+  the per-connection tasks. Both close the rule's listening sockets before
+  they return and report `Stopped`, so the next engine can bind the same
+  port. A stopped engine takes no more toggles, so a Tunnels dialog still
+  open over a dropped connection cannot bring a listener back.
 - Status flows as `ForwardEvent`s — `Listening`, `Active { conns }`,
   `LastFailed { error }`, `Stopped` — one per transition.
 - Listeners close when their tab closes or lets go of its connection
@@ -770,14 +845,30 @@ The SSH tab's connect flow owns one `ForwardEngine` per live connection
 ### Tunnels dialog
 
 The header bar's **Tunnels…** button opens the current session tab's
-Tunnels dialog (`src/ui/dialogs/tunnels.rs`): one row per rule with its
-kind, bind, remote, Enabled toggle and live status. While the tab is
-connected, toggling Enabled applies to the engine at once; offline, the
-dialog still opens for editing and every status reads "no active
-connection". Add rule and Remove edit the list; OK validates (ports
-1–65535, required fields) and saves the rules to the session row; a help
-popover explains each control. The session dialog's SSH group embeds the
-same rule editor, so both accept exactly the same input.
+Tunnels dialog (`src/ui/dialogs/tunnels.rs`). It is greyed unless that tab
+is an SSH session from the store: on Home, a "+" shell, and local, serial,
+VNC and RDP tabs it is off. The dialog has one row per rule with its kind,
+bind, remote, Enabled toggle and live status. While the tab is connected, a
+row stands for the running forward with its kind, bind and remote, one row
+to a forward: the status and the Enabled box show that forward's, and
+toggling Enabled applies to it at once. A row that describes none, because
+it was added or changed since the connect, reads "Not running"
+and its Enabled box reaches no forward: new or changed rules take effect at
+the tab's next connect, a reconnect included. OK saves a box's setting only
+where it was clicked; otherwise the rule keeps the one it had, which a
+tooltip points out where the two differ. Offline, the dialog still opens for
+editing and every status reads "no active connection". Add rule and Remove
+edit the list; OK validates (ports 1–65535, required fields) and saves the
+rules to the session row, and a save that fails keeps the dialog open with
+the reason. Once they are saved, OK switches off every running forward that
+no row stands for, so the forward of a removed or changed rule stops
+listening; Cancel, and a save that fails, stop nothing. A rule whose fields
+were left as loaded is saved as it was, so a stored Remote or Dynamic rule,
+or an empty bind address, does not hold up a save; newly choosing Remote or
+Dynamic is refused. A help popover explains each control. The session
+dialog's SSH group embeds the same rule editor, so both accept exactly the
+same input. The dialog holds the tab's engine, and so its connection, only
+while it is open.
 
 ## Version anchors
 
@@ -794,13 +885,12 @@ same rule editor, so both accept exactly the same input.
   Channels a server opens are refused by default; Wayterm accepts none.
   The receive window refills as a channel is read, so every channel opened
   must be read or dropped.
-- **russh 0.65:** `known_hosts::learn_known_hosts_path` appends an entry
-  (lookups are Wayterm's own, §Host key verification), and
-  `Preferred::DEFAULT.key` is the host-key algorithm list that
-  `key_preference` reorders. `Preferred::compression` is the offer, from
-  `russh::compression::{ZLIB_LEGACY, NONE}`; the `flate2` default
-  feature provides zlib, and `zlib@openssh.com` waits for authentication
-  (`Compression::is_deferred`).
+- **russh 0.65:** `Preferred::DEFAULT.key` is the host-key algorithm list
+  that `key_preference` reorders (known_hosts is read and written by
+  Wayterm's own code, §Host key verification). `Preferred::compression` is
+  the offer, from `russh::compression::{ZLIB_LEGACY, NONE}`; the `flate2`
+  default feature provides zlib, and `zlib@openssh.com` waits for
+  authentication (`Compression::is_deferred`).
 - **russh-sftp 4.0:** doc 07.
 
 Re-verify these when bumping a dependency; these APIs have moved before.
@@ -834,7 +924,9 @@ Re-verify these when bumping a dependency; these APIs have moved before.
   files are tried: `~/.ssh/config` `IdentityFile` entries are not read at
   connect time.
 - A password session that has a saved password offers no key, so a server
-  that wants a key **and** a password refuses it.
+  that wants a key **and** a password, or two keys, refuses it.
+- An `agent` or `key` session signs in with keys alone, so a server that
+  wants a password or a code as well refuses it.
 - After a rejected password, a server's own prompt replaces Wayterm's
   re-prompt whatever it asks for: where it wants only a code, a wrong saved
   password cannot be corrected during the connect, only in Settings. Nor
@@ -876,17 +968,38 @@ Re-verify these when bumping a dependency; these APIs have moved before.
 - The connect timeout is fixed, and ends with the key exchange: a server
   that goes silent during authentication holds the attempt until it is
   cancelled.
+- The addresses of a host name are not raced: a silent one costs its share
+  of the limit on every connect before the next is tried, and one that
+  needs more than its share to accept, the last one aside, is passed over.
 - A redial or new tab that starts before keepalives catch a dead link is
   handed that connection and waits on it; once keepalives close it, the
   attempt fails and the next one dials fresh.
+- A link that dies during a send can go unnoticed far longer than an idle
+  one in two places where Wayterm has no socket to limit: behind a jump
+  host, between it and the target, until the jump host gives that connection
+  up; and over the `ssh -W` fallback until `ssh` does (its
+  `ServerAliveInterval`, else TCP's retransmissions).
 - Only Local forwards: Remote (`ssh -R`) and Dynamic (SOCKS, `ssh -D`)
   rules can be stored and are shown marked, but never start. No agent or
   X11 forwarding.
+- A forward that could bind only some of its bind address's addresses
+  shows as listening, like one that bound them all; only the log names the
+  address it skipped.
 - Jump depth is one hop. Jumped connections are not deduplicated (two tabs
   to the same target through the same bastion open two target
   connections), and have no SFTP sidebar.
 - Tunnels exist only while a tab is open; there are no tunnel-only
   sessions.
+- A running forward whose rule was removed or changed since the connect has
+  no row in the Tunnels dialog. OK there stops it, on the current tab's
+  connection only: saving in the session dialog stops nothing, and another
+  tab of the same session keeps its own forwards until its Tunnels dialog is
+  saved, or it reconnects or closes.
+- A Tunnels dialog left open while the connection drops stays with that
+  connection: open it again to see and toggle the forwards of the next one.
+- The Tunnels button follows tab switches, not the store: a session deleted
+  or given another type while its tab is shown is noticed at the next switch,
+  or by a click, which then only greys the button.
 - Plain (non-tmux) shells on one shared connection cannot be told apart
   by the SFTP sidebar's directory probe (doc 07 §Limitations).
 - Server figures need a POSIX `sh`: a Windows OpenSSH server, or a

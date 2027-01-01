@@ -18,11 +18,11 @@ pure pause. A macro's duration is the sum of its pauses.
 
 ## Recording
 
-`InputTap::wrap` splices a relay between a terminal's event channel and
-its transport pump on every connect
-(`ui::tabs::terminal::finish_connect`). Every `TerminalEvent` passes
-through unchanged and in order; the relay awaits room in the pump's
-channel, so backpressure still reaches the backend's queue (doc 02
+A terminal tab has one `InputTap`, and on every connect
+(`ui::tabs::terminal::finish_connect`) it splices a relay between the new
+terminal's event channel and its transport pump. Every `TerminalEvent`
+passes through unchanged and in order; the relay awaits room in the
+pump's channel, so backpressure still reaches the backend's queue (doc 02
 §Backpressure). While a recording is armed, each `DataOut`
 chunk is also timestamped into a `Recorder`:
 
@@ -34,7 +34,14 @@ chunk is also timestamped into a `Recorder`:
 - mouse and focus reports are skipped — VTE and Ghostty send them through
   the same channel once an application enables them (tmux, vim, htop),
   each as a chunk of its own: `CSI I`/`CSI O`, and X10, SGR and urxvt
-  mouse encodings.
+  mouse encodings, of which VTE tabs send only the SGR form;
+- replies to queries are skipped too: a program that asks the terminal
+  about itself (vim, fzf and tmux do) is answered through the same
+  channel, one chunk per answer. These are the `CSI` reports (device
+  attributes, status and cursor position, modes, window sizes, keyboard
+  flags and the like) and complete DCS, OSC and APC strings. Only a chunk
+  that is one such reply and nothing else is skipped, so typed or pasted
+  text that contains one is recorded.
 
 The relay sees whatever the backend sends, so recording needs nothing
 from the backend: pastes are recorded as one step, and a macro played
@@ -44,7 +51,11 @@ unless the transport is applying backpressure, which can bunch pauses
 together.
 
 A recording stays on the tab it started in; switching tabs does not move
-it. Stop returns what was recorded, even if that tab has since closed.
+it, and it goes on into the tab's new terminal after a reconnect, the
+time in between being a pause like any other. What is typed into the
+scrollback of a connection that has ended reaches nothing, and is not
+recorded. Stop returns what was recorded, even if that tab has since
+closed.
 
 ### Bytes, not keys
 
@@ -69,8 +80,11 @@ bytes it cannot carry (invalid UTF-8, NUL) skip `feed_child` and join
 the same queue directly, still in order.
 
 Playback holds the terminal weakly and ends early when the tab closes or
-reconnects (a redial builds a new terminal). Stop ends it before the
-next step. Playback targets the tab that was current when it started.
+reconnects (a redial builds a new terminal). It also ends before its next
+step once the tab's connection has ended and left the terminal on screen:
+the shell exited, the connection dropped, or Disconnect. Stop ends it
+before the next step. Playback targets the tab that was current when it
+started, and goes on there while another tab is in view.
 
 ## Notation
 
@@ -99,23 +113,29 @@ error, never literal text, so a typo cannot reach the remote shell.
 A modal window: the name, then one row per step — its number, the pause
 in milliseconds, the keys in the notation, and buttons to insert a step
 below, move up, move down, and delete — with Add Step, a summary
-(`9 steps · 2.1 s`), and a notation reminder. A row whose keys do not
-parse is marked, the first error is shown, and Save stays disabled until
-it parses and the name is not blank. It opens after every recording
-(titled New Macro, named `Macro N`, the lowest free number) and from the
-panel's Edit. `Draft` is its display-free model.
+(`9 steps · 2.1 s`), and a notation reminder. The pause spins ignore the
+mouse wheel, so scrolling over one moves the list rather than the value.
+A row whose keys do not parse is marked, the first error is shown, and
+Save stays disabled until it parses and the name is not blank. It opens
+after every recording (titled New Macro, named `Macro N`, the lowest free
+number) and from the panel's Edit. When the store cannot save the macro,
+the editor opens on it again with the reason, so only Cancel discards it.
+`Draft` is its display-free model.
 
 ## Panel
 
-The side dock's Macros panel (doc 01 §Side dock): Record at the top, the macros by
-name (case-insensitive) with each one's summary, and Play, Edit and
-Delete for the selected one. Record arms the current tab's tap and moves
-focus to its terminal; it becomes Stop, and stopping opens the editor
-(nothing recorded → a note instead). Play becomes Stop while playing;
-double-click or Enter on a macro plays it. On a tab without a terminal
-— Home, RDP, VNC, a tab not yet connected — Record and Play explain
-instead of acting. Buttons never take keyboard focus, so it stays in the
-terminal being recorded or played into.
+The side dock's Macros panel (doc 01 §Side dock): Record at the top, the
+macros by name (case-insensitive) with each one's summary, and Play, Edit
+and Delete for the selected one. Record arms the current tab's tap and
+moves focus to its terminal; it becomes Stop, and stopping opens the
+editor (nothing recorded → a note instead). Play becomes Stop while
+playing; double-click or Enter on a macro plays it. Playing moves focus to
+the terminal too, so Enter or Space answers what the macro ran rather than
+playing it again. On a tab without a connected terminal — Home, RDP, VNC,
+a tab not yet connected, or one whose connection has ended (its scrollback
+stays for copy and search) — Record and Play explain instead of acting.
+Buttons never take keyboard focus, so it stays in the terminal being
+recorded or played into.
 
 ## Storage
 
@@ -148,7 +168,11 @@ logged, and the database is readable by its owner only (doc 09
   and macros are not part of the session import/export (doc 10).
 - Steps are bytes, so a macro replays the bytes as recorded even if the
   terminal's keyboard mode has changed since (§Bytes, not keys).
+- A cursor position reply from row 1, columns 2 to 8, is recorded: it
+  reads like F3 with Shift, Alt or Ctrl.
 - Dragged narrower than the panel needs, the Macros panel
   is cut off on the left (doc 01 §Side dock).
+- Playback looks for the end of its connection when a step is due, so
+  through a long pause the panel goes on saying "Playing…".
 
 Tests are listed in doc 15 §Macros.

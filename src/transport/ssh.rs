@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use russh::{Channel, ChannelMsg, ChannelWriteHalf, client::Msg};
+use russh::{Channel, ChannelMsg, ChannelWriteHalf, Pty, client::Msg};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -11,6 +11,15 @@ use crate::transport::connection::SshConnection;
 use crate::transport::types::{
     SharedState, Transport, TransportError, TransportEvent, TransportState, TransportType,
 };
+
+/// Shown in the terminal when the server refuses it a PTY (a `no-pty` key,
+/// say).
+const PTY_REFUSED: &str = "\r\n\x1b[0m\x1b[1mThe server refused a terminal (PTY) for this session.\x1b[0m \
+                           There is no prompt or line editing.\r\n";
+
+/// Why a tab ends when the server refuses to start its shell, or tmux.
+const SHELL_REFUSED: &str = "The server refused to start a shell for this session.";
+const TMUX_REFUSED: &str = "The server refused to start tmux for this session.";
 
 /// SSH byte-stream transport: one PTY channel on a shared, supervisor-owned
 /// [`SshConnection`] (doc 04). Disconnecting closes only this channel.
@@ -48,18 +57,25 @@ impl SSHTransport {
         }
     }
 
-    /// A session channel with its PTY, running the shell (or tmux).
+    /// A session channel with its PTY, running the shell (or tmux). Both
+    /// requests ask for a reply, which the reader gets: waiting for one here
+    /// would hang on a server that never sends it.
     async fn open_terminal(&self) -> Result<Channel<Msg>, TransportError> {
-        let channel = self.connection.open_session_channel().await?;
+        // Held until both are on their way, so that a connect given up first
+        // leaves no channel open on the server.
+        let mut opened = self.connection.open_unclaimed_session().await?;
+        let channel = opened.channel()?;
         channel
             .request_pty(
-                false,
+                true,
                 "xterm-256color",
                 self.initial_cols,
                 self.initial_rows,
                 0,
                 0,
-                &[],
+                // The terminal sends UTF-8: without this a Backspace in
+                // canonical mode erases one byte of a character (RFC 8160).
+                &[(Pty::IUTF8, 1)],
             )
             .await
             .map_err(TransportError::from_russh)?;
@@ -68,12 +84,12 @@ impl SSHTransport {
                 // `-A` attaches to the session if it already exists.
                 let name = format!("{TMUX_NAME_PREFIX}{suffix}");
                 let command = format!("tmux new -A -s {}", shell_quote(&name));
-                channel.exec(false, command.as_bytes()).await
+                channel.exec(true, command.as_bytes()).await
             }
-            None => channel.request_shell(false).await,
+            None => channel.request_shell(true).await,
         };
         started.map_err(TransportError::from_russh)?;
-        Ok(channel)
+        opened.claim()
     }
 }
 
@@ -111,6 +127,10 @@ impl Transport for SSHTransport {
         // is never overwritten.
         self.state.set(TransportState::Connected);
         let (event_tx, state) = (self.event_tx.clone(), self.state.clone());
+        let refused = match self.tmux_session {
+            Some(_) => TMUX_REFUSED,
+            None => SHELL_REFUSED,
+        };
         // A fresh token per connect: a reconnect must not inherit a cancel.
         self.cancel_token = CancellationToken::new();
         let cancel = self.cancel_token.clone();
@@ -118,6 +138,9 @@ impl Transport for SSHTransport {
             // An exit status (or signal) means the remote process ended, so
             // the close that follows is the session ending, not a drop.
             let mut exited = false;
+            // Replies come in the order of the requests: the PTY's first,
+            // then the shell's or tmux's.
+            let mut pty_answered = false;
             loop {
                 let msg = tokio::select! {
                     biased;
@@ -135,6 +158,22 @@ impl Transport for SSHTransport {
                     }
                     Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => {
                         exited = true;
+                    }
+                    Some(ChannelMsg::Success) => pty_answered = true,
+                    // The session goes on without a PTY, as OpenSSH's does.
+                    Some(ChannelMsg::Failure) if !pty_answered => {
+                        pty_answered = true;
+                        let notice = TransportEvent::DataReceived(PTY_REFUSED.into());
+                        if event_tx.send(notice).await.is_err() {
+                            break; // tab closed
+                        }
+                    }
+                    // Without a shell there is no session. This is no lost
+                    // connection: a redial would be refused again.
+                    Some(ChannelMsg::Failure) => {
+                        state.set(TransportState::Disconnected);
+                        let _ = event_tx.send(TransportEvent::Error(refused.into())).await;
+                        break;
                     }
                     // OpenSSH sends EOF *before* the exit status, so EOF
                     // alone ends nothing: wait for the close.

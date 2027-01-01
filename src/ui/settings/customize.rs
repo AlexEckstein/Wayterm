@@ -28,6 +28,7 @@ use crate::terminal::defaults::{
 use crate::terminal::{
     DEFAULT_COLOR_SCHEME_SETTING, GHOSTTY_COMPILED, SchemeChoice, TerminalDefaults,
 };
+use crate::ui::settings::apply::save_and_apply;
 use crate::ui::status_bar::{Items, STATUS_BAR_ITEMS_SETTING};
 
 // ---------------------------------------------------------------------------
@@ -178,7 +179,7 @@ fn font_row(store: &Rc<SessionStore>) -> gtk4::ListBoxRow {
         let Some(family) = button.font_desc().and_then(|font| font.family()) else {
             return;
         };
-        rows::save_and_apply(&store, DEFAULT_FONT_FAMILY_SETTING, |store| {
+        save_and_apply(&store, DEFAULT_FONT_FAMILY_SETTING, |store| {
             save_font_family(store, &family)
         });
     });
@@ -232,6 +233,21 @@ fn scrollback_row(store: &Rc<SessionStore>) -> gtk4::ListBoxRow {
         // `value_as_int` is an i32, and the row goes up to u32::MAX.
         |store, lines| save_scrollback(store, lines as u32),
     )
+}
+
+/// Widget checks; they need a display and run from `ui::gtk_tests`.
+#[cfg(test)]
+pub(in crate::ui) mod gtk_tests {
+    use super::*;
+    use crate::ui::gtk_tests::FatalWarnings;
+    use crate::ui::settings::gtk_tests::freed_with_its_window;
+
+    pub(in crate::ui) fn closing_the_window_frees_the_page() {
+        let _fatal = FatalWarnings::new();
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        freed_with_its_window(page(Rc::clone(&store)));
+        assert_eq!(Rc::strong_count(&store), 1, "the store is still held");
+    }
 }
 
 #[cfg(test)]

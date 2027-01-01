@@ -22,7 +22,7 @@ use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
 
 use crate::store::model::SessionType;
-use crate::ui::widgets::window_of;
+use crate::ui::widgets::{chooser_answer, window_of};
 
 /// The default folder icon.
 pub const FOLDER_ICON: &str = "wayterm-folder-symbolic";
@@ -140,7 +140,12 @@ pub fn resolve_icon<'a>(
 
 /// `$XDG_DATA_HOME/wayterm/icons`.
 pub fn custom_icon_dir() -> PathBuf {
-    crate::app::data_dir().join("icons")
+    icon_dir_in(&crate::paths::data_dir())
+}
+
+/// Where imported icons live in the data directory `data`.
+fn icon_dir_in(data: &Path) -> PathBuf {
+    data.join("icons")
 }
 
 /// The icon name an SVG at `path` is imported as: `wayterm-` plus the
@@ -238,14 +243,13 @@ pub fn custom_icons(dir: &Path) -> Vec<String> {
 // GTK layer
 // ---------------------------------------------------------------------------
 
-/// Put the built-in icons and the custom icon directory on `display`'s
-/// icon theme. Called once at startup.
-pub fn register_icons(display: &gdk::Display) {
+/// Put the built-in icons, and the custom ones under the data directory
+/// `data`, on `display`'s icon theme. Called once at startup. It creates
+/// nothing: the first import makes the directory, and the theme finds it
+/// at the rescan that follows.
+pub fn register_icons(display: &gdk::Display, data: &Path) {
     register_builtin_icons(display);
-    let dir = custom_icon_dir();
-    // Best effort: a missing directory only means no custom icons yet.
-    let _ = std::fs::create_dir_all(&dir);
-    gtk4::IconTheme::for_display(display).add_search_path(dir);
+    gtk4::IconTheme::for_display(display).add_search_path(icon_dir_in(data));
 }
 
 /// Register the embedded GResource bundles (once per process) and put
@@ -452,12 +456,24 @@ impl IconPicker {
         dialog.open(
             window_of(&self.root).as_ref(),
             gio::Cancellable::NONE,
-            move |file: Result<gio::File, glib::Error>| {
-                if let Some(path) = file.ok().and_then(|file| file.path()) {
-                    picker.import(&path);
-                }
+            move |answer: Result<gio::File, glib::Error>| {
+                picker.svg_chosen(chooser_answer(answer));
             },
         );
+    }
+
+    fn svg_chosen(&self, answer: Result<Option<gio::File>, String>) {
+        match answer {
+            Ok(Some(file)) => match file.path() {
+                Some(path) => self.import(&path),
+                None => self.show_error(&format!(
+                    "{} has no local path, so it cannot be imported",
+                    file.uri()
+                )),
+            },
+            Ok(None) => {}
+            Err(message) => self.show_error(&message),
+        }
     }
 
     fn import(&self, path: &Path) {
@@ -485,6 +501,26 @@ mod tests;
 pub(super) mod gtk_tests {
     use super::*;
 
+    /// Startup makes no icon directory, and an icon imported later, into
+    /// one that was not there then, is found all the same.
+    pub(in crate::ui) fn an_icon_imported_during_the_run_is_found() {
+        let display = gdk::Display::default().expect("display");
+        let data = tempfile::tempdir().unwrap();
+        register_icons(&display, data.path());
+        let dir = data.path().join("icons");
+        assert!(!dir.exists(), "made before anything was imported");
+
+        let source = data.path().join("Rack Shelf.svg");
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>"#;
+        std::fs::write(&source, svg).unwrap();
+        let theme = gtk4::IconTheme::for_display(&display);
+        assert!(!theme.has_icon("wayterm-rack-shelf"));
+        let name = import_svg(&source, &dir).unwrap();
+        assert_eq!(name, "wayterm-rack-shelf");
+        rescan(&display);
+        assert!(theme.has_icon(&name), "the imported icon is not found");
+    }
+
     /// An SVG dropped into a search-path directory resolves by name once
     /// the theme rescans, and the picker maps empty to the default.
     pub(in crate::ui) fn custom_svg_resolves_and_picker_round_trips() {
@@ -495,7 +531,7 @@ pub(super) mod gtk_tests {
             assert!(theme.has_icon(name), "bundled {name} is in the theme");
         }
         assert!(
-            theme.has_icon(crate::app::APP_ID),
+            theme.has_icon(crate::paths::APP_ID),
             "the app icon is in the theme"
         );
 
@@ -530,6 +566,16 @@ pub(super) mod gtk_tests {
         assert_eq!(
             picker.preview.icon_name().as_deref(),
             Some("computer-symbolic")
+        );
+
+        let remote_only = gio::File::for_uri("wayterm-test://host/x");
+        assert!(remote_only.path().is_none());
+        picker.svg_chosen(Ok(Some(remote_only)));
+        assert!(picker.error.is_visible(), "no icon picker error shown");
+        let said = picker.error.text();
+        assert!(
+            said.contains("x") && said.contains("no local path"),
+            "the error does not name the file and why: {said}"
         );
     }
 }

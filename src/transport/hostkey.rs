@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use data_encoding::BASE64;
 use russh::Preferred;
-use russh::keys::known_hosts::learn_known_hosts_path;
 use russh::keys::{Algorithm, PublicKey};
 
 use crate::store::model::{HostKeyPolicy, SessionHostKey};
@@ -135,6 +134,14 @@ impl SessionKeySet {
     /// may yet be [`added`](Self::added).
     pub async fn decided(&self) {
         drop(self.deciding.lock().await);
+    }
+
+    /// Mark a key as being decided on until the guard drops, for a decision
+    /// handed to another thread: [`Self::decided`] waits for it from now on,
+    /// not only once that thread gets to it. `None` while another decision
+    /// holds the mark.
+    pub(crate) fn deciding(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.deciding).try_lock_owned().ok()
     }
 
     fn is_empty(&self) -> bool {
@@ -328,11 +335,12 @@ impl HostKeyVerifier {
             HostKeyPolicy::Off => return HostKeyDecision::Accept,
             HostKeyPolicy::AcceptNew => HostKeyDecision::AcceptAndSave,
             HostKeyPolicy::Strict => match (self.prompt)(HostKeyQuestion::Unknown, facts) {
-                // Not an answer to this question.
-                HostKeyDecision::AcceptAndSaveSession => {
+                decision @ (HostKeyDecision::AcceptAndSave | HostKeyDecision::Reject) => decision,
+                // Not an answer to this question: `Accept` would connect
+                // without recording the key.
+                HostKeyDecision::Accept | HostKeyDecision::AcceptAndSaveSession => {
                     return rejected(&"the unknown-host prompt answered another question");
                 }
-                decision => decision,
             },
         };
         if decision == HostKeyDecision::AcceptAndSave
@@ -379,7 +387,8 @@ impl HostKeyVerifier {
                 .mode(0o700)
                 .create(dir)?;
         }
-        learn_known_hosts_path(&facts.host, facts.port, key, &path).map_err(io::Error::other)
+        let key = key.to_openssh().map_err(io::Error::other)?;
+        known_hosts::append(&path, &facts.host, facts.port, &key)
     }
 
     /// Without a home directory there is no file to trust: never one

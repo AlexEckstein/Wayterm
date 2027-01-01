@@ -3,11 +3,12 @@
 
 use std::cell::RefCell;
 
-use gtk4::{gdk, glib};
+use gtk4::glib;
 use vte4::prelude::*;
 use vte4::{CursorBlinkMode, CursorShape, Terminal as VteTerminal};
 
 use crate::terminal::options::{DefaultColors, SelectionColors, VteBlink, VteCursor, VteOptions};
+use crate::terminal::rgba;
 
 #[derive(Default)]
 struct Installed {
@@ -73,10 +74,7 @@ fn apply(terminal: &VteTerminal, options: &VteOptions) {
 }
 
 fn apply_selection(terminal: &VteTerminal, selection: &SelectionColors) {
-    let rgba = |[r, g, b]: [u8; 3]| {
-        let channel = |c: u8| f32::from(c) / 255.0;
-        gdk::RGBA::new(channel(r), channel(g), channel(b), 1.0)
-    };
-    terminal.set_color_highlight(selection.bg.map(rgba).as_ref());
-    terminal.set_color_highlight_foreground(selection.fg.map(rgba).as_ref());
+    let opaque = |color: [u8; 3]| rgba(color, 1.0);
+    terminal.set_color_highlight(selection.bg.map(opaque).as_ref());
+    terminal.set_color_highlight_foreground(selection.fg.map(opaque).as_ref());
 }

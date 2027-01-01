@@ -2,6 +2,38 @@
 //! a local tab's typed path, `text/uri-list` drops, and the shell's OSC 7
 //! directory reports.
 
+use crate::sftp::StartDir;
+
+/// One spelling of the server path `path`, so that two spellings of one
+/// file compare equal: `.` steps and repeated slashes go, and a relative
+/// path is placed under `start`, where the server's relative paths start,
+/// once that is known. A `..` after a name stays: behind a link it does
+/// not lead back.
+pub fn file_key(path: &str, start: Option<&StartDir>) -> String {
+    let steps = path.split('/').filter(|step| !matches!(*step, "" | "."));
+    let steps: Vec<&str> = steps.collect();
+    if !path.starts_with('/') {
+        let Some(start) = start else {
+            return steps.join("/");
+        };
+        // The start directory is physical, so a leading `..` is its parent.
+        let up = steps.iter().take_while(|&&step| step == "..").count();
+        let under = start.path.split('/').filter(|step| !step.is_empty());
+        let mut under: Vec<&str> = under.collect();
+        under.truncate(under.len().saturating_sub(up));
+        under.extend(&steps[up..]);
+        return format!("/{}", under.join("/"));
+    }
+    let plain = format!("/{}", steps.join("/"));
+    // The start directory, reached through the link `$HOME` names it by.
+    let through_link = start.and_then(|start| {
+        let rest = plain.strip_prefix(start.link.as_deref()?)?;
+        let real = start.path.trim_end_matches('/');
+        (rest.is_empty() || rest.starts_with('/')).then(|| format!("{real}{rest}"))
+    });
+    through_link.unwrap_or(plain)
+}
+
 /// `dir/name`; an absolute `name` or an empty `dir` yields `name`.
 pub fn join_path(dir: &str, name: &str) -> String {
     if name.starts_with('/') || dir.is_empty() {

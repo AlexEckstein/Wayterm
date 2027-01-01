@@ -66,10 +66,19 @@ _Static_assert(WT_FORMAT_RGB == GHOSTTY_KITTY_IMAGE_FORMAT_RGB &&
                    WT_FORMAT_GRAY == GHOSTTY_KITTY_IMAGE_FORMAT_GRAY,
                "image formats");
 
+/* Where wt_ghostty_scroll goes (mirrored in ffi.rs). Rows and prompts
+ * count by its `delta`, up negative. */
+#define WT_SCROLL_TOP 0
+#define WT_SCROLL_BOTTOM 1
+#define WT_SCROLL_ROWS 2
+#define WT_SCROLL_PROMPTS 3 /* shell prompts */
+
 /* One key press for wt_ghostty_encode_key. */
 typedef struct {
   uint32_t keysym;    /* GDK keyval = X11 keysym */
+  uint32_t keycode;   /* the physical key, as X11 numbers it; 0 if unknown */
   uint32_t unshifted; /* codepoint without Shift, 0 if none */
+  uint32_t latin;     /* what a Latin layout types on it, as a keysym; or 0 */
   uint32_t mods;      /* WT_MOD_* */
   const char *utf8;   /* the text the key produces; not NUL-terminated */
   size_t utf8_len;
@@ -143,6 +152,7 @@ typedef struct {
   uint8_t cursor_has_rgb;
   uint8_t cursor_style; /* GhosttyCursorStyle */
   uint8_t cursor_blinking;
+  uint8_t continued; /* the top row goes on from a row above the viewport */
 } WtFrame;
 
 /* One viewport row's run of search highlight, cells [start, end). */
@@ -383,7 +393,8 @@ WtGhostty *wt_ghostty_new(uint16_t cols, uint16_t rows) {
   return g;
 }
 
-/* Effects fire synchronously inside wt_ghostty_write and wt_ghostty_paste. */
+/* Effects fire synchronously inside wt_ghostty_write, its _to_ground form
+ * and wt_ghostty_resize (the in-band size report). */
 void wt_ghostty_set_effect(WtGhostty *g, WtEffectFn effect, void *userdata) {
   g->effect = effect;
   g->userdata = userdata;
@@ -396,6 +407,20 @@ void wt_ghostty_set_notification(WtGhostty *g, WtNotificationFn notification) {
 
 void wt_ghostty_write(WtGhostty *g, const uint8_t *data, size_t len) {
   ghostty_terminal_vt_write(g->terminal, data, len);
+}
+
+/* Write up to the first byte at which the stream is between sequences,
+ * nothing if it is there already. True then, with `consumed` the bytes
+ * taken; false if all of `data` went in and a sequence is still open. */
+bool wt_ghostty_write_to_ground(WtGhostty *g, const uint8_t *data, size_t len,
+                                size_t *consumed) {
+  GhosttyTerminalWriteStop stop =
+      GHOSTTY_INIT_SIZED(GhosttyTerminalWriteStop);
+  GhosttyResult r = ghostty_terminal_vt_write_until(
+      g->terminal, len ? data : NULL, len, GHOSTTY_TERMINAL_BOUNDARY_GROUND,
+      &stop);
+  *consumed = stop.consumed;
+  return r == GHOSTTY_SUCCESS;
 }
 
 int wt_ghostty_resize(WtGhostty *g, uint16_t cols, uint16_t rows,
@@ -472,18 +497,21 @@ int wt_ghostty_set_colors(WtGhostty *g, const uint8_t *fg, const uint8_t *bg,
   return r;
 }
 
-/* where: 0 = top, 1 = bottom, 2 = by `delta` rows, 3 = by `delta` shell
- * prompts (up is negative for both). */
+/* `where` is a WT_SCROLL_*. */
 void wt_ghostty_scroll(WtGhostty *g, int where, intptr_t delta) {
   GhosttyTerminalScrollViewport s = {0};
   switch (where) {
-    case 0: s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP; break;
-    case 1: s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM; break;
-    case 3:
+    case WT_SCROLL_TOP:
+      s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP;
+      break;
+    case WT_SCROLL_BOTTOM:
+      s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
+      break;
+    case WT_SCROLL_PROMPTS:
       s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT;
       s.value.delta_prompt = delta;
       break;
-    default:
+    default: /* WT_SCROLL_ROWS */
       s.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
       s.value.delta = delta;
       break;
@@ -893,7 +921,7 @@ static void reveal(WtGhostty *g, const Extent *e) {
   wt_ghostty_size(g, &cols, &rows);
   if (e->first.y >= top && e->last.y < top + rows) return;
   intptr_t middle = ((intptr_t)e->first.y + (intptr_t)e->last.y) / 2;
-  wt_ghostty_scroll(g, 2, middle - rows / 2 - (intptr_t)top);
+  wt_ghostty_scroll(g, WT_SCROLL_ROWS, middle - rows / 2 - (intptr_t)top);
 }
 
 /* Make the next match of `needle` (UTF-8 as typed) current, `backward`
@@ -1123,6 +1151,18 @@ static GhosttyKey key_from_keysym(uint32_t sym) {
     case 0xff09: case 0xfe20: return GHOSTTY_KEY_TAB;
     case 0xff0d: return GHOSTTY_KEY_ENTER;
     case 0xff8d: return GHOSTTY_KEY_NUMPAD_ENTER;
+    /* The keypad with Num Lock off. */
+    case 0xff95: return GHOSTTY_KEY_NUMPAD_HOME;
+    case 0xff96: return GHOSTTY_KEY_NUMPAD_LEFT;
+    case 0xff97: return GHOSTTY_KEY_NUMPAD_UP;
+    case 0xff98: return GHOSTTY_KEY_NUMPAD_RIGHT;
+    case 0xff99: return GHOSTTY_KEY_NUMPAD_DOWN;
+    case 0xff9a: return GHOSTTY_KEY_NUMPAD_PAGE_UP;
+    case 0xff9b: return GHOSTTY_KEY_NUMPAD_PAGE_DOWN;
+    case 0xff9c: return GHOSTTY_KEY_NUMPAD_END;
+    case 0xff9d: return GHOSTTY_KEY_NUMPAD_BEGIN;
+    case 0xff9e: return GHOSTTY_KEY_NUMPAD_INSERT;
+    case 0xff9f: return GHOSTTY_KEY_NUMPAD_DELETE;
     case 0xff1b: return GHOSTTY_KEY_ESCAPE;
     case 0xffff: return GHOSTTY_KEY_DELETE;
     case 0xff63: return GHOSTTY_KEY_INSERT;
@@ -1138,6 +1178,41 @@ static GhosttyKey key_from_keysym(uint32_t sym) {
   }
 }
 
+/* The character a US keyboard has on the physical key `code` of its four
+ * writing rows (X11 and Wayland keycodes), else 0. */
+static uint32_t us_keysym(uint32_t code) {
+  static const struct {
+    uint32_t first;
+    const char *keys;
+  } rows[] = {{10, "1234567890-="},
+              {24, "qwertyuiop[]"},
+              {38, "asdfghjkl;'`"},
+              {51, "\\zxcvbnm,./"}};
+  for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    if (code >= rows[i].first && code - rows[i].first < strlen(rows[i].keys))
+      return (uint32_t)rows[i].keys[code - rows[i].first];
+  }
+  return 0;
+}
+
+/* The first codepoint past the Latin blocks (Latin-1, Extended-A and -B). A
+ * key that types something from there on is not on a Latin layout, and its
+ * keysym names no key the encoder knows. */
+#define WT_PAST_LATIN 0x250
+
+/* The key the press stands for: the one its keysym names, so Latin layouts
+ * other than QWERTY keep their letters. On another script, the one a Latin
+ * layout configured beside it names, else the one at its position, so that
+ * Ctrl chords work there too. */
+static GhosttyKey physical_key(const WtKey *key) {
+  GhosttyKey named = key_from_keysym(key->keysym);
+  if (named != GHOSTTY_KEY_UNIDENTIFIED || key->unshifted < WT_PAST_LATIN)
+    return named;
+  GhosttyKey latin = key_from_keysym(key->latin);
+  if (latin != GHOSTTY_KEY_UNIDENTIFIED) return latin;
+  return key_from_keysym(us_keysym(key->keycode));
+}
+
 /* Encode one key press for the terminal's current modes (cursor keys,
  * Kitty keyboard flags, …). */
 int wt_ghostty_encode_key(WtGhostty *g, const WtKey *key, char *out,
@@ -1146,9 +1221,15 @@ int wt_ghostty_encode_key(WtGhostty *g, const WtKey *key, char *out,
 
   ghostty_key_encoder_set_from_terminal(g->encoder, g->terminal);
   ghostty_key_event_set_action(g->key_event, GHOSTTY_KEY_ACTION_PRESS);
-  ghostty_key_event_set_key(g->key_event, key_from_keysym(key->keysym));
+  ghostty_key_event_set_key(g->key_event, physical_key(key));
   ghostty_key_event_set_mods(g->key_event, m);
-  ghostty_key_event_set_consumed_mods(g->key_event, 0);
+  /* Shift that only chose the text is spent on it: a program asking for
+   * disambiguated keys still gets `A` as text, not as Shift+a. */
+  bool typed = key->utf8_len > 0 && !(m & (GHOSTTY_MODS_CTRL |
+                                           GHOSTTY_MODS_ALT |
+                                           GHOSTTY_MODS_SUPER));
+  ghostty_key_event_set_consumed_mods(g->key_event,
+                                      typed ? m & GHOSTTY_MODS_SHIFT : 0);
   ghostty_key_event_set_composing(g->key_event, false);
   ghostty_key_event_set_utf8(
       g->key_event,
@@ -1284,43 +1365,90 @@ int wt_ghostty_image_pixels(WtGhostty *g, uint32_t image_id, WtPixels *out) {
   return r;
 }
 
-/* ABI checks for the Rust mirrors (ffi.rs tests). */
-size_t wt_ghostty_cell_size(void) { return sizeof(WtCell); }
-size_t wt_ghostty_frame_size(void) { return sizeof(WtFrame); }
-size_t wt_ghostty_span_size(void) { return sizeof(WtSpan); }
-size_t wt_ghostty_placement_size(void) { return sizeof(WtPlacement); }
-size_t wt_ghostty_pixels_size(void) { return sizeof(WtPixels); }
-/* The size alone misses a field moved into the padding. */
-size_t wt_ghostty_cell_grapheme_offset(void) {
-  return offsetof(WtCell, grapheme);
+/* ABI checks for the Rust mirrors (engine tests). */
+
+/* Every struct that crosses, either way: its size, then where each field
+ * sits. The size alone misses a field moved into the padding, or two of one
+ * size that changed places. */
+const size_t *wt_ghostty_layout(size_t *len) {
+#define AT(type, field) offsetof(type, field)
+  static const size_t layout[] = {
+      sizeof(WtCell), AT(WtCell, codepoint), AT(WtCell, fg), AT(WtCell, bg),
+      AT(WtCell, underline_rgb), AT(WtCell, flags), AT(WtCell, has_bg),
+      AT(WtCell, underline_has_rgb), AT(WtCell, underline),
+      AT(WtCell, grapheme_len), AT(WtCell, link), AT(WtCell, wraps),
+      AT(WtCell, grapheme),
+
+      sizeof(WtFrame), AT(WtFrame, cols), AT(WtFrame, rows),
+      AT(WtFrame, cursor_x), AT(WtFrame, cursor_y),
+      AT(WtFrame, cursor_visible), AT(WtFrame, fg), AT(WtFrame, bg),
+      AT(WtFrame, cursor_rgb), AT(WtFrame, cursor_has_rgb),
+      AT(WtFrame, cursor_style), AT(WtFrame, cursor_blinking),
+      AT(WtFrame, continued),
+
+      sizeof(WtSpan), AT(WtSpan, row), AT(WtSpan, start), AT(WtSpan, end),
+      AT(WtSpan, current),
+
+      sizeof(WtPlacement), AT(WtPlacement, generation),
+      AT(WtPlacement, image_id), AT(WtPlacement, z), AT(WtPlacement, col),
+      AT(WtPlacement, row), AT(WtPlacement, offset_x),
+      AT(WtPlacement, offset_y), AT(WtPlacement, width),
+      AT(WtPlacement, height), AT(WtPlacement, source_x),
+      AT(WtPlacement, source_y), AT(WtPlacement, source_width),
+      AT(WtPlacement, source_height), AT(WtPlacement, layer),
+
+      sizeof(WtPixels), AT(WtPixels, data), AT(WtPixels, len),
+      AT(WtPixels, width), AT(WtPixels, height), AT(WtPixels, format),
+
+      sizeof(WtKey), AT(WtKey, keysym), AT(WtKey, keycode),
+      AT(WtKey, unshifted), AT(WtKey, latin), AT(WtKey, mods),
+      AT(WtKey, utf8), AT(WtKey, utf8_len),
+
+      sizeof(WtMouse), AT(WtMouse, action), AT(WtMouse, button),
+      AT(WtMouse, mods), AT(WtMouse, x), AT(WtMouse, y), AT(WtMouse, width),
+      AT(WtMouse, height), AT(WtMouse, cell_w), AT(WtMouse, cell_h),
+      AT(WtMouse, any_pressed),
+  };
+#undef AT
+  *len = sizeof layout / sizeof layout[0];
+  return layout;
 }
-size_t wt_ghostty_cell_grapheme_len_offset(void) {
-  return offsetof(WtCell, grapheme_len);
+
+/* C's value of every code that crosses, in ffi.rs's order: this file's own,
+ * and those of libghostty-vt's that ffi.rs repeats. */
+const int64_t *wt_ghostty_codes(size_t *len) {
+  static const int64_t codes[] = {
+      GHOSTTY_SUCCESS, GHOSTTY_OUT_OF_SPACE, GHOSTTY_NO_VALUE,
+      WT_EFFECT_PTY, WT_EFFECT_BELL, WT_EFFECT_PWD,
+      WT_EFFECT_CLIPBOARD_SYSTEM, WT_EFFECT_CLIPBOARD_PRIMARY,
+      WT_CELL_BOLD, WT_CELL_ITALIC, WT_CELL_STRIKE, WT_CELL_INVERSE,
+      WT_CELL_SELECTED, WT_CELL_INVISIBLE, WT_CELL_FAINT, WT_CELL_BLINK,
+      GHOSTTY_CURSOR_STYLE_BAR, GHOSTTY_CURSOR_STYLE_BLOCK,
+      GHOSTTY_CURSOR_STYLE_UNDERLINE, GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW,
+      GHOSTTY_SGR_UNDERLINE_NONE, GHOSTTY_SGR_UNDERLINE_SINGLE,
+      GHOSTTY_SGR_UNDERLINE_DOUBLE, GHOSTTY_SGR_UNDERLINE_CURLY,
+      GHOSTTY_SGR_UNDERLINE_DOTTED, GHOSTTY_SGR_UNDERLINE_DASHED,
+      WT_PAST_LATIN,
+      WT_MOD_SHIFT, WT_MOD_CTRL, WT_MOD_ALT, WT_MOD_SUPER,
+      WT_MOUSE_PRESS, WT_MOUSE_RELEASE, WT_MOUSE_MOTION,
+      WT_BUTTON_NONE, WT_BUTTON_LEFT, WT_BUTTON_RIGHT, WT_BUTTON_MIDDLE,
+      WT_BUTTON_WHEEL_UP, WT_BUTTON_WHEEL_DOWN, WT_BUTTON_WHEEL_LEFT,
+      WT_BUTTON_WHEEL_RIGHT,
+      WT_SCROLL_TOP, WT_SCROLL_BOTTOM, WT_SCROLL_ROWS, WT_SCROLL_PROMPTS,
+      WT_LAYER_BELOW_BG, WT_LAYER_BELOW_TEXT, WT_LAYER_ABOVE_TEXT,
+      WT_KITTY_STORAGE_LIMIT,
+      WT_FORMAT_RGB, WT_FORMAT_RGBA, WT_FORMAT_GRAY_ALPHA, WT_FORMAT_GRAY,
+  };
+  *len = sizeof codes / sizeof codes[0];
+  return codes;
 }
-size_t wt_ghostty_placement_layer_offset(void) {
-  return offsetof(WtPlacement, layer);
-}
-size_t wt_ghostty_pixels_format_offset(void) {
-  return offsetof(WtPixels, format);
-}
+
 /* The limit a terminal really has, for the mirror of it. */
 uint64_t wt_ghostty_storage_limit(WtGhostty *g) {
   uint64_t limit = 0;
   ghostty_terminal_get(g->terminal,
                        GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_STORAGE_LIMIT, &limit);
   return limit;
-}
-
-size_t wt_ghostty_cell_link_offset(void) { return offsetof(WtCell, link); }
-size_t wt_ghostty_cell_wraps_offset(void) { return offsetof(WtCell, wraps); }
-size_t wt_ghostty_cell_underline_offset(void) {
-  return offsetof(WtCell, underline);
-}
-size_t wt_ghostty_cell_underline_rgb_offset(void) {
-  return offsetof(WtCell, underline_rgb);
-}
-size_t wt_ghostty_cell_underline_has_rgb_offset(void) {
-  return offsetof(WtCell, underline_has_rgb);
 }
 
 static void rgb(uint8_t out[3], GhosttyColorRgb c) {
@@ -1438,6 +1566,7 @@ int wt_ghostty_snapshot(WtGhostty *g, WtFrame *frame, WtCell *cells,
   frame->cursor_y = cursor.viewport_y;
   frame->cursor_style = (uint8_t)cursor.visual_style;
   frame->cursor_blinking = cursor.blinking;
+  frame->continued = 0;
 
   size_t cols = frame->cols;
   if (cap < cols * (size_t)frame->rows) return GHOSTTY_OUT_OF_SPACE;
@@ -1460,8 +1589,14 @@ int wt_ghostty_snapshot(WtGhostty *g, WtFrame *frame, WtCell *cells,
     GhosttyRow row;
     bool row_links = false;
     if (ghostty_render_state_row_get(g->rows, GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
-                                     &row) == GHOSTTY_SUCCESS)
+                                     &row) == GHOSTTY_SUCCESS) {
       ghostty_row_get(row, GHOSTTY_ROW_DATA_HYPERLINK, &row_links);
+      bool continued = false;
+      if (y == 0 &&
+          ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
+                          &continued) == GHOSTTY_SUCCESS)
+        frame->continued = continued;
+    }
     size_t x = 0;
     while (x < cols && ghostty_render_state_row_cells_next(g->cells)) {
       WtCell *cell = &cells[y * cols + x];

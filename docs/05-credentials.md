@@ -5,14 +5,17 @@ does not need them. A session row only records which auth method to use;
 at connect time a credential chain finds the secret. Import and export
 never include secrets.
 
-Code: `src/transport/credentials.rs` (sources, the chain),
+Code: `src/transport/credentials.rs` (the source trait, the prompt source,
+the chain), `src/transport/credentials/keyring.rs` (the keyring),
+`src/transport/credentials/bitwarden.rs` (Bitwarden),
 `src/transport/credentials/chain.rs` (chain order, prompt wording),
 `src/transport/credentials/saved.rs` (list, change and forget entries),
 `src/ui/tabs/credentials.rs` (the chain per tab), `src/ui/settings/credentials.rs`
 (the Settings page) and `credentials/saved.rs` under it (the table),
+`src/store/credential_settings.rs` (the Bitwarden rows),
 `src/ui/dialogs/session/secret.rs` (save and forget on OK),
 `src/ui/dialogs/key_setup/passphrase.rs` (the key setup's passphrases),
-`src/ui/panels/session_tree.rs` (delete with the session).
+`src/transport/credentials/forget.rs` (delete with the session).
 
 ## Credential chain
 
@@ -27,8 +30,11 @@ Code: `src/transport/credentials.rs` (sources, the chain),
 
 An SSH password session tries keys that need no typing between the saved
 sources and the prompt (doc 04 §Password sessions), so
-`CredentialManager` also exposes the two halves: `lookup_saved`, which
-remembers the source that answered, and `ask`.
+`CredentialManager` walks the chain in two halves: `lookup_saved`, which
+remembers the source that answered, and `ask`. A key passphrase uses them
+too: the first hit is not the last word when a saved passphrase does not
+open the key file (it was changed with `ssh-keygen -p`, say), and the
+prompt then asks, once.
 
 The chain is built per connect from the Settings rows, so a toggle applies
 to the next connect. Nothing is cached across connects: a secret stays in
@@ -37,8 +43,9 @@ that reason). An SSH password, passphrase or typed answer is wiped from
 Wayterm's own memory as soon as it is no longer needed; what libraries keep
 is under §Limitations. A jump host's chain is its own session's. When the
 keyring cannot be reached, the prompt's instructions line reads "Keyring
-unavailable — prompting for credentials.", so a prompt that used to be
-answered silently is explained.
+unavailable — prompting for credentials.", and when it stays locked
+(§Keyring), "Keyring locked — prompting for credentials.", so a prompt that
+used to be answered silently is explained.
 
 Every protocol uses the same chain, with a secret type per need:
 
@@ -81,6 +88,14 @@ secret is saved, follow the same rules; the latter reads attributes only,
 never the secret. Storing replaces the session's entry of that type, also
 one stored before the session was renamed. An unreachable keyring is a
 miss, and the next source answers.
+
+A locked keyring may answer a search with nothing rather than an error, so a
+connect asks whether it is locked before it searches, and if it is, unlocks
+it: the keyring shows its own prompt. A connect asks once, for its jump host
+and itself together. A refused or dismissed unlock is a miss. Of the
+lookups, only a connect's unlock: the session dialog's saved marks and the
+key setup's passphrase lookups do not ask. Deleting a session unlocks it
+too (§Saving and deleting).
 
 ### Bitwarden
 
@@ -142,7 +157,8 @@ current name, the secret's type, and **Change** and **Forget**:
 - **Who uses it.** An item with no session id reads "Used by every session
   with this name". One whose session does not exist reads "No matching
   session in Wayterm": its session was deleted while the keyring could not
-  be reached, or belongs to another machine that shares the keyring.
+  be reached or stayed locked, or Wayterm was quit before a locked one
+  removed it, or it belongs to another machine that shares the keyring.
 - **Listed when in view.** The keyring is read each time the page comes
   into view and after each change, on tokio's blocking pool. Listing never
   asks to unlock it.
@@ -167,8 +183,11 @@ keyring without going through Wayterm. A Flatpak has no sudo to ask.
   that instead ("Saved the password, but …"). A passphrase is not checked
   against the key file. No other secret type has a save control.
 - **Off the UI thread.** The keyring may wait for the user to unlock it, so
-  OK stores or removes on tokio's blocking pool; the dialog stays open,
-  its buttons disabled, until that is done.
+  OK in the session dialog and deleting a session call it on tokio's
+  blocking pool. The dialog stays open, its buttons disabled, until the
+  secret is stored or removed. A delete waits for nothing: the session is
+  gone at once and its entries are removed after it, so an entry stays
+  behind when Wayterm is quit before a locked keyring answers.
 - **Saved secrets show.** Editing a session whose secret the keyring
   already holds, the field reads "saved in the keyring; type to replace".
   The dialog asks on tokio's blocking pool while it is open; until the
@@ -193,8 +212,10 @@ keyring without going through Wayterm. A Flatpak has no sudo to ask.
   included, so a save in the dialog and a correction from a running connect
   cannot undo each other.
 - **Delete with the session.** Deleting a session deletes its keyring
-  entries for every secret type. A keyring failure is logged and never
-  blocks the delete.
+  entries for every secret type. A locked keyring is unlocked first, asking
+  once; if that is refused, the entries stay in it, a warning says so, and
+  Settings lists them (§Saved credentials). A keyring failure is logged and
+  never blocks the delete.
 - **Clone.** A cloned session gets a new id, so the original's keyring
   entries stay with the original.
 
@@ -214,14 +235,14 @@ A key made by the key setup (doc 04 §Key setup) is encrypted with one of:
   user picks it.
 
 The passphrase is saved before the key file is written, and then looked up
-the way a connect will, the prompt aside. The setup goes on only when that
-finds the same passphrase, or nothing if it was not to be saved: no key
-reaches a server that the session could not unlock, whether for a failed
-save or because another source answers first. When the setup ends before the
-key file is written, the session's own entry is put back as it was
-(`KeyringSource::undo_store`); another tool's item is never touched. If that
-fails and the earlier passphrase is lost, the reason the dialog gives says
-so; when the window was closed meanwhile, only the log does.
+the way a connect will, the prompt and the unlock aside. The setup goes on
+only when that finds the same passphrase, or nothing if it was not to be
+saved: no key reaches a server that the session could not unlock, whether
+for a failed save or because another source answers first. When the setup
+ends before the key file is written, the session's own entry is put back as
+it was (`KeyringSource::undo_store`); another tool's item is never touched.
+If that fails and the earlier passphrase is lost, the reason the dialog
+gives says so; when the window was closed meanwhile, only the log does.
 
 A key that another session already uses comes with a passphrase saved under
 that session's id. The setup copies it to this session's entry without
@@ -258,6 +279,12 @@ one entry. The Bitwarden source keys on the session name instead.
   add one.
 - While the keyring is unlocked, anyone at the desktop can change or forget
   an entry in Settings, though not read it.
+- A locked keyring does not say what it holds, so a connect that needs a
+  secret asks to unlock it even when nothing is stored for the session.
+  Every attempt is a connect of its own and asks again, a reconnect
+  included. So does deleting a session, whatever its type.
+- Where no unlock is asked for (§Keyring), a keyring that hides its items
+  while locked reads as holding nothing.
 - Bitwarden is read-only and matches one exact item name, so sessions
   that share a name resolve the same item, whatever host each points at.
   Two items with that name are a miss, not a choice.
@@ -268,7 +295,9 @@ one entry. The Bitwarden source keys on the session name instead.
   so with it enabled the key setup refuses a typed passphrase that is not
   saved to the keyring when such an item exists.
 - A secret typed at the prompt is not offered for saving; it only replaces
-  a saved SSH password the server rejected.
+  a saved SSH password the server rejected. So a saved key passphrase that
+  no longer opens its key is asked for on every connect, until it is
+  changed in the session dialog or in Settings.
 - Deleting a session whose corrected password was stored beside another
   tool's item removes Wayterm's entry and leaves that item. **Forget**
   does too; the item then shows as saved the next time the dialog opens,

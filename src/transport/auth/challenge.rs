@@ -56,6 +56,17 @@ impl Challenge {
         }
     }
 
+    /// Whether `c` has the Unicode property Bidi_Control: a mark, embedding,
+    /// override or isolate that can change the order text is shown in. A
+    /// server's texts lose them, here and in desktop notifications (doc 03
+    /// §Tray).
+    pub(crate) fn is_bidi_control(c: char) -> bool {
+        matches!(
+            c,
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+    }
+
     /// A keyboard-interactive round as the server sent it; refused when it
     /// asks for too much at once.
     pub fn from_server(name: &str, instructions: &str, prompts: &[Prompt]) -> Result<Self, String> {
@@ -84,7 +95,7 @@ impl Challenge {
 }
 
 /// `text` without surrounding whitespace, control characters or the
-/// bidirectional controls that can reorder it on screen. Line breaks stay.
+/// bidirectional controls. Line breaks stay.
 fn clean(text: &str) -> String {
     let text: String = text
         .replace("\r\n", "\n")
@@ -92,8 +103,7 @@ fn clean(text: &str) -> String {
         .filter_map(|c| match c {
             '\n' | '\u{2028}' | '\u{2029}' => Some('\n'),
             '\t' => Some(' '),
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => None,
-            c if c.is_control() => None,
+            c if c.is_control() || Challenge::is_bidi_control(c) => None,
             c => Some(c),
         })
         .collect();

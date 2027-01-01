@@ -46,6 +46,17 @@ fn control_and_reordering_characters_are_removed() {
     assert_eq!(cleaned("one\ttwo"), "one two");
 }
 
+/// The twelve characters with the Unicode property Bidi_Control.
+#[test]
+fn every_bidi_control_is_removed() {
+    for c in [
+        '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+        '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    ] {
+        assert_eq!(cleaned(&format!("a{c}b")), "ab", "U+{:04X}", u32::from(c));
+    }
+}
+
 /// Servers send menus and notices as one prompt, over several lines.
 #[test]
 fn a_prompt_keeps_its_line_breaks_and_a_name_has_none() {

@@ -12,8 +12,9 @@ use gtk4::{gdk, glib};
 
 use crate::store::SessionStore;
 use crate::terminal::options::{RowChoice, color_row as stored_color};
-use crate::ui::settings::general::apply;
-use crate::ui::settings::{described, row};
+use crate::terminal::rgba;
+use crate::ui::settings::apply::save_and_apply;
+use crate::ui::settings::{described, row, switch_list_row};
 use crate::ui::widgets::release_wheel;
 
 /// A row's title and subtitle.
@@ -31,18 +32,6 @@ const SETTLE: Duration = Duration::from_millis(150);
 
 /// A numeric control's waiting save, re-armed by every change.
 type PendingSave = Rc<RefCell<Option<glib::SourceId>>>;
-
-pub(super) fn save_and_apply(
-    store: &SessionStore,
-    key: &str,
-    save: impl FnOnce(&SessionStore) -> rusqlite::Result<()>,
-) {
-    if let Err(err) = save(store) {
-        tracing::warn!(key = %key, error = %err, "failed to save setting");
-        return;
-    }
-    apply(store);
-}
 
 /// Replace `pending` with `save`, due after [`SETTLE`]. It holds the value,
 /// not the control, so closing the window does not lose it.
@@ -141,17 +130,11 @@ pub(super) fn switch_row(
     on: bool,
     key: &'static str,
 ) -> gtk4::ListBoxRow {
-    let switch = gtk4::Switch::builder()
-        .active(on)
-        .valign(gtk4::Align::Center)
-        .build();
-    let text = described(title, Some(subtitle), &switch);
     let store = Rc::clone(store);
-    switch.connect_active_notify(move |switch| {
-        let value = if switch.is_active() { "1" } else { "0" };
+    switch_list_row(title, subtitle, on, move |on| {
+        let value = if on { "1" } else { "0" };
         save_and_apply(&store, key, |store| store.set_setting(key, value));
-    });
-    row(&[text.upcast_ref(), switch.upcast_ref()])
+    })
 }
 
 fn spin(store_value: f64, (lowest, highest, step): Span, digits: u32) -> gtk4::SpinButton {
@@ -199,11 +182,6 @@ pub(super) fn whole_row(
     )
 }
 
-fn rgba([r, g, b]: [u8; 3]) -> gdk::RGBA {
-    let channel = |c: u8| f32::from(c) / 255.0;
-    gdk::RGBA::new(channel(r), channel(g), channel(b), 1.0)
-}
-
 fn bytes(color: &gdk::RGBA) -> [u8; 3] {
     let channel = |c: f32| (c * 255.0).round() as u8;
     [
@@ -227,7 +205,7 @@ pub(super) fn color_row(
     let dialog = gtk4::ColorDialog::builder().with_alpha(false).build();
     let button = gtk4::ColorDialogButton::new(Some(dialog));
     button.set_valign(gtk4::Align::Center);
-    button.set_rgba(&rgba(current.unwrap_or(fallback)));
+    button.set_rgba(&rgba(current.unwrap_or(fallback), 1.0));
     let stored = store.setting(key);
     let reset = gtk4::Button::builder()
         .label("Reset")
@@ -253,36 +231,11 @@ pub(super) fn color_row(
     reset.connect_clicked(move |reset| {
         if let Some(button) = weak_button.upgrade() {
             resetting.set(true);
-            button.set_rgba(&rgba(fallback));
+            button.set_rgba(&rgba(fallback, 1.0));
             resetting.set(false);
         }
         save_and_apply(&saving, key, |store| store.set_setting(key, ""));
         reset.set_sensitive(false);
     });
     row(&[text.upcast_ref(), button.upcast_ref(), reset.upcast_ref()])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A save that fails is logged with its key, and nothing is applied:
-    /// the function returns before it would need a display.
-    #[test]
-    fn a_failed_save_is_logged_with_its_key() {
-        let store = SessionStore::in_memory().unwrap();
-
-        let (buffer, guard) = crate::logging::tests::capture(None);
-        save_and_apply(&store, "default_font_size", |_| {
-            Err(rusqlite::Error::InvalidQuery)
-        });
-        drop(guard);
-        let output = buffer.contents();
-        let failed = output
-            .lines()
-            .find(|line| line.contains("failed to save setting"))
-            .unwrap_or_else(|| panic!("no save failure logged: {output}"));
-        assert!(failed.contains("WARN"), "{failed}");
-        assert!(failed.contains("key=default_font_size"), "{failed}");
-    }
 }

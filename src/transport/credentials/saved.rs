@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
-use super::{
-    APPLICATION, Attributes, CredentialError, KeyringBackend, Oo7Backend, SCHEMA, lock_writes,
-};
+use super::CredentialError;
+use super::keyring::{APPLICATION, Attributes, KeyringBackend, Oo7Backend, SCHEMA, lock_writes};
 
 /// One keyring item, known by its attributes only.
 #[derive(Clone, Debug, PartialEq, Eq)]

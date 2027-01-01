@@ -146,6 +146,7 @@ impl GhosttyView {
     pub(super) fn key_event(
         &self,
         keyval: gdk::Key,
+        keycode: u32,
         state: gdk::ModifierType,
         filter: impl FnOnce() -> bool,
     ) -> bool {
@@ -158,9 +159,9 @@ impl GhosttyView {
         let committed = im.committed.take();
         match key_route(filtered, composing, !committed.is_empty()) {
             KeyRoute::Kept => true,
-            KeyRoute::Key => self.key(keyval, state),
+            KeyRoute::Key => self.key(keyval, keycode, state),
             KeyRoute::KeyWithText => {
-                if !self.key_with_text(keyval, state, &committed) {
+                if !self.key_with_text(keyval, keycode, state, &committed) {
                     self.send_text(&committed);
                 }
                 true
@@ -171,7 +172,7 @@ impl GhosttyView {
             }
             KeyRoute::TextThenKey => {
                 self.send_text(&committed);
-                self.key(keyval, state);
+                self.key(keyval, keycode, state);
                 true
             }
         }

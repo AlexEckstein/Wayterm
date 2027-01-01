@@ -5,7 +5,7 @@
 //! bookmark are host, port, and user; nothing else is mapped.
 //! `[Passwords]` and `[Credentials]` are never read.
 
-use super::{FolderSet, ImportReport, Parsed};
+use super::{FolderSet, ImportError, ImportReport, Parsed};
 use crate::store::model::{SessionConfig, SessionType};
 
 /// Sections that hold saved secrets.
@@ -14,7 +14,7 @@ const SECRET_SECTIONS: [&str; 2] = ["passwords", "credentials"];
 /// Bookmark keys that describe the section, not a session.
 const SECTION_KEYS: [&str; 2] = ["subrep", "imgnum"];
 
-pub fn parse(text: &str) -> Parsed {
+pub fn parse(text: &str) -> Result<Parsed, ImportError> {
     let mut report = ImportReport::default();
     let mut folders = FolderSet::default();
     let mut sessions = Vec::new();
@@ -28,14 +28,17 @@ pub fn parse(text: &str) -> Parsed {
             ));
             continue;
         }
-        if !lowered.starts_with("bookmarks") {
+        if !is_bookmarks(&section.name) {
             continue;
         }
-        let folder = section
+        let folder = match section
             .entries
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("subrep"))
-            .and_then(|(_, path)| folders.ensure(path.split('\\')));
+        {
+            Some((_, path)) => folders.ensure(path.split('\\'))?,
+            None => None,
+        };
         for (name, value) in &section.entries {
             if SECTION_KEYS.contains(&name.to_ascii_lowercase().as_str()) {
                 continue;
@@ -60,7 +63,7 @@ pub fn parse(text: &str) -> Parsed {
              (key, agent, gateway and terminal settings are not)"
         ));
     }
-    (folders.folders, sessions, report)
+    Ok((folders.folders, sessions, report))
 }
 
 /// One bookmark line → a session, or why not.
@@ -101,12 +104,24 @@ struct Section {
     entries: Vec<(String, String)>,
 }
 
+fn is_bookmarks(section: &str) -> bool {
+    section.to_ascii_lowercase().starts_with("bookmarks")
+}
+
 /// A minimal ini reader: `[name]` headers, `key=value` lines, `;`/`#`
 /// comments. Lines before the first header are dropped.
+///
+/// A bookmark's value starts with `#`, so in a bookmarks section a line with
+/// `=#` is one even where its name starts like a comment, and its name, which
+/// may hold `=`, ends there.
 fn sections(text: &str) -> Vec<Section> {
     let mut sections: Vec<Section> = Vec::new();
     for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+        let bookmark = line.contains("=#")
+            && sections
+                .last()
+                .is_some_and(|section| is_bookmarks(&section.name));
+        if line.is_empty() || !bookmark && (line.starts_with(';') || line.starts_with('#')) {
             continue;
         }
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
@@ -116,7 +131,14 @@ fn sections(text: &str) -> Vec<Section> {
             });
             continue;
         }
-        if let (Some(section), Some((key, value))) = (sections.last_mut(), line.split_once('=')) {
+        let split = line.split_once('=').map(|(key, value)| {
+            let section_key = SECTION_KEYS.contains(&key.trim().to_ascii_lowercase().as_str());
+            match line.find("=#") {
+                Some(at) if bookmark && !section_key => (&line[..at], &line[at + 1..]),
+                _ => (key, value),
+            }
+        });
+        if let (Some(section), Some((key, value))) = (sections.last_mut(), split) {
             section
                 .entries
                 .push((key.trim().to_string(), value.trim().to_string()));
@@ -139,6 +161,38 @@ mod tests {
         assert!(bookmark("t", "plain", None).is_err());
         assert!(bookmark("t", "#109#0%%22%", None).is_err());
         assert!(bookmark("t", "#109#0%h%notaport%", None).is_err());
+    }
+
+    /// A session name may start with what opens an ini comment.
+    #[test]
+    fn bookmark_named_like_a_comment_is_read() {
+        let (_, sessions, report) = parse(
+            "[Bookmarks]\n\
+             #1 web=#109#0%h%22%u%\n\
+             ;2 db=#109#0%h%22%u%\n\
+             # a comment\n",
+        )
+        .unwrap();
+        let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["#1 web", ";2 db"]);
+        assert_eq!(report.skipped, 0);
+    }
+
+    /// A session name may hold `=`: it ends at the `=#` that starts the
+    /// value. A section's own lines still split at their first `=`.
+    #[test]
+    fn bookmark_name_may_hold_an_equals_sign() {
+        let (folders, sessions, report) = parse(
+            "[Bookmarks]\n\
+             SubRep=a=#b\n\
+             a=b=#109#0%h%22%u%\n\
+             #x=1=#109#0%h%22%u%\n",
+        )
+        .unwrap();
+        let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["a=b", "#x=1"]);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(folders[0].name, "a=#b");
     }
 
     #[test]

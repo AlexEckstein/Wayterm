@@ -31,21 +31,27 @@ subprocess and reparents its window into the tab (X11 or XWayland only):
 
 1. The tab realizes an X11-backed `DrawingArea` and polls (every 50 ms)
    until its surface downcasts to `gdk4_x11::X11Surface` and has an XID.
-2. xfreerdp is spawned with `/parent-window:<xid>` (the flag is
-   `/parent-window:`, not `/parent-window-id:`).
-3. One x11rb connection on the GTK thread snapshots the host window's
-   children *before* the spawn, then discovery (after about 1 s, again at
-   about 3 s) tracks only the newcomer past that baseline. A pre-existing
-   child is never ours: GTK keeps its own children under the toplevel, and
-   an orphan from a killed earlier run may linger.
-4. `ConfigureWindow` keeps the tracked child at the area's origin and
-   size, on every resize plus a 250 ms poll fallback; it is unmapped while
-   the tab is hidden.
-5. X input focus moves between the child and GTK (§Keyboard focus).
+2. Each attempt makes a window of its own in the toplevel, the container,
+   over an x11rb connection of its own on the GTK thread. It starts mapped
+   just outside the toplevel, where nothing shows, because xfreerdp waits
+   for its window to become viewable.
+3. xfreerdp is spawned with `/parent-window:<container>` (the flag is
+   `/parent-window:`, not `/parent-window-id:`), so only this attempt's
+   xfreerdp can open a window there, however many tabs are connecting.
+4. A 250 ms poll tracks the window xfreerdp has mapped in the container,
+   however long the login takes. Should that window go, the container goes
+   back outside the toplevel until xfreerdp maps another.
+5. `ConfigureWindow` keeps the container at the area's origin and size with
+   the child filling it, on every resize plus that poll; both are unmapped
+   while the tab is hidden. X counts device pixels from the toplevel's
+   edge, so GTK's logical ones are shifted past any border or shadow the
+   window draws itself and multiplied by the scale factor.
+6. X input focus moves between the child and GTK (§Keyboard focus).
 
-Only the tracked window is configured or focused, and teardown (close,
-Retry, a superseded attempt) terminates only our own process group:
-`SIGTERM`, then `SIGKILL` after 2 s.
+Only those two windows are configured, and focus moves only between the
+child and GTK. Teardown (close, Retry, a superseded attempt) terminates only
+our own process group: `SIGTERM`, then `SIGKILL` after 2 s. The server
+destroys the container when the attempt's connection closes.
 
 ### Keyboard focus
 
@@ -60,7 +66,10 @@ input focus, which Wayterm moves to match GTK's own focus widget:
   GTK focuses a 1×1 child of it, named in the toplevel's
   `_NET_WM_USER_TIME_WINDOW`. Focus is taken from either and handed back
   to that child; focus in any other window (a dialog, another application)
-  is never touched, nor is anything done while the tab is hidden.
+  is never touched, nor is anything done while the tab is hidden. X leaves
+  focus on the container when xfreerdp's window goes away, so it counts as
+  the desktop's and GTK's alike, and is handed back to GTK before the
+  container is hidden or put aside.
 - **Clicks on the desktop** go to xfreerdp alone, and X lets one client
   select a window's button presses. Wayterm watches XInput 2 raw presses
   instead and focuses the area when one lands on the child; the wheel does
@@ -82,11 +91,13 @@ embedded window but does not change the remote resolution.
 
 ### Command line
 
-`rdp::process::build_args` emits, in order: `/v:<host>:<port>`,
-`/u:<username>`, `/d:<domain>` (if set), `/w:` and `/h:`, `/bpp:` (if
-set; 16, 24 or 32), `/from-stdin:force` and `/sec:rdp:off` (always), the
-feature toggles, `/parent-window:<xid>` (when embedded), and the
-certificate token (`/cert:fingerprint:sha256:<hex>`, when resolved).
+`rdp::process::build_args` emits, in order: `/v:<host>:<port>` (an IPv6
+address in brackets), `/u:<username>`, `/d:<domain>` (if set), `/w:` and
+`/h:` (1024×768 where unset or 0), `/bpp:` (if set; 16, 24 or 32),
+`/from-stdin:force` and `/sec:rdp:off` (always), the feature toggles,
+`/parent-window:<xid>` (when embedded), and the certificate token
+(`/cert:fingerprint:sha256:<hex>`, when resolved; a pin that is not a
+fingerprint goes out as the all-zero one, which no certificate matches).
 `/cert:ignore` and `/p:` are never emitted; a test pins both.
 
 - **Toggles** come from `rdp_options` (default: clipboard, fonts and
@@ -103,7 +114,7 @@ certificate token (`/cert:fingerprint:sha256:<hex>`, when resolved).
 - **Environment:** the child gets only `DISPLAY`, `XAUTHORITY`, `PATH`,
   `HOME` and `XDG_RUNTIME_DIR` (the audio socket) — all paths, no secrets.
 - **stderr** goes into a 200-line ring used only for the error view, never
-  logged.
+  logged. Bytes that are not UTF-8 are replaced, not an end to the reading.
 
 ### Credentials
 
@@ -150,6 +161,9 @@ known-hosts store, so the table is the single source of truth.
 - An unreadable trust store fails the connect: it is not treated as first
   contact, which would let the user re-pin a host whose pin merely failed
   to load.
+- An attempt that is cancelled (Cancel, Retry, a closed tab) asks and starts
+  nothing more: the password prompt, the probe, these dialogs and the
+  session's xfreerdp are each skipped.
 - Fingerprints are 64 lowercase hex characters, no colons.
 
 ### Connected state
@@ -176,9 +190,16 @@ Fedora, openSUSE and older releases).
 
 Reparenting needs X11. When the area's surface is not an X11 surface (GDK
 picked Wayland), the tab offers a choice instead of embedding: relaunch
-Wayterm under `GDK_BACKEND=x11` (the current instance exits after
-respawning itself), or open xfreerdp as a separate top-level window.
-Wayterm never silently opens a second window.
+Wayterm under `GDK_BACKEND=x11`, or open xfreerdp as a separate top-level
+window. Wayterm never silently opens a second window.
+
+A relaunch starts the program again with `--relaunched` and a socket as its
+stdin, and the running instance quits only once the new one has said over it
+that its display is open. The new one then waits for the old to be gone
+before it goes on: the old saves the open tabs as it shuts down, and while
+it holds the application name a second launch only raises its window and
+exits. If the program cannot be started, stops early, or says nothing for
+30 s, Wayterm keeps running and the tab says why.
 
 ## VNC
 
@@ -197,7 +218,13 @@ MIT/Apache-2.0), so no FFI.
   `Vec<u32>`, since cairo surfaces are not `Send` — with every pixel forced
   opaque. It drains the input channel, maps the client's events into
   framebuffer writes and UI events (`Dirtied`, `Resolved`, `Bell`,
-  `Clipboard`, `Ended`), and closes the client on cancel or error.
+  `Clipboard`, `Ended`), and closes the client on cancel or error. An
+  empty server clipboard is not passed on, so it cannot erase the local
+  one.
+- The GTK thread never waits to send input. The input channel holds 256
+  events; while writes to the server stall and it is full, key and button
+  changes are parked behind it and sent in order, so none is lost, and
+  pointer motion is dropped.
 - The default port is 5900.
 
 ### Drawing and input
@@ -208,8 +235,19 @@ MIT/Apache-2.0), so no FFI.
   aspect-preserving and centered, padding the source so edge pixels do not
   darken; without it, it is centered 1:1.
 - Keys: GDK keyvals are X11 keysyms, so they are forwarded unchanged;
-  modifiers are key events of their own. Pointer: motion, buttons and the
-  scroll wheel build pointer events, mapped back through the placement.
+  modifiers are key events of their own. A release carries the keysym the
+  press sent, even if the modifiers have changed since and the key now
+  stands for another one. Pointer: motion, buttons and the vertical scroll
+  wheel build pointer events, mapped back through the placement. A wheel
+  notch is one press and release of its button. The small steps of
+  touchpads and high-resolution wheels add up to notches, at 50 pixels of
+  touchpad travel each.
+- Keyboard focus: a connect the user started focuses the desktop, but only
+  while its tab is current. One that finishes in the background leaves the
+  keyboard where it is.
+- When the desktop loses the keyboard, to another widget, tab or window,
+  every key and mouse button held on it is released: a global shortcut or
+  Alt+Tab does not leave its modifier stuck down on the remote.
 - `vnc_options.view_only` suppresses all input.
 
 ### No encryption
@@ -226,6 +264,10 @@ The VNC password resolves through the credential chain as `vnc_password`
 (doc 05) before the engine starts. It stays `Zeroizing` up to the crate
 boundary; the crate copies it into a `String` it gives no way to zeroize.
 
+Closing or retrying the tab cancels the attempt. From then on it raises no
+password prompt, opens no connection and starts no engine, and a handshake
+under way is dropped at once, closing its connection.
+
 ### vnc-rs 0.6.0 behavior
 
 Verified from the crate's source (the full list is in `src/vnc/client.rs`;
@@ -235,11 +277,16 @@ re-verify before a version bump):
   handshake and never again, so the engine sends an incremental refresh
   every 30 ms — without it the screen freezes after the first frame.
 - `poll_event` never blocks (a `try_recv` on a 2-slot channel); the engine
-  polls rather than holding the client's mutex while waiting.
+  polls rather than holding the client's mutex while waiting. A frame is
+  many events, so a drain that finds the channel empty yields a few times
+  for the crate's decoder to refill it before the engine sleeps.
 - Pseudo-encodings must be requested or their rects are fatal decode
   errors; `DesktopSizePseudo` and `CursorPseudo` are in the default set.
 - A server hang-up is silent (the event channel closes); the engine
-  reports "server closed".
+  reports "server closed". The crate refuses input as soon as its network
+  side stops, which can be before the decoder has queued what went wrong,
+  so an engine whose input or refresh is refused reads the events out and
+  reports the queued error, or "server closed".
 - Auth failure is reported inconsistently (RFB 3.8: `General`; 3.3/3.7:
   `WrongPassword`); both map to an auth failure.
 - `SetCursor` carries cursor-shape pixels; the engine ignores them rather
@@ -258,9 +305,18 @@ re-verify before a version bump):
   reached over a VPN or by a name that only resolves to this machine.
   `vnc_options.quality` and `vnc_color_depth` are stored but not applied
   (the crate has no quality knob; the client always requests BGRA32).
-  Clipboard is receive-only (server → Wayterm). The remote cursor shape is
-  not drawn. Bell only rings GTK's error bell. Non-ASCII passwords do not
+  Clipboard is receive-only (server → Wayterm). Its text is read as UTF-8
+  (by vnc-rs, which keeps no bytes to read again), although RFC 6143
+  §7.6.4 says Latin-1: from a server that follows the protocol, characters
+  outside ASCII arrive as U+FFFD. The remote cursor shape is not drawn.
+  Bell only rings GTK's error bell. Non-ASCII passwords do not
   authenticate (the crate uses the first 8 UTF-8 bytes as the DES key).
+  vnc-rs builds in size limits with no setting for them: a desktop over
+  8192 pixels a side or 8,294,400 in all (3840×2160) cannot be shown, so
+  the connect fails naming the desktop's size, and a session whose desktop
+  grows past the limit ends naming the limit. A server clipboard over
+  1 MiB ends the session too. Only vertical scrolling reaches a VNC
+  server: horizontal scroll is not sent.
 - Neither protocol has a save-to-keyring control (doc 05 §Limitations), a
   macro tap, or automatic reconnect. Their tabs are not registered as
   live (doc 03 §Lifecycle), so closing one never asks first and the

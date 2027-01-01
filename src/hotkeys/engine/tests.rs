@@ -10,6 +10,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use super::*;
+use crate::hotkeys::dispatch::{live_accel, precedence};
 use crate::hotkeys::registry::ActionContext;
 use crate::hotkeys::transfer::HotkeyImportReport;
 use crate::store::db::SessionStore;
@@ -366,6 +367,57 @@ fn save_removes_the_row_of_a_reset_action() {
     assert_eq!(binding(&fresh, "copy"), "Ctrl+Shift+C");
 }
 
+/// Every pair of bound actions that can fire together holds its own chord.
+fn assert_no_shared_chords(engine: &HotkeyEngine) {
+    for action in engine.registry().actions().filter(|a| a.is_bound()) {
+        let others: Vec<&str> = engine
+            .conflicts_for(&action.id, &action.current_key)
+            .into_iter()
+            .map(|other| other.id.as_str())
+            .collect();
+        assert!(
+            others.is_empty(),
+            "{} shares {} with {others:?}",
+            action.id,
+            action.current_key
+        );
+    }
+}
+
+/// `new_tab` lost its chord to `copy`: taking it back needs an override,
+/// and the outcome is what a restart loads.
+#[test]
+fn a_reset_never_shares_a_chord_and_survives_a_restart() {
+    let store = store();
+    let mut engine = engine();
+    engine
+        .rebind_with("copy", "Ctrl+Shift+T", ConflictPolicy::Override)
+        .unwrap();
+
+    assert_eq!(
+        engine.reset_to_default("new_tab"),
+        Err(RebindError::Conflict {
+            key: "Ctrl+Shift+T".to_string(),
+            context: ActionContext::Global,
+            conflicts: vec!["copy".to_string()],
+        })
+    );
+    assert_eq!(binding(&engine, "copy"), "Ctrl+Shift+T", "unchanged");
+    assert_eq!(binding(&engine, "new_tab"), "", "unchanged");
+
+    assert_eq!(
+        engine.reset_to_default_with("new_tab", ConflictPolicy::Override),
+        Ok(vec!["copy".to_string()])
+    );
+    assert_no_shared_chords(&engine);
+    engine.save_to_db(&store).expect("save");
+    let mut fresh = HotkeyEngine::new();
+    fresh.load_from_db(&store).expect("load");
+    for id in ["new_tab", "copy"] {
+        assert_eq!(fresh.action(id), engine.action(id), "{id}");
+    }
+}
+
 #[test]
 fn save_is_idempotent() {
     let store = store();
@@ -410,6 +462,31 @@ fn two_writers_leave_one_custom_row() {
         "unexpected survivor {:?}",
         survivors[0]
     );
+}
+
+#[test]
+fn a_failed_save_leaves_the_stored_layout_whole() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, raw) = file_store(dir.path());
+    let mut engine = engine();
+    engine.rebind("new_tab", "Ctrl+Alt+T").unwrap();
+    engine.rebind("copy", "Ctrl+Y").unwrap();
+    engine.save_to_db(&store).expect("save");
+    let stored = custom_rows(&store);
+
+    // The save takes `new_tab`'s row out and replaces `copy`'s before it
+    // comes to `paste`, which the database now refuses.
+    engine.reset_to_default("new_tab").unwrap();
+    engine.rebind("copy", "Ctrl+Alt+Y").unwrap();
+    engine.rebind("paste", "Ctrl+Alt+P").unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER no_paste BEFORE INSERT ON hotkeys WHEN NEW.action = 'paste' \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .unwrap();
+
+    engine.save_to_db(&store).expect_err("the save is refused");
+    assert_eq!(custom_rows(&store), stored);
 }
 
 #[test]
@@ -559,12 +636,6 @@ fn precedence_runs_panels_then_terminal_then_global() {
     );
 }
 
-#[test]
-fn every_action_targets_its_window_action() {
-    assert_eq!(action_name("copy"), "win.copy");
-    assert_eq!(action_name("toggle_sftp"), "win.toggle_sftp");
-}
-
 /// The engine must give `toggle_sftp` its documented default accel.
 #[test]
 fn toggle_sftp_gets_its_default_accel() {
@@ -650,6 +721,16 @@ fn an_override_rebuilds_the_winner_and_the_losers() {
             pushed("copy", None),
         ]
     );
+    engine
+        .reset_to_default_with("copy", ConflictPolicy::Override)
+        .unwrap();
+    assert_eq!(
+        recorder.take(),
+        vec![
+            pushed("copy", Some("<Control><Shift>c")),
+            pushed("new_tab", None),
+        ]
+    );
 }
 
 #[test]
@@ -660,6 +741,13 @@ fn a_refused_rebind_rebuilds_nothing() {
     assert!(engine.rebind("nope", "Ctrl+Alt+Z").is_err());
     assert!(engine.reset_to_default("nope").is_err());
     assert!(engine.set_enabled("nope", false).is_err());
+    assert!(recorder.take().is_empty());
+
+    engine
+        .rebind_with("copy", "Ctrl+Shift+T", ConflictPolicy::Override)
+        .unwrap();
+    recorder.take();
+    assert!(engine.reset_to_default("new_tab").is_err());
     assert!(recorder.take().is_empty());
 }
 

@@ -32,6 +32,9 @@ use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use crate::rdp::cert::{CERT_ARG_PREFIX, PROBE_FINGERPRINT, is_valid_fingerprint};
+use crate::store::model::RDP_COLOR_DEPTHS;
+
 /// How long the child must stay alive (with no `ERRCONNECT_*` on stderr)
 /// before [`RdpProcessEvent::Connected`] is emitted.
 pub const CONNECTED_DELAY: Duration = Duration::from_secs(15);
@@ -63,8 +66,8 @@ pub const BINARY_NAMES: [&str; 2] = ["xfreerdp3", "xfreerdp"];
 const ALLOWED_ENV: [&str; 5] = ["DISPLAY", "XAUTHORITY", "PATH", "HOME", "XDG_RUNTIME_DIR"];
 
 /// Everything xfreerdp needs except the password (which only ever goes to
-/// stdin — see the module docs). `cert_arg` is the [`crate::rdp::cert`]
-/// token (`Some("/cert:fingerprint:sha256:<hex>")`), if resolved.
+/// stdin — see the module docs). `pin` is the SHA-256 fingerprint the
+/// server's certificate must have ([`crate::rdp::cert`]), once resolved.
 #[derive(Debug, Clone)]
 pub struct RdpSpec {
     pub host: String,
@@ -79,23 +82,32 @@ pub struct RdpSpec {
     pub fonts: bool,
     pub printer: bool,
     pub compression: bool,
-    pub cert_arg: Option<String>,
+    pub pin: Option<String>,
 }
 
 /// Build the xfreerdp argv for `spec` (see the module docs for the
 /// contract). `parent_xid` is the container's X11 window id when embedding;
 /// `None` opens a top-level window.
 pub fn build_args(spec: &RdpSpec, parent_xid: Option<u32>) -> Vec<String> {
+    // xfreerdp takes an IPv6 address only in brackets.
+    let host = if spec.host.contains(':') && !spec.host.starts_with('[') {
+        format!("[{}]", spec.host)
+    } else {
+        spec.host.clone()
+    };
     let mut args = vec![
-        format!("/v:{}:{}", spec.host, spec.port),
+        format!("/v:{host}:{}", spec.port),
         format!("/u:{}", spec.username),
     ];
     if let Some(domain) = &spec.domain {
         args.push(format!("/d:{domain}"));
     }
-    args.push(format!("/w:{}", spec.width));
-    args.push(format!("/h:{}", spec.height));
-    if let Some(depth) = spec.depth {
+    // Imported sessions can carry a size of 0 and any depth; both count as
+    // unset.
+    let or_default = |side, default| if side == 0 { default } else { side };
+    args.push(format!("/w:{}", or_default(spec.width, 1024)));
+    args.push(format!("/h:{}", or_default(spec.height, 768)));
+    if let Some(depth) = spec.depth.filter(|d| RDP_COLOR_DEPTHS.contains(d)) {
         args.push(format!("/bpp:{depth}"));
     }
     args.push("/from-stdin:force".to_string());
@@ -114,13 +126,16 @@ pub fn build_args(spec: &RdpSpec, parent_xid: Option<u32>) -> Vec<String> {
     if let Some(xid) = parent_xid {
         args.push(format!("/parent-window:{xid}"));
     }
-    // Last gate before spawn: only a fingerprint token is ever passed.
-    // Anything else (notably `/cert:ignore`, which the trust model forbids)
-    // is dropped, never forwarded.
-    if let Some(cert_arg) = &spec.cert_arg
-        && cert_arg.starts_with(crate::rdp::cert::CERT_ARG_PREFIX)
-    {
-        args.push(cert_arg.clone());
+    // The one certificate option ever passed, and only with a fingerprint:
+    // the trust model forbids `/cert:ignore`. A pin that is not one goes out
+    // as the probe's, which no certificate matches.
+    if let Some(pin) = &spec.pin {
+        let fingerprint = if is_valid_fingerprint(pin) {
+            pin
+        } else {
+            PROBE_FINGERPRINT
+        };
+        args.push(format!("{CERT_ARG_PREFIX}{fingerprint}"));
     }
     args
 }
@@ -229,13 +244,22 @@ fn is_executable(path: &std::path::Path) -> bool {
 /// across FreeRDP releases.
 pub fn probe_binary() -> Option<(String, String)> {
     let name = find_binary_in(std::env::var_os("PATH").as_deref())?;
-    let output = std::process::Command::new(&name)
+    let text = version_output(&name).ok()?;
+    parse_version(&text).map(|version| (name, version))
+}
+
+/// What `program --version` prints, on either stream. It runs with the
+/// environment a session gets ([`minimal_env`]): the rest of ours, a
+/// Bitwarden session key say, is none of its business.
+fn version_output(program: &str) -> io::Result<String> {
+    let output = std::process::Command::new(program)
         .arg("--version")
-        .output()
-        .ok()?;
+        .env_clear()
+        .envs(minimal_env())
+        .output()?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
-    parse_version(&text).map(|version| (name, version))
+    Ok(text)
 }
 
 /// Minimal child environment: `ALLOWED_ENV` entries copied from our own
@@ -265,6 +289,15 @@ pub fn exit_event(status: &std::process::ExitStatus) -> RdpProcessEvent {
         code: status.code(),
         signal: status.signal(),
     }
+}
+
+/// A line of stderr as text. Lossy: a stray byte costs neither its line nor
+/// the ones after it.
+fn line_text(mut line: Vec<u8>) -> String {
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    String::from_utf8_lossy(&line).into_owned()
 }
 
 /// The last [`RING_CAPACITY`] stderr lines. Never carries the password —
@@ -442,7 +475,9 @@ impl RdpProcess {
             io::Error::new(io::ErrorKind::BrokenPipe, "xfreerdp stderr not piped")
         })?;
         self.child = Some(child);
-        let mut lines = BufReader::new(stderr).lines();
+        // Raw lines, decoded by `line_text`: `lines()` fails on one that is
+        // not UTF-8.
+        let mut lines = BufReader::new(stderr).split(b'\n');
         let deadline = tokio::time::sleep(self.connected_delay);
         tokio::pin!(deadline);
         let mut timer_done = false;
@@ -452,9 +487,9 @@ impl RdpProcess {
         loop {
             let child = self.child.as_mut().expect("child just stored");
             tokio::select! {
-                line = lines.next_line(), if !stderr_done => {
+                line = lines.next_segment(), if !stderr_done => {
                     match line {
-                        Ok(Some(text)) => self.ring.push(text),
+                        Ok(Some(bytes)) => self.ring.push(line_text(bytes)),
                         // EOF or read error: stop polling stderr, keep
                         // waiting on the timer and the child below.
                         Ok(None) | Err(_) => stderr_done = true,
@@ -469,11 +504,8 @@ impl RdpProcess {
                     // pipe still holds unread lines when wait() returns.
                     // Drain them into the ring (EOF ends it) before
                     // reporting the exit, so error digests are complete.
-                    while let Ok(line) = lines.next_line().await {
-                        match line {
-                            Some(text) => self.ring.push(text),
-                            None => break,
-                        }
+                    while let Ok(Some(bytes)) = lines.next_segment().await {
+                        self.ring.push(line_text(bytes));
                     }
                     let _ = events.send(exit_event(&status)).await;
                     break;

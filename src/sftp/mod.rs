@@ -12,7 +12,8 @@
 //! machine's files (`local`, doc 07 §Local tabs).
 //!
 //! [`ShellCwdProbe`] is not SFTP: it asks the remote where the tab's shell
-//! is, so the sidebar can follow it (doc 07 §Following the shell).
+//! is, so the sidebar can follow it (doc 07 §Following the shell), and
+//! where a login starts (doc 07 §Opening files).
 
 pub mod commands;
 mod listing;
@@ -22,5 +23,5 @@ pub mod task;
 mod transfer;
 
 pub use commands::{DirEntry, Progress, SftpCommand};
-pub use shell_cwd::ShellCwdProbe;
-pub use task::{SftpClient, sftp_task};
+pub use shell_cwd::{ShellCwdProbe, StartDir};
+pub use task::SftpClient;

@@ -1,14 +1,12 @@
-//! Display-free state tests for the VNC tab (doc 08 §VNC): the pure mapping
+//! Display-free tests for the VNC tab (doc 08 §VNC): the pure mapping
 //! functions the GTK handlers call. No GTK widgets are built here.
 
+use gtk4::gdk::ScrollUnit;
 use wayterm::store::model::{SessionConfig, SessionType, VncOptions};
-use wayterm::transport::types::TransportState;
 use wayterm::ui::tabs::vnc::{
-    Placement, apply_button, blit_rows, button_bit, effective_options, placement, state_for,
-    to_framebuffer, wheel_bit,
+    Placement, apply_button, blit_rows, button_bit, effective_options, placement, to_framebuffer,
+    wheel_bit, wheel_notches,
 };
-use wayterm::vnc::VncUiEvent;
-use wayterm::vnc::client::CANCELLED;
 
 #[test]
 fn scaled_placement_fits_and_centers() {
@@ -83,6 +81,32 @@ fn buttons_and_wheel_map_to_rfb_bits() {
 }
 
 #[test]
+fn small_scroll_steps_add_up_to_notches() {
+    let notches = |steps: &[f64], unit| {
+        let mut carry = 0.0;
+        steps
+            .iter()
+            .map(|&delta| {
+                let (whole, rest) = wheel_notches(carry, delta, unit);
+                carry = rest;
+                whole
+            })
+            .collect::<Vec<_>>()
+    };
+    let (wheel, touchpad) = (ScrollUnit::Wheel, ScrollUnit::Surface);
+    assert_eq!(notches(&[0.125; 8], wheel), [0, 0, 0, 0, 0, 0, 0, 1]);
+    // Ten tenths are a notch, though their floating-point sum falls short.
+    assert_eq!(notches(&[0.1; 10], wheel), [0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(notches(&[-0.1; 10], wheel), [0, 0, 0, 0, 0, 0, 0, 0, 0, -1]);
+    assert_eq!(notches(&[1.0, -3.0], wheel), [1, -3], "whole notches");
+    // A touchpad reports pixels, 50 to the notch.
+    assert_eq!(notches(&[12.5; 5], touchpad), [0, 0, 0, 1, 0]);
+    assert_eq!(notches(&[-175.0, -25.0], touchpad), [-3, -1]);
+    // Reversing drops what was left over, so it takes a whole notch back.
+    assert_eq!(notches(&[37.5, -37.5, -12.5], touchpad), [0, 0, -1]);
+}
+
+#[test]
 fn options_default_to_scaled_and_interactive() {
     let mut session = SessionConfig::default();
     assert_eq!(effective_options(&session), (true, false));
@@ -92,26 +116,6 @@ fn options_default_to_scaled_and_interactive() {
         view_only: true,
     });
     assert_eq!(effective_options(&session), (false, true));
-}
-
-#[test]
-fn engine_events_map_to_page_state() {
-    assert_eq!(
-        state_for(&VncUiEvent::Ended(CANCELLED.into())),
-        Some(TransportState::Disconnected)
-    );
-    assert_eq!(
-        state_for(&VncUiEvent::Ended("server closed".into())),
-        Some(TransportState::Error("server closed".into()))
-    );
-    for quiet in [
-        VncUiEvent::Dirtied,
-        VncUiEvent::Resolved(1, 1),
-        VncUiEvent::Bell,
-        VncUiEvent::Clipboard("x".into()),
-    ] {
-        assert_eq!(state_for(&quiet), None, "{quiet:?}");
-    }
 }
 
 #[test]

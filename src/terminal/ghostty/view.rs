@@ -19,21 +19,25 @@ mod text;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, glib, pango};
 
-use super::Shared;
 use super::engine::{ClipboardDestination, Frame};
-use crate::terminal::TerminalEvent;
+use super::{INITIAL_GRID, Shared};
 use crate::terminal::options::GhosttyOptions;
+use crate::terminal::{TerminalEvent, rgba};
 use input::Route;
 use links::{Launcher, Link, launch_uri};
 pub use options::install_options;
 
 /// The font a view starts with, until `set_font`.
 const DEFAULT_FONT: &str = "Monospace 12";
+
+/// Rings the bell; GTK's `error_bell` unless a test stands in.
+type Ring = Rc<dyn Fn(&GhosttyView)>;
 
 mod imp {
     use super::*;
@@ -69,8 +73,9 @@ mod imp {
         pub(super) motion_cell: Cell<Option<(u16, u16)>>,
         /// The images the last frame drew, by ID and pixel generation.
         pub(super) textures: RefCell<HashMap<(u32, u64), gdk::Texture>>,
-        /// A redraw for an animation's next frame is on its way.
-        pub(super) animating: Cell<bool>,
+        /// The redraw on its way for an animation's next frame, and when
+        /// it is due.
+        pub(super) animation: Cell<Option<(glib::SourceId, Instant)>>,
         /// The modifiers of the last pointer motion; `None` while the
         /// pointer is outside the widget.
         pub(super) hover: Cell<Option<gdk::ModifierType>>,
@@ -79,6 +84,7 @@ mod imp {
         /// The link a Ctrl+press landed on, until its release.
         pub(super) pressed_link: RefCell<Option<super::Link>>,
         pub(super) launcher: RefCell<Option<super::Launcher>>,
+        pub(super) ring: RefCell<Option<super::Ring>>,
         /// Whether the view has keyboard focus, from the focus controller.
         pub(super) focused: Cell<bool>,
         /// The blink's off phase; a stopped timer leaves it false.
@@ -117,6 +123,13 @@ mod imp {
             self.obj().fit_grid(width, height);
         }
 
+        fn system_setting_changed(&self, setting: &gtk4::SystemSetting) {
+            self.parent_system_setting_changed(setting);
+            // The desktop's text scale (the DPI) and its font setup size
+            // the cell under an unchanged font.
+            self.obj().remeasure();
+        }
+
         fn realize(&self) {
             self.parent_realize();
             self.obj().im_realized(true);
@@ -153,6 +166,8 @@ impl GhosttyView {
         imp.requested.set(shared.engine.size());
         imp.opacity.set(1.0);
         imp.launcher.replace(Some(Rc::new(launch_uri)));
+        imp.ring
+            .replace(Some(Rc::new(|view: &Self| view.error_bell())));
         imp.shared.replace(Some(shared));
         view.set_focusable(true);
         view.set_hexpand(true);
@@ -162,7 +177,31 @@ impl GhosttyView {
         view.install_input();
         view.install_im(gtk4::IMMulticontext::new().upcast());
         view.install_clipboard();
+        view.install_bell();
         view
+    }
+
+    /// Ring for the program's BEL while the Audible bell option is on,
+    /// holding the view weakly as [`Self::install_clipboard`] does.
+    fn install_bell(&self) {
+        let view = self.downgrade();
+        let watch = move || {
+            let Some(view) = view.upgrade() else {
+                return;
+            };
+            // Copied out, so no borrow of options is held while it rings.
+            let audible_bell = view.imp().options.borrow().audible_bell;
+            if !audible_bell {
+                return;
+            }
+            let ring = view.imp().ring.borrow().clone();
+            if let Some(ring) = ring {
+                ring(&view);
+            }
+        };
+        if let Some(shared) = self.shared() {
+            shared.watchers.bell.borrow_mut().push(Rc::new(watch));
+        }
     }
 
     /// Apply what programs write to the clipboards. The watcher holds the
@@ -212,6 +251,11 @@ impl GhosttyView {
 
     pub(super) fn set_font(&self, font: &pango::FontDescription) {
         self.imp().font.replace(Some(font.clone()));
+        self.remeasure();
+    }
+
+    /// Measure the cell afresh and fit the grid to it.
+    fn remeasure(&self) {
         self.imp().metrics.set(None);
         self.queue_resize();
         self.queue_draw();
@@ -222,12 +266,20 @@ impl GhosttyView {
         self.queue_draw();
     }
 
+    /// `(rows, cols)` of the grid: once allocated, what fits the view.
+    pub fn grid(&self) -> (u32, u32) {
+        let size = self.shared().map(|shared| shared.engine.size());
+        let (cols, rows) = size.unwrap_or(INITIAL_GRID);
+        (rows.into(), cols.into())
+    }
+
     /// `set_size`: resize the grid now and make it the natural size.
     pub(super) fn request_grid(&self, rows: u16, cols: u16) {
         self.imp().requested.set((cols, rows));
         if let Some(shared) = self.shared() {
             let (cell_w, cell_h) = self.cell_size();
-            shared.engine.resize(cols, rows, px(cell_w), px(cell_h));
+            let effects = shared.engine.resize(cols, rows, px(cell_w), px(cell_h));
+            shared.emit(effects.unwrap_or_default());
         }
         self.queue_resize();
         self.queue_draw();
@@ -294,15 +346,20 @@ impl GhosttyView {
             |pixels: i32, cell: i32| u16::try_from((pixels / cell).max(1)).unwrap_or(u16::MAX);
         let grid = (fit(width, cell_w), fit(height, cell_h));
         let cell_changed = self.imp().fitted_cell.replace((cell_w, cell_h)) != (cell_w, cell_h);
-        if cell_changed || shared.engine.size() != grid {
-            shared.engine.resize(grid.0, grid.1, px(cell_w), px(cell_h));
-        }
+        let effects = if cell_changed || shared.engine.size() != grid {
+            shared.engine.resize(grid.0, grid.1, px(cell_w), px(cell_h))
+        } else {
+            None
+        };
         if self.imp().reported.replace(Some(grid)) != Some(grid) {
             shared.events.send(TerminalEvent::SizeChange {
                 rows: grid.1.into(),
                 cols: grid.0.into(),
             });
         }
+        // After `SizeChange`, so the PTY has the size before the program
+        // reads its report.
+        shared.emit(effects.unwrap_or_default());
     }
 
     /// The viewport cell under a point, clamped to the grid.
@@ -329,15 +386,6 @@ struct Metrics {
     underline: (f32, f32),
     font_underline: (f32, f32),
     strike: (f32, f32),
-}
-
-fn rgba([r, g, b]: [u8; 3], alpha: f32) -> gdk::RGBA {
-    gdk::RGBA::new(
-        f32::from(r) / 255.0,
-        f32::from(g) / 255.0,
-        f32::from(b) / 255.0,
-        alpha,
-    )
 }
 
 fn pixels(pango_units: i32) -> f32 {

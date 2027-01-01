@@ -10,7 +10,7 @@ use std::sync::Arc;
 use gtk4::gio;
 use gtk4::prelude::*;
 
-use crate::hotkeys::engine::{ContextHost, focus_owns_keys};
+use crate::hotkeys::dispatch::{ContextHost, focus_owns_keys};
 use crate::hotkeys::{ActionContext, HotkeyEngine};
 use crate::store::SessionStore;
 use crate::transport::connection::SshConnection;
@@ -32,6 +32,7 @@ use crate::ui::{appearance, settings};
 /// Window data keys.
 pub(crate) const SUPERVISOR_KEY: &str = "wayterm-connection-supervisor";
 const STATUS_ROUTER_KEY: &str = "wayterm-status-router";
+const TAB_PERSISTENCE_KEY: &str = "wayterm-tab-persistence";
 
 const TOGGLE_SFTP_ACTION: &str = "toggle_sftp";
 /// The `sftp` context's actions and the toolbar button each presses.
@@ -56,14 +57,8 @@ struct StatusRouter {
 }
 
 impl StatusRouter {
-    fn current(&self) -> Option<gtk4::Widget> {
-        self.notebook
-            .current_page()
-            .and_then(|num| self.notebook.nth_page(Some(num)))
-    }
-
     fn push(&mut self, page: &gtk4::Widget, status: PageStatus) {
-        if self.current().as_ref() == Some(page) {
+        if current_page(&self.notebook).as_ref() == Some(page) {
             self.show(page, status);
         }
     }
@@ -111,7 +106,7 @@ impl StatusRouter {
             .last
             .clone()
             .map(|(page, _)| page)
-            .or_else(|| self.current())
+            .or_else(|| current_page(&self.notebook))
         else {
             return;
         };
@@ -303,13 +298,16 @@ impl MainWindow {
             );
         }
 
-        // Settings on one of its pages; an import there refreshes the tree.
+        // Settings in the window already open if there is one (on `page`, or
+        // keeping its page when `None`); an import there refreshes the tree.
         let show_settings = {
             let (store, parent) = (store.clone(), window.clone());
             let tree = session_tree.clone();
             let on_import: Rc<dyn Fn()> = Rc::new(move || tree.refresh());
-            move |page: &str| {
+            let open = gtk4::glib::WeakRef::new();
+            move |page: Option<&str>| {
                 settings::show_settings(
+                    &open,
                     hotkeys.clone(),
                     store.clone(),
                     on_import.clone(),
@@ -321,30 +319,43 @@ impl MainWindow {
         let show_settings = Rc::new(show_settings);
         let open_settings = gio::SimpleAction::new("settings", None);
         let for_action = show_settings.clone();
-        open_settings.connect_activate(move |_, _| for_action(settings::GENERAL_PAGE));
+        open_settings.connect_activate(move |_, _| for_action(None));
         window.add_action(&open_settings);
 
         // Restore before watching, so the restored tabs are not re-saved as
-        // a burst of user actions. The close handler keeps the watcher alive
-        // and writes the final state.
+        // a burst of user actions. The window keeps the watcher alive, and
+        // writes the final state as it closes. Quit, from the tray or a
+        // relaunch, closes no window: the shutdown writes it then.
         let tabs = TabPersistence::new(notebook.clone(), home.upcast(), store.clone());
         tabs.restore();
         tabs.install();
+        set_data(&window, TAB_PERSISTENCE_KEY, tabs.clone());
         window.connect_close_request(move |_| {
             tabs.flush();
             gtk4::glib::Propagation::Proceed
         });
+        app.connect_shutdown(flush_tabs);
 
         window.present();
         // After presenting, so the offer opens over a visible window.
         if settings::backup::take_first_run_offer(&store) {
-            show_settings(settings::BACKUP_PAGE);
+            show_settings(Some(settings::BACKUP_PAGE));
         }
         Self { window }
     }
 
     pub fn window(&self) -> &gtk4::ApplicationWindow {
         &self.window
+    }
+}
+
+/// Save the open tabs of each window `app` still has, at once. A window that
+/// was closed is no longer one of them; it saved its tabs as it closed.
+fn flush_tabs(app: &gtk4::Application) {
+    for window in app.windows() {
+        if let Some(tabs) = data::<Rc<TabPersistence>>(&window, TAB_PERSISTENCE_KEY) {
+            tabs.flush();
+        }
     }
 }
 
@@ -374,30 +385,47 @@ fn auto_hide_home(notebook: &gtk4::Notebook, home: &gtk4::Label) {
 }
 
 /// `win.tunnels`: the current session tab's Tunnels dialog, live when the
-/// tab's forward engine is armed, offline otherwise (no tab: no-op). OK
-/// saves the rules to the session row.
+/// tab's forward engine is armed, offline otherwise. It is on only while the
+/// current tab is an SSH session from the store, the one kind whose rules
+/// ever start. OK saves the rules to the session row.
 fn install_tunnels_action(
     window: &gtk4::ApplicationWindow,
     notebook: &gtk4::Notebook,
     store: &Rc<SessionStore>,
 ) {
+    // The stored session a tab shows, if its forward rules can start.
+    let forwarding = {
+        let store = store.clone();
+        move |id: Option<i64>| {
+            let config = store.get_session(id?).ok()?;
+            (config.session_type == crate::store::model::SessionType::SSH).then_some(config)
+        }
+    };
     let action = gio::SimpleAction::new(tunnels::TUNNELS_ACTION, None);
+    action.set_enabled(forwarding(tabs::current_session_id(notebook)).is_some());
+    notebook.connect_switch_page({
+        let (action, forwarding) = (action.clone(), forwarding.clone());
+        // The notebook still reads as on the old page here.
+        move |_, page, _| action.set_enabled(forwarding(tabs::session_id_of(page)).is_some())
+    });
     let (notebook, store, parent) = (notebook.clone(), store.clone(), window.clone());
-    action.connect_activate(move |_, _| {
-        let Some(id) = crate::ui::tabs::current_session_id(&notebook) else {
-            return;
-        };
-        let Ok(mut config) = store.get_session(id) else {
+    action.connect_activate(move |action, _| {
+        let Some(config) = forwarding(tabs::current_session_id(&notebook)) else {
+            // The row has gone, or changed type, since the tab was shown.
+            action.set_enabled(false);
             return;
         };
         let source = SessionTab::current_forward_source(&notebook);
         let dialog = tunnels::TunnelsDialog::new(parent.upcast_ref(), &config, source);
-        if let Some(rules) = dialog.run() {
-            config.forward_rules = if rules.is_empty() { None } else { Some(rules) };
-            if let Err(err) = store.update_session(&config) {
+        let store = store.clone();
+        dialog.run(move |rules| {
+            let mut config = config.clone();
+            config.forward_rules = (!rules.is_empty()).then_some(rules);
+            store.update_session(&config).map_err(|err| {
                 tracing::warn!(error = %err, "failed to save tunnel rules");
-            }
-        }
+                err.to_string()
+            })
+        });
     });
     window.add_action(&action);
 }
@@ -433,9 +461,9 @@ fn install_view_actions(
         Box::new(move || {
             if for_toggle.toggle_sessions() {
                 for_focus.focus();
-            } else if let Some(terminal) = SessionTab::active_terminal(&notebook_for_toggle) {
+            } else {
                 // The hidden panel took focus with it.
-                terminal.widget().grab_focus();
+                SessionTab::focus_current(&notebook_for_toggle);
             }
         }),
     );
@@ -612,6 +640,50 @@ pub(super) mod gtk_tests {
         window.destroy();
     }
 
+    /// A tab opened just before the application ends is in the saved list,
+    /// however it ends: the tray's Quit, which closes no window, or closing
+    /// the window, after which the shutdown leaves the list alone.
+    pub(in crate::ui) fn the_tabs_are_saved_however_the_app_ends() {
+        use crate::store::model::{SessionConfig, SessionType};
+        use crate::ui::tray::{TrayAction, handle_app_action};
+        let quit: fn(&gtk4::Application) = |app| handle_app_action(app, TrayAction::Quit);
+        let close: fn(&gtk4::Application) = |app| app.active_window().expect("window").close();
+        for (name, end) in [("quit-test", quit), ("close-test", close)] {
+            let app = gtk4::Application::new(
+                Some(&format!("com.alex-eckstein.wayterm.{name}")),
+                gio::ApplicationFlags::NON_UNIQUE,
+            );
+            let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+            store
+                .set_setting(settings::backup::IMPORT_OFFERED_KEY, "1")
+                .unwrap();
+            let for_activate = store.clone();
+            app.connect_activate(move |app| {
+                let hotkeys = Rc::new(RefCell::new(HotkeyEngine::new()));
+                let main = MainWindow::new(app, for_activate.clone(), hotkeys);
+                let notebook =
+                    find::<gtk4::Notebook>(main.window().upcast_ref()).expect("notebook");
+                // No host, so nothing is dialled.
+                let session = SessionConfig {
+                    name: "box".into(),
+                    session_type: SessionType::VNC,
+                    ..Default::default()
+                };
+                SessionTab::open(&notebook, &session, &for_activate);
+                // At once, well inside the save's quiet time.
+                let app = app.clone();
+                glib::idle_add_local_once(move || end(&app));
+            });
+            app.run_with_args::<&str>(&[]);
+            let saved = store.load_open_tabs().expect("saved tabs");
+            let labels: Vec<_> = saved.iter().map(|tab| tab.label.as_str()).collect();
+            assert_eq!(labels, ["box"], "{name}");
+            for window in app.windows() {
+                window.destroy();
+            }
+        }
+    }
+
     /// Every action in doc 11's table has a window action behind it and a
     /// shortcut in the window's dispatcher; the tab actions move between
     /// tabs; terminal shortcuts keep firing with focus off the terminal;
@@ -657,7 +729,7 @@ pub(super) mod gtk_tests {
         let dispatcher = (0..window.observe_controllers().n_items())
             .filter_map(|i| window.observe_controllers().item(i))
             .filter_map(|c| c.downcast::<gtk4::ShortcutController>().ok())
-            .find(|c| c.name().as_deref() == Some(crate::hotkeys::engine::DISPATCHER_NAME))
+            .find(|c| c.name().as_deref() == Some(crate::hotkeys::dispatch::DISPATCHER_NAME))
             .expect("the dispatcher");
         assert_eq!(dispatcher.n_items() as usize, DEFAULT_ACTIONS.len());
         let shortcut_for = |accel: &str| {

@@ -8,11 +8,10 @@ use vte4::Terminal as VteTerminal;
 use vte4::prelude::*;
 
 use super::backend::{
-    TRANSLUCENT_CLASS, TerminalBackend, TerminalEvent, TerminalFeatures, clamp_opacity,
-    mark_translucent,
+    EventSender, TRANSLUCENT_CLASS, TerminalBackend, TerminalEvent, TerminalFeatures,
+    clamp_opacity, mark_translucent, rgba,
 };
 use super::color_scheme::{self, Rgb};
-use crate::backpressure::IdleSender;
 pub use options::install_options;
 
 /// VTE requires this on search regexes; vte4 does not export it.
@@ -51,19 +50,19 @@ impl VteBackend {
 
         let input = sender.clone();
         let commit = sender.clone();
-        terminal.connect_commit(move |_, data, _| {
-            commit.send(TerminalEvent::DataOut(data.as_bytes().to_vec()));
-        });
-
-        // `resize-window` reports child-initiated resizes as (cols, rows).
-        let resize = sender.clone();
-        terminal.connect_resize_window(move |_, cols, rows| {
-            resize.send(TerminalEvent::SizeChange { rows, cols });
+        terminal.connect_commit(move |_, data, size| {
+            // The binding reads the text as a C string, which stops at the
+            // NUL a key such as Ctrl+Space types. `size` counts it.
+            let mut bytes = data.as_bytes().to_vec();
+            bytes.resize(size as usize, 0);
+            // Replies to the remote's queries come this way too.
+            commit.send_capped(TerminalEvent::DataOut(bytes), MAX_WAITING_EVENTS);
         });
 
         // Widget allocation changes (pane drags, window resizes) only show up
         // as new row/column counts on `contents-changed`, which also fires on
-        // every byte of output — so only a changed grid is sent.
+        // every byte of output — so only a changed grid is sent. A program's
+        // `resize-window` request is not connected: nothing resizes for it.
         let last = Cell::new(grid_from_counts(
             terminal.row_count(),
             terminal.column_count(),
@@ -78,6 +77,8 @@ impl VteBackend {
             }
         });
 
+        // Off by default. A library built without SIXEL stays off.
+        terminal.set_enable_sixel(true);
         clear_css_background_when_translucent();
         options::follow_options(&terminal);
         Self {
@@ -92,7 +93,7 @@ impl VteBackend {
     /// color: cells a program colors stay opaque.
     fn apply_background(&self) {
         let mut background = match self.background.get() {
-            Some(rgb) => rgba(rgb),
+            Some(rgb) => rgba(rgb.bytes(), 1.0),
             None => self.terminal.color_background_for_draw(),
         };
         background.set_alpha(self.opacity.get() as f32);
@@ -125,21 +126,17 @@ fn clear_css_background_when_translucent() {
     INSTALLED.set(true);
 }
 
-/// How every GTK backend sends its events: never blocking the main
-/// thread, never dropping one while the pump lives (doc 02 §Backpressure).
-pub(super) type EventSender = IdleSender<TerminalEvent>;
+/// How many events may wait for the pump before more of what remote output
+/// raises is dropped ([`EventSender::send_capped`]). A reply can be 13 KB (a
+/// query that names many colors), so this is tens of megabytes at worst.
+pub(super) const MAX_WAITING_EVENTS: usize = 4_096;
 
 /// VTE reports signed cell counts; never emit a zero or negative grid.
-fn grid_from_counts(rows: i64, cols: i64) -> (u32, u32) {
+pub(super) fn grid_from_counts(rows: i64, cols: i64) -> (u32, u32) {
     (
         rows.clamp(1, u32::MAX.into()) as u32,
         cols.clamp(1, u32::MAX.into()) as u32,
     )
-}
-
-fn rgba(Rgb(r, g, b): Rgb) -> gdk::RGBA {
-    let channel = |c: u8| f32::from(c) / 255.0;
-    gdk::RGBA::new(channel(r), channel(g), channel(b), 1.0)
 }
 
 impl TerminalBackend for VteBackend {
@@ -155,6 +152,7 @@ impl TerminalBackend for VteBackend {
     /// `commit` listeners included. The `commit` binding reads its text
     /// as a NUL-terminated UTF-8 string, so anything else (`<0xFF>`,
     /// `<Ctrl-@>`) joins the same queue directly instead — still in order.
+    /// A typed NUL has only that signal, whose byte count restores it.
     fn send_input(&self, data: &[u8]) {
         if std::str::from_utf8(data).is_ok() && !data.contains(&0) {
             self.terminal.feed_child(data);
@@ -168,20 +166,13 @@ impl TerminalBackend for VteBackend {
     }
 
     fn features(&self) -> TerminalFeatures {
-        // SAFETY: plain getters for the loaded library's version.
-        let (major, minor) = unsafe {
-            (
-                vte4::ffi::vte_get_major_version(),
-                vte4::ffi::vte_get_minor_version(),
-            )
-        };
         TerminalFeatures {
             search: true,
             color_schemes: true,
             scrollback_search: true,
             url_detection: true,
-            // SIXEL landed in VTE 0.62 — a runtime check, never a hardcode.
-            sixel_graphics: (major, minor) >= (0, 62),
+            // What the widget says: only the library knows its build.
+            sixel_graphics: self.terminal.enables_sixel(),
             kitty_graphics: false,
             custom_fonts: true,
             reflow: true,
@@ -197,16 +188,17 @@ impl TerminalBackend for VteBackend {
             return;
         };
         let scheme = scheme.with_colors(options::default_colors());
-        let palette = scheme.palette.map(rgba);
+        let opaque = |color: Rgb| rgba(color.bytes(), 1.0);
+        let palette = scheme.palette.map(opaque);
         let palette: Vec<&gdk::RGBA> = palette.iter().collect();
         self.terminal.set_colors(
-            Some(&rgba(scheme.foreground)),
-            Some(&rgba(scheme.background)),
+            Some(&opaque(scheme.foreground)),
+            Some(&opaque(scheme.background)),
             &palette,
         );
-        self.terminal.set_color_cursor(Some(&rgba(scheme.cursor)));
+        self.terminal.set_color_cursor(Some(&opaque(scheme.cursor)));
         self.terminal
-            .set_color_cursor_foreground(Some(&rgba(scheme.cursor_foreground)));
+            .set_color_cursor_foreground(Some(&opaque(scheme.cursor_foreground)));
         // Bold follows the palette (VTE's default), as the selection does
         // unless its options set one.
         self.terminal.set_color_bold(None);
@@ -343,5 +335,43 @@ mod tests {
         assert_eq!(grid_from_counts(0, 0), (1, 1));
         assert_eq!(grid_from_counts(-5, -5), (1, 1));
         assert_eq!(grid_from_counts(i64::MAX, 80), (u32::MAX, 80));
+    }
+}
+
+/// Widget checks; run from `ui::gtk_tests`.
+#[cfg(test)]
+pub mod gtk_tests {
+    use super::*;
+
+    /// VTE's replies to a remote that asks and reads no answer stop
+    /// piling up too.
+    pub fn a_flood_of_queries_does_not_pile_up_replies() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let backend = VteBackend::new(tx);
+        backend.write(&b"\x1b[c".repeat(100_000));
+        backend.write(b"done");
+        let context = gtk4::glib::MainContext::default();
+        let start = std::time::Instant::now();
+        while !backend
+            .scrollback_text()
+            .is_some_and(|t| t.contains("done"))
+        {
+            assert!(start.elapsed().as_secs() < 60, "VTE never caught up");
+            context.iteration(true);
+        }
+
+        // Each event taken lets the drain fill the channel again.
+        let replies = std::iter::from_fn(|| {
+            for _ in 0..1000 {
+                if !context.iteration(false) {
+                    break;
+                }
+            }
+            rx.try_recv().ok()
+        })
+        .filter(|event| matches!(event, TerminalEvent::DataOut(_)))
+        .count();
+        // One in the channel, and the cap behind it.
+        assert_eq!(replies, MAX_WAITING_EVENTS + 1);
     }
 }

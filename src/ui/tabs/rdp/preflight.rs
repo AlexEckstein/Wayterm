@@ -4,20 +4,20 @@
 //! (unit-tested here and in `tests/rdp_tab_flow.rs`); the two
 //! `*_cert_decision` functions show modals on the GTK main thread.
 
+use std::path::Path;
 use std::sync::OnceLock;
 
 use gtk4::prelude::*;
 
 use super::DEFAULT_PORT;
-use crate::app::default_db_path;
 use crate::rdp::{MIN_FREERDP_MAJOR, RdpSpec, is_supported_version, probe_binary};
 use crate::store::SessionStore;
 use crate::store::model::SessionConfig;
 use crate::ui::dialogs::auth::top_level_parent;
 use crate::ui::widgets::{Modal, button_row, focus_unselected, set_margins, wrapped_label};
 
-/// `RdpSpec` for the session row with `cert_arg` attached (the resolved
-/// `/cert:fingerprint:…` token, if any).
+/// `RdpSpec` for the session row, with no certificate pin yet: the dial sets
+/// it once trust is settled.
 ///
 /// Username and host are trimmed; an empty username maps to `""` — the
 /// caller (`start`) rejects it with an error view first, like the SSH
@@ -26,7 +26,7 @@ use crate::ui::widgets::{Modal, button_row, focus_unselected, set_margins, wrapp
 /// defaults when absent: audio off, clipboard/fonts/printer
 /// on, compression on (the row bool carries compression when options are
 /// present; dialog-created RDP rows default it on).
-pub fn spec_from_session(session: &SessionConfig, cert_arg: Option<String>) -> RdpSpec {
+pub fn spec_from_session(session: &SessionConfig) -> RdpSpec {
     let (audio, clipboard, fonts, printer) = match &session.rdp_options {
         Some(options) => (
             options.audio,
@@ -50,7 +50,7 @@ pub fn spec_from_session(session: &SessionConfig, cert_arg: Option<String>) -> R
         fonts,
         printer,
         compression: session.rdp_options.is_none() || session.rdp_compression,
-        cert_arg,
+        pin: None,
     }
 }
 
@@ -174,16 +174,21 @@ fn fill_cert_modal<T: 'static>(
     focus_unselected(&body);
 }
 
-/// The stored fingerprint for `(host, port)`, via a throwaway store handle
-/// (see the module docs). Errors surface so the caller can decide; the dial
-/// fails closed on them, since an unreadable store is not first contact.
-pub fn rdp_trust_lookup(host: &str, port: u16) -> rusqlite::Result<Option<String>> {
-    SessionStore::open(&default_db_path())?.rdp_trust(host, port)
+/// The stored fingerprint for `(host, port)` in the session database `db`,
+/// via a throwaway store handle. Errors surface so the caller can decide; the
+/// dial fails closed on them, since an unreadable store is not first contact.
+pub fn rdp_trust_lookup(db: &Path, host: &str, port: u16) -> rusqlite::Result<Option<String>> {
+    SessionStore::open(db)?.rdp_trust(host, port)
 }
 
-/// Record the accepted fingerprint for `(host, port)`.
-pub fn rdp_trust_record(host: &str, port: u16, fingerprint: &str) -> rusqlite::Result<()> {
-    SessionStore::open(&default_db_path())?.rdp_trust_record(host, port, fingerprint)
+/// Record the accepted fingerprint for `(host, port)` in `db`.
+pub fn rdp_trust_record(
+    db: &Path,
+    host: &str,
+    port: u16,
+    fingerprint: &str,
+) -> rusqlite::Result<()> {
+    SessionStore::open(db)?.rdp_trust_record(host, port, fingerprint)
 }
 
 /// The probed `(binary, version)`, once per process. Blocking (one

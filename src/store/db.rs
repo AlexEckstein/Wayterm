@@ -15,10 +15,16 @@ use serde::Serialize;
 
 use crate::macros::model::{Macro, steps_from_json, steps_to_json};
 use crate::store::model::{Folder, HostKeyPolicy, SessionConfig, SessionHostKey};
-use crate::ui::tabs::state::{OPEN_TABS_SETTING_KEY, TabState, tabs_from_json, tabs_to_json};
+use crate::store::open_tabs::{OPEN_TABS_SETTING_KEY, TabState, tabs_from_json, tabs_to_json};
 
 /// The settings row holding the global host-key policy (doc 09).
 pub const HOST_KEY_POLICY_SETTING: &str = "host_key_policy";
+
+/// The folders and the sessions directly in folder `?1`, in listing order.
+const FOLDERS_IN: &str = "SELECT id, name, parent_id, sort_order, icon FROM folders \
+     WHERE parent_id IS ?1 ORDER BY sort_order ASC, name ASC";
+const SESSIONS_IN: &str =
+    "SELECT * FROM sessions WHERE folder_id IS ?1 ORDER BY sort_order ASC, name ASC";
 
 /// A SQLite-backed store of session folders and saved sessions. Not
 /// `Send`: the UI shares one through an `Rc` on the main thread.
@@ -64,6 +70,19 @@ impl SessionStore {
         Ok(Self { conn })
     }
 
+    /// Run `write` in one transaction: what it wrote is committed when it
+    /// returns `Ok`, and none of it otherwise. `write` must not start a
+    /// transaction of its own.
+    pub fn atomically<T>(
+        &self,
+        write: impl FnOnce() -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let value = write()?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     pub fn insert_folder(&self, name: &str, parent_id: Option<i64>) -> rusqlite::Result<i64> {
         self.conn.execute(
             "INSERT INTO folders (name, parent_id) VALUES (?1, ?2)",
@@ -75,11 +94,26 @@ impl SessionStore {
     /// Direct children of `parent_id` (`None` = root), by `sort_order` then
     /// name.
     pub fn list_folders(&self, parent_id: Option<i64>) -> rusqlite::Result<Vec<Folder>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, parent_id, sort_order, icon FROM folders \
-             WHERE parent_id IS ?1 ORDER BY sort_order ASC, name ASC",
-        )?;
+        let mut stmt = self.conn.prepare(FOLDERS_IN)?;
         let rows = stmt.query_map([parent_id], row_to_folder)?;
+        rows.collect()
+    }
+
+    /// [`Self::list_folders`] for a caller that shows what it can: a folder
+    /// that cannot be read is logged with its id and left out, and the error
+    /// of the first such one comes back beside the others.
+    pub fn list_readable_folders(
+        &self,
+        parent_id: Option<i64>,
+    ) -> rusqlite::Result<(Vec<Folder>, Option<rusqlite::Error>)> {
+        self.readable_rows(FOLDERS_IN, parent_id, "folder", row_to_folder)
+    }
+
+    /// The id of every folder directly in `parent_id`, in listing order,
+    /// whether or not the rest of its row can be read.
+    pub fn list_folder_ids(&self, parent_id: Option<i64>) -> rusqlite::Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(FOLDERS_IN)?;
+        let rows = stmt.query_map([parent_id], |row| row.get("id"))?;
         rows.collect()
     }
 
@@ -149,16 +183,69 @@ impl SessionStore {
     /// Sessions directly in `folder_id` (`None` = root), by `sort_order`
     /// then name.
     pub fn list_sessions(&self, folder_id: Option<i64>) -> rusqlite::Result<Vec<SessionConfig>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT * FROM sessions WHERE folder_id IS ?1 ORDER BY sort_order ASC, name ASC",
-        )?;
+        let mut stmt = self.conn.prepare(SESSIONS_IN)?;
         let rows = stmt.query_map([folder_id], row_to_session)?;
         rows.collect()
     }
 
-    /// Persist `config` over the row with its id. `host_keys` is left
-    /// alone ([`Self::add_session_host_keys`]): editors that rebuild a row
-    /// from their widgets never wipe the keys a session trusts.
+    /// [`Self::list_sessions`] as [`Self::list_readable_folders`] lists
+    /// folders.
+    pub fn list_readable_sessions(
+        &self,
+        folder_id: Option<i64>,
+    ) -> rusqlite::Result<(Vec<SessionConfig>, Option<rusqlite::Error>)> {
+        self.readable_rows(SESSIONS_IN, folder_id, "session", row_to_session)
+    }
+
+    /// The rows `sql` finds in folder `parent` that `read` can decode, and
+    /// the error of the first it cannot.
+    fn readable_rows<T>(
+        &self,
+        sql: &str,
+        parent: Option<i64>,
+        what: &str,
+        read: fn(&rusqlite::Row) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<(Vec<T>, Option<rusqlite::Error>)> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query([parent])?;
+        let (mut readable, mut first_error) = (Vec::new(), None);
+        while let Some(row) = rows.next()? {
+            match read(row) {
+                Ok(value) => readable.push(value),
+                Err(err) => {
+                    let id: i64 = row.get("id")?;
+                    tracing::warn!(id, error = %err, "failed to read a {what}");
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        Ok((readable, first_error))
+    }
+
+    /// The name of every session, in whatever folder, also of one whose row
+    /// cannot be read in full. A name that is not text is logged with the
+    /// row's id and left out.
+    pub fn list_session_names(&self) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT id, name FROM sessions")?;
+        let mut rows = stmt.query([])?;
+        let mut names = Vec::new();
+        while let Some(row) = rows.next()? {
+            match row.get("name") {
+                Ok(name) => names.push(name),
+                Err(err) => {
+                    let id: i64 = row.get("id")?;
+                    tracing::warn!(id, error = %err, "failed to read a session name");
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    /// Persist `config` over the row with its id; if no row has it, as after
+    /// a delete, nothing is written and the error is `QueryReturnedNoRows`.
+    /// `host_keys` is left alone ([`Self::add_session_host_keys`]): editors
+    /// that rebuild a row from their widgets never wipe the keys a session
+    /// trusts.
     pub fn update_session(&self, config: &SessionConfig) -> rusqlite::Result<()> {
         let sql = format!(
             "UPDATE sessions SET ({SESSION_COLUMNS}) = ({}), updated_at = datetime('now') \
@@ -167,8 +254,10 @@ impl SessionStore {
         );
         let mut values = session_values(config)?.to_vec();
         values.push(config.id.into());
-        self.conn.execute(&sql, params_from_iter(values))?;
-        Ok(())
+        match self.conn.execute(&sql, params_from_iter(values))? {
+            0 => Err(rusqlite::Error::QueryReturnedNoRows),
+            _ => Ok(()),
+        }
     }
 
     /// Add `keys` to the host keys session `id` trusts (doc 04 §Host key
@@ -265,17 +354,24 @@ impl SessionStore {
         context: &str,
         enabled: bool,
     ) -> rusqlite::Result<()> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM hotkeys WHERE action = ?1 AND is_default = 0",
-            [action],
-        )?;
-        tx.execute(
+        self.atomically(|| self.replace_custom_hotkey(action, key_sequence, context, enabled))
+    }
+
+    /// [`Self::save_custom_hotkey`] for a caller that holds the transaction.
+    pub(crate) fn replace_custom_hotkey(
+        &self,
+        action: &str,
+        key_sequence: &str,
+        context: &str,
+        enabled: bool,
+    ) -> rusqlite::Result<()> {
+        self.delete_custom_hotkey(action)?;
+        self.conn.execute(
             "INSERT INTO hotkeys (action, key_sequence, context, enabled, is_default) \
              VALUES (?1, ?2, ?3, ?4, 0)",
             params![action, key_sequence, context, enabled],
         )?;
-        tx.commit()
+        Ok(())
     }
 
     /// Drop an action's customized row (it is back at its default);
@@ -353,8 +449,8 @@ impl SessionStore {
     }
 
     /// The stored RDP server-certificate fingerprint for `(host, port)`
-    /// (`rdp_trust` table); `Ok(None)` when never seen. Backs the TOFU
-    /// resolver in `rdp::cert`.
+    /// (`rdp_trust` table); `Ok(None)` when never seen. The dial in
+    /// `ui::tabs::rdp` asks, and pins the session to the answer.
     pub fn rdp_trust(&self, host: &str, port: u16) -> rusqlite::Result<Option<String>> {
         self.conn
             .query_row(
@@ -579,7 +675,7 @@ CREATE TABLE IF NOT EXISTS sessions (
                                               -- THROUGH the referenced session (doc 04).
                                               -- v1: max depth 1, enforced in UI + connect logic.
     forward_rules   TEXT,                     -- JSON array, doc 04 §Port forwarding:
-                                              -- [{type:"local", bind:"127.0.0.1:8080",
+                                              -- [{kind:"local", bind_addr:"127.0.0.1", bind_port:8080,
                                               --   remote_host:"web1.lan", remote_port:80, enabled:true}]
     host_keys       TEXT,                     -- JSON array, doc 04 §Host key verification:
                                               -- [{key_type:"ssh-ed25519", key:"<base64, unpadded>"}]

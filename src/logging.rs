@@ -11,7 +11,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::panic::Location;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, TryLockError};
 use std::thread::ThreadId;
 
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
@@ -27,8 +27,8 @@ pub(crate) const LOG_ENV: &str = "WAYTERM_LOG";
 const DEFAULT_DIRECTIVES: &str = "info";
 
 static INIT: Once = Once::new();
-/// The file writer's worker; dropping it flushes.
-static FILE_GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
+/// The file sink, so `flush()` can stop it; the hook holds its own handle.
+static FILE_SINK: OnceLock<FileLog> = OnceLock::new();
 /// The thread that called init: the GTK main thread.
 static MAIN_THREAD: OnceLock<ThreadId> = OnceLock::new();
 
@@ -59,22 +59,34 @@ where
     if let Some(warning) = warning {
         eprintln!("Wayterm: {warning}");
     }
-    let file = open_file_sink(path);
-    let (writer, guard) = match file {
-        Some((writer, guard)) => (Some(writer), Some(guard)),
-        None => (None, None),
+    let sink = match (path, open_file_sink(path)) {
+        (Some(path), Some((writer, guard))) => Some(FileLog {
+            inner: Arc::new(FileLogInner {
+                path: path.to_path_buf(),
+                state: Mutex::new(FileLogState {
+                    writer: Some(writer),
+                    guard: Some(guard),
+                    ended: false,
+                }),
+            }),
+        }),
+        _ => None,
     };
     // Not `SubscriberInitExt::init`: that also bridges `log` records into
     // tracing, and dependencies' `log` output (russh's wire-level debug
     // lines) must never reach this log.
-    if let Err(err) = tracing::subscriber::set_global_default(subscriber(filter, console, writer)) {
+    if let Err(err) =
+        tracing::subscriber::set_global_default(subscriber(filter, console, sink.clone()))
+    {
         eprintln!("Wayterm: cannot install the logger: {err}");
         return;
     }
-    let has_file = guard.is_some();
-    *FILE_GUARD.lock().unwrap_or_else(|e| e.into_inner()) = guard;
+    let has_file = sink.is_some();
+    if let Some(sink) = &sink {
+        let _ = FILE_SINK.set(sink.clone());
+    }
     let _ = MAIN_THREAD.set(std::thread::current().id());
-    install_panic_hook();
+    install_panic_hook(sink);
     match path {
         Some(path) if has_file => {
             tracing::info!(log_file = %path.display(), "logging initialized")
@@ -99,21 +111,50 @@ fn log_path_from(xdg_state_home: Option<OsString>, home: Option<OsString>) -> Op
     Some(state.join("wayterm/logs/wayterm.log"))
 }
 
-/// The filter for `WAYTERM_LOG`'s value: unset or blank means `info`; an
-/// invalid value also means `info`, with a warning saying why.
+/// The filter for `WAYTERM_LOG`'s value, spaces ignored: unset or blank means
+/// `info`; an invalid value also means `info`, with a warning saying why.
 fn filter_for(directives: Option<&str>) -> (EnvFilter, Option<String>) {
     let default = || EnvFilter::new(DEFAULT_DIRECTIVES);
-    let Some(value) = directives.filter(|value| !value.trim().is_empty()) else {
+    let value = directives.unwrap_or_default();
+    let parts: Vec<String> = value
+        .split(',')
+        .map(unspaced)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
         return (default(), None);
+    }
+    // `EnvFilter` takes a bare word it does not know for a target and enables
+    // it at trace, so a misspelt level would turn everything else off.
+    let unknown = parts.iter().find(|part| {
+        !part.contains(['=', '['])
+            && part.parse::<LevelFilter>().is_err()
+            && !part.starts_with("wayterm")
+    });
+    let parsed = match unknown {
+        Some(word) => Err(format!("{word:?} is neither a level nor a Wayterm target")),
+        None => EnvFilter::builder()
+            .parse(parts.join(","))
+            .map_err(|err| err.to_string()),
     };
-    match EnvFilter::builder().parse(value) {
+    match parsed {
         Ok(filter) => (filter, None),
-        Err(err) => (
+        Err(why) => (
             default(),
             Some(format!(
-                "invalid {LOG_ENV} value {value:?} ({err}); using {DEFAULT_DIRECTIVES:?}"
+                "invalid {LOG_ENV} value {value:?} ({why}); using {DEFAULT_DIRECTIVES:?}"
             )),
         ),
+    }
+}
+
+/// A directive without its spaces. Inside a span filter (`[…]`) they can be
+/// part of a value, so there only the ends are trimmed.
+fn unspaced(directive: &str) -> String {
+    if directive.contains('[') {
+        directive.trim().to_owned()
+    } else {
+        directive.split_whitespace().collect()
     }
 }
 
@@ -169,6 +210,52 @@ where
         .with(own_targets())
         .with(lines(console))
         .with(file.map(lines))
+}
+
+/// The file layer's `MakeWriter`: asks for the current file writer on every
+/// line, so after a main-thread panic's flush-and-reopen later lines go to
+/// the new worker without touching the subscriber.
+#[derive(Clone)]
+struct FileLog {
+    inner: Arc<FileLogInner>,
+}
+
+struct FileLogInner {
+    path: PathBuf,
+    state: Mutex<FileLogState>,
+}
+
+struct FileLogState {
+    writer: Option<NonBlocking>,
+    guard: Option<WorkerGuard>,
+    /// Set by `flush()` when file logging ends for the run.
+    ended: bool,
+}
+
+/// One line's file writer: a clone of the current `NonBlocking` taken with
+/// no lock held while writing, or a sink when file logging has stopped.
+struct FileLogLine(Option<NonBlocking>);
+
+impl io::Write for FileLogLine {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            Some(writer) => writer.write(buf),
+            None => Ok(buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for FileLog {
+    type Writer = FileLogLine;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        FileLogLine(state.writer.clone())
+    }
 }
 
 /// Only events from Wayterm's own targets (`wayterm::…`) are recorded,
@@ -256,7 +343,7 @@ fn panic_record(info: &std::panic::PanicHookInfo<'_>) -> String {
 }
 
 /// Record every panic in the log, then hand it to the previous hook.
-fn install_panic_hook() {
+fn install_panic_hook(sink: Option<FileLog>) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();
@@ -265,20 +352,73 @@ fn install_panic_hook() {
             "{}",
             panic_record(info)
         );
-        // A panic on the GTK main thread ends the process (it unwinds out
-        // of main or aborts at the FFI boundary), and the non-blocking
-        // writer would otherwise race the exit and lose this very line.
+        // A panic on the GTK main thread may end the process (it unwinds
+        // out of main or aborts at the FFI boundary) or be caught by glib
+        // in a main-context future and run on. Flush so this line is on
+        // disk either way, and put a fresh writer on the same file in
+        // place so logging goes on to the file after a caught panic.
         if MAIN_THREAD.get() == Some(&thread.id()) {
-            flush();
+            flush_for_main_panic(sink.as_ref());
         }
         previous(info);
     }));
 }
 
+/// Lock `inner` without waiting on a lock a panicking thread could still
+/// hold: try briefly for another thread's momentary swap, then give up.
+fn try_file_state(inner: &FileLogInner) -> Option<MutexGuard<'_, FileLogState>> {
+    for _ in 0..100 {
+        match inner.state.try_lock() {
+            Ok(state) => return Some(state),
+            Err(TryLockError::WouldBlock) => std::thread::yield_now(),
+            Err(TryLockError::Poisoned(err)) => return Some(err.into_inner()),
+        }
+    }
+    None
+}
+
+/// Flush the file for a main-thread panic and put a new writer on the same
+/// file in place, unless `flush()` has ended file logging. The state lock
+/// is never held while a guard is dropped.
+fn flush_for_main_panic(sink: Option<&FileLog>) {
+    let Some(sink) = sink else { return };
+    let (old_guard, old_writer) = {
+        let mut state = match try_file_state(&sink.inner) {
+            Some(state) if !state.ended => state,
+            _ => return,
+        };
+        (state.guard.take(), state.writer.take())
+    };
+    drop(old_writer);
+    // Dropping the guard waits for its worker to write and flush what it
+    // holds, the panic's line among them, before it stops.
+    drop(old_guard);
+
+    let reopened = open_file_sink(Some(&sink.inner.path));
+    if let Some(mut state) = try_file_state(&sink.inner) {
+        if !state.ended
+            && let Some((writer, guard)) = reopened
+        {
+            state.writer = Some(writer);
+            state.guard = Some(guard);
+            return;
+        }
+        state.ended = true;
+        state.writer = None;
+    }
+    // Otherwise `reopened`, if any, drops here and stops its new worker.
+}
+
 /// Write out what the file writer holds and stop it: file logging ends
 /// here, stderr logging goes on. Calling it again does nothing.
 pub(crate) fn flush() {
-    let guard = FILE_GUARD.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(sink) = FILE_SINK.get() else { return };
+    let (guard, writer) = {
+        let mut state = sink.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.ended = true;
+        (state.guard.take(), state.writer.take())
+    };
+    drop(writer);
     drop(guard);
 }
 

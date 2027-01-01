@@ -2,6 +2,8 @@
 //! the terminal through [`TerminalBackend::send_input`], the path a
 //! keystroke takes. It runs on the GTK main context and holds the
 //! terminal weakly, so a closed tab ends it rather than being kept alive.
+//! A terminal that stays on screen after its connection has ended ends it
+//! too.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,7 +21,8 @@ pub enum PlaybackEnd {
     Finished,
     /// [`Playback::stop`] was called first.
     Stopped,
-    /// The terminal went away first (its tab closed or reconnected).
+    /// The terminal went away first (its tab closed or reconnected), or
+    /// its connection did.
     TerminalGone,
 }
 
@@ -33,19 +36,21 @@ pub struct Playback {
 }
 
 impl Playback {
-    /// Play `steps` into `terminal` on `main_ctx`. `on_done` runs exactly
-    /// once, however playback ends.
+    /// Play `steps` into `terminal` on `main_ctx`. `connected` is asked
+    /// before each step whether the terminal still has its connection.
+    /// `on_done` runs exactly once, however playback ends.
     pub fn start(
         main_ctx: &glib::MainContext,
         steps: Vec<MacroStep>,
         terminal: &Arc<dyn TerminalBackend>,
+        connected: impl Fn() -> bool + 'static,
         on_done: impl FnOnce(PlaybackEnd) + 'static,
     ) -> Self {
         let on_done: OnDone = Rc::new(RefCell::new(Some(Box::new(on_done))));
         let terminal = Arc::downgrade(terminal);
         let done = Rc::clone(&on_done);
         let task = main_ctx.spawn_local(async move {
-            let end = play(steps, terminal).await;
+            let end = play(steps, terminal, connected).await;
             finish(&done, end);
         });
         Self { task, on_done }
@@ -58,12 +63,16 @@ impl Playback {
     }
 }
 
-async fn play(steps: Vec<MacroStep>, terminal: Weak<dyn TerminalBackend>) -> PlaybackEnd {
+async fn play(
+    steps: Vec<MacroStep>,
+    terminal: Weak<dyn TerminalBackend>,
+    connected: impl Fn() -> bool,
+) -> PlaybackEnd {
     for step in steps {
         if step.delay_ms > 0 {
             glib::timeout_future(step.delay()).await;
         }
-        let Some(terminal) = terminal.upgrade() else {
+        let Some(terminal) = terminal.upgrade().filter(|_| connected()) else {
             return PlaybackEnd::TerminalGone;
         };
         if !step.keys.is_empty() {
@@ -134,6 +143,7 @@ mod tests {
             &ctx,
             vec![step(0, b"l"), step(30, b"s"), step(0, b""), step(20, b"\r")],
             &terminal,
+            || true,
             on_done,
         );
         drive(&ctx, || end.get().is_some());
@@ -155,6 +165,7 @@ mod tests {
             &ctx,
             vec![step(0, b"a"), step(60_000, b"b")],
             &terminal,
+            || true,
             on_done,
         );
         drive(&ctx, || !sent(&fake).is_empty());
@@ -172,9 +183,31 @@ mod tests {
         let ctx = glib::MainContext::new();
         let terminal: Arc<dyn TerminalBackend> = Arc::new(FakeBackend::new());
         let (end, on_done) = ended();
-        let _playback = Playback::start(&ctx, vec![step(10, b"a")], &terminal, on_done);
+        let _playback = Playback::start(&ctx, vec![step(10, b"a")], &terminal, || true, on_done);
         drop(terminal);
         drive(&ctx, || end.get().is_some());
         assert_eq!(end.get(), Some(PlaybackEnd::TerminalGone));
+    }
+
+    #[test]
+    fn a_connection_that_ends_stops_playback_before_the_next_step() {
+        let ctx = glib::MainContext::new();
+        let fake = FakeBackend::new();
+        let terminal: Arc<dyn TerminalBackend> = Arc::new(fake.clone());
+        let connected = Rc::new(Cell::new(true));
+        let asked = Rc::clone(&connected);
+        let (end, on_done) = ended();
+        let _playback = Playback::start(
+            &ctx,
+            vec![step(0, b"a"), step(20, b"b")],
+            &terminal,
+            move || asked.get(),
+            on_done,
+        );
+        drive(&ctx, || !sent(&fake).is_empty());
+        connected.set(false);
+        drive(&ctx, || end.get().is_some());
+        assert_eq!(end.get(), Some(PlaybackEnd::TerminalGone));
+        assert_eq!(sent(&fake), [b"a".to_vec()]);
     }
 }

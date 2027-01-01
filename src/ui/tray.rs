@@ -22,6 +22,7 @@ use gtk4::prelude::*;
 use gtk4::{gio, glib};
 
 use crate::store::SessionStore;
+use crate::transport::auth::Challenge;
 
 /// Settings row; a missing row means on (not seeded).
 pub const MINIMIZE_TO_TRAY_KEY: &str = "minimize_to_tray";
@@ -29,9 +30,9 @@ pub const NOTIFICATION_TITLE: &str = "Wayterm";
 /// The least time between one tab's terminal notifications.
 pub const NOTIFICATION_INTERVAL: Duration = Duration::from_secs(1);
 /// The SNI id: unique and stable.
-pub const TRAY_ID: &str = crate::app::APP_ID;
+pub const TRAY_ID: &str = crate::paths::APP_ID;
 /// The app icon, which the packages install into hicolor.
-pub const TRAY_ICON_NAME: &str = crate::app::APP_ID;
+pub const TRAY_ICON_NAME: &str = crate::paths::APP_ID;
 /// The same icon as pixels, for a host that cannot find the name
 /// (`cargo run`, an AppImage without desktop integration).
 const TRAY_ICON_PNG: &[u8] =
@@ -129,11 +130,12 @@ pub fn disconnect_alert(session_name: &str) -> Alert {
 pub fn terminal_alert(tab_id: i64, session_name: &str, title: &str, body: &str) -> Option<Alert> {
     // The text is the remote side's: control characters out entirely
     // (a NUL would cut GDK's string short, and OSC 9 has single-line
-    // bodies), then trimmed. A blank title falls back to the session's
-    // name, and nothing worth saying drops the alert.
+    // bodies), the bidirectional controls too, then trimmed. A blank title
+    // falls back to the session's name, and nothing worth saying drops the
+    // alert.
     let strip = |text: &str| {
         text.chars()
-            .filter(|c| !c.is_control())
+            .filter(|&c| !c.is_control() && !Challenge::is_bidi_control(c))
             .collect::<String>()
             .trim()
             .to_string()
@@ -242,13 +244,22 @@ pub fn init_tray(app: &gtk4::Application) -> Result<TrayHandle, TrayInitError> {
     })
 }
 
+/// Show the main window, out of the tray or from behind other windows;
+/// `false` when there is none yet. It is the application's only window, as
+/// dialogs are never added to the application.
+pub(crate) fn present_main_window(app: &gtk4::Application) -> bool {
+    let Some(window) = app.active_window() else {
+        return false;
+    };
+    window.set_visible(true);
+    window.present();
+    true
+}
+
 pub fn handle_app_action(app: &gtk4::Application, action: TrayAction) {
     match action {
         TrayAction::ShowWindow | TrayAction::NewSession => {
-            if let Some(window) = app.active_window() {
-                window.set_visible(true);
-                window.present();
-            }
+            present_main_window(app);
         }
         TrayAction::Quit => app.quit(),
     }
@@ -283,4 +294,24 @@ pub fn send_alert(app: &gtk4::Application, alert: &Alert) {
     let notification = gio::Notification::new(&alert.title);
     notification.set_body(Some(&alert.body));
     app.send_notification(Some(&alert.notification_id), &notification);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The twelve characters with the Unicode property Bidi_Control.
+    #[test]
+    fn a_terminal_alert_drops_every_bidi_control() {
+        for c in [
+            '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            let text = format!("a{c}b");
+            let alert = terminal_alert(1, "s", &text, &text).expect("an alert");
+            let got = (alert.title.as_str(), alert.body.as_str());
+            assert_eq!(got, ("ab", "ab"), "U+{:04X}", u32::from(c));
+        }
+        assert_eq!(terminal_alert(1, "s", "title", "\u{200f}"), None);
+    }
 }

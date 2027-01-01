@@ -1,6 +1,8 @@
 //! Uploads and downloads (doc 07 §Transfers): queueing one, mirroring its
 //! progress and result, and the file choosers and drops that start them.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -10,10 +12,27 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::{COMMAND_FAILED, SidebarInner, file_name, join_path, parse_uri_list};
 use crate::sftp::{Progress, SftpCommand};
+use crate::ui::widgets::chooser_answer;
 
 /// How long a finished transfer's line stays; a failure's stays until the
 /// next transfer.
 const DONE_SHOWS_FOR: Duration = Duration::from_secs(5);
+
+/// The file a transfer writes: whether it is on the server, and its path.
+type Target = (bool, String);
+
+/// The files being written, each with the transfers waiting their turn.
+pub(super) type Writers = RefCell<HashMap<Target, VecDeque<Queued>>>;
+
+/// What runs when a transfer ends, told whether it succeeded.
+type OnDone = Box<dyn FnOnce(&Rc<SidebarInner>, bool)>;
+
+/// A transfer as [`SidebarInner::run_transfer`] was asked for it.
+pub(super) struct Queued {
+    label: String,
+    transfer: Transfer,
+    on_done: OnDone,
+}
 
 /// A file transfer to queue.
 pub(super) enum Transfer {
@@ -47,41 +66,65 @@ impl Transfer {
     }
 }
 
-/// The local paths of `files`; one without a path is skipped.
-fn local_paths(files: impl IntoIterator<Item = gio::File>) -> Vec<String> {
-    let paths = files.into_iter().filter_map(|file| file.path());
-    paths
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect()
-}
-
 impl SidebarInner {
+    /// The local paths of `files`; each file without one is named in the
+    /// error line, and the rest are returned to be transferred.
+    pub(super) fn local_paths(&self, files: impl IntoIterator<Item = gio::File>) -> Vec<String> {
+        let mut paths = Vec::new();
+        let mut skipped = Vec::new();
+        for file in files {
+            if let Some(path) = file.path() {
+                paths.push(path.to_string_lossy().into_owned());
+            } else {
+                skipped.push(format!("{} has no local path", file.uri()));
+            }
+        }
+        if !skipped.is_empty() {
+            self.set_error(&skipped.join("; "));
+        }
+        paths
+    }
+
     /// Uploads from drops, as `GdkFileList` and as `text/uri-list`:
     /// gtk4-rs does not bind the one-target multi-type API.
     pub(super) fn connect_drops(self: &Rc<Self>) {
-        self.accept_drops(gdk::FileList::static_type(), |value| {
-            let list = value.get::<gdk::FileList>();
-            list.map(|list| local_paths(list.files()))
+        self.accept_drops(gdk::FileList::static_type(), |inner, value| {
+            value
+                .get::<gdk::FileList>()
+                .map(|list| inner.local_paths(list.files()))
                 .unwrap_or_default()
         });
-        self.accept_drops(glib::Type::STRING, |value| {
-            let text = value.get::<String>();
-            text.map(|text| parse_uri_list(&text)).unwrap_or_default()
+        self.accept_drops(glib::Type::STRING, |_, value| {
+            value
+                .get::<String>()
+                .map(|text| parse_uri_list(&text))
+                .unwrap_or_default()
         });
     }
 
-    fn accept_drops(self: &Rc<Self>, kind: glib::Type, paths: fn(&glib::Value) -> Vec<String>) {
+    fn accept_drops(
+        self: &Rc<Self>,
+        kind: glib::Type,
+        paths: fn(&SidebarInner, &glib::Value) -> Vec<String>,
+    ) {
         let target = gtk4::DropTarget::new(kind, gdk::DragAction::COPY);
-        let upload = self.weakly(|inner, paths: Vec<String>| inner.queue_uploads(paths));
+        let weak = Rc::downgrade(self);
         target.connect_drop(move |_, value, _, _| {
-            let paths = paths(value);
-            !paths.is_empty() && upload(paths).is_some()
+            let Some(inner) = weak.upgrade() else {
+                return false;
+            };
+            let paths = paths(&inner, value);
+            if paths.is_empty() {
+                return false;
+            }
+            inner.queue_uploads(&inner.current_dir(), paths);
+            true
         });
         self.widgets.column_view.add_controller(target);
     }
 
-    /// Upload local files into the current directory (toolbar or drag-drop).
-    pub(super) fn queue_uploads(self: &Rc<Self>, local_paths: Vec<String>) {
+    /// Upload local files into the directory `dir` (toolbar or drag-drop).
+    pub(super) fn queue_uploads(self: &Rc<Self>, dir: &str, local_paths: Vec<String>) {
         if self.client().is_none() {
             return self.set_error(self.not_connected());
         }
@@ -90,7 +133,7 @@ impl SidebarInner {
             if name.is_empty() {
                 continue;
             }
-            let remote = join_path(self.state.borrow().current_path(), &name);
+            let remote = join_path(dir, &name);
             self.run_transfer(
                 format!("Upload {name}"),
                 Transfer::Upload { local, remote },
@@ -108,24 +151,77 @@ impl SidebarInner {
         );
     }
 
-    /// A finished transfer changed what the listing shows.
+    /// A finished transfer changed what the listing shows. A drop of many
+    /// files ends many, and the task answers in order: while a listing is
+    /// on its way, only the need for one more is noted.
     pub(super) fn refresh_after(self: &Rc<Self>, succeeded: bool) {
-        if succeeded {
+        if !succeeded {
+            return;
+        }
+        if self.listings_pending.get() > 0 {
+            self.relist_wanted.set(true);
+        } else {
             self.refresh();
         }
     }
 
-    /// Queue a transfer and mirror its progress. `on_done` runs once, with
-    /// whether it succeeded, also when it could not be queued.
+    /// Queue a transfer and mirror its progress. One into a file that
+    /// another is writing waits for it: two at once would each truncate
+    /// the file and mix their blocks. `on_done` runs once, with whether
+    /// it succeeded, also when it could not be queued.
     pub(super) fn run_transfer(
         self: &Rc<Self>,
         label: String,
         transfer: Transfer,
         on_done: impl FnOnce(&Rc<Self>, bool) + 'static,
     ) {
+        let target = self.writes(&transfer);
+        let queued = Queued {
+            label,
+            transfer,
+            on_done: Box::new(on_done),
+        };
+        let mut writers = self.writers.borrow_mut();
+        if let Some(waiting) = writers.get_mut(&target) {
+            return waiting.push_back(queued);
+        }
+        writers.insert(target.clone(), VecDeque::new());
+        drop(writers);
+        self.start_transfer(target, queued);
+    }
+
+    /// The file `transfer` writes. A local tab's uploads write this
+    /// machine's files, as downloads do.
+    fn writes(&self, transfer: &Transfer) -> Target {
+        match transfer {
+            Transfer::Upload { remote, .. } => (!self.local, self.key_of(remote)),
+            Transfer::Download { local, .. } => (false, local.clone()),
+        }
+    }
+
+    /// The writer of `target` ended: start the next one waiting for it.
+    fn writer_ended(self: &Rc<Self>, target: Target) {
+        let next = self
+            .writers
+            .borrow_mut()
+            .get_mut(&target)
+            .and_then(VecDeque::pop_front);
+        match next {
+            Some(queued) => self.start_transfer(target, queued),
+            None => _ = self.writers.borrow_mut().remove(&target),
+        }
+    }
+
+    fn start_transfer(self: &Rc<Self>, target: Target, queued: Queued) {
+        let Queued {
+            label,
+            transfer,
+            on_done,
+        } = queued;
         let Some(client) = self.client() else {
             self.set_error(self.not_connected());
-            return on_done(self, false);
+            on_done(self, false);
+            return self.writer_ended(target);
         };
         let id = client.next_transfer_id();
         let (progress, mut samples) = mpsc::channel::<Progress>(64);
@@ -145,6 +241,7 @@ impl SidebarInner {
                     glib::timeout_add_local_once(DONE_SHOWS_FOR, move || _ = expire(()));
                 }
                 on_done(inner, result.is_ok());
+                inner.writer_ended(target);
             },
         );
         if let Some(ended) = unsent {
@@ -181,16 +278,29 @@ impl SidebarInner {
             .accept_label("Upload")
             .modal(true)
             .build();
+        dialog.open_multiple(Some(&parent), gio::Cancellable::NONE, self.upload_answer());
+    }
+
+    /// What to do with the answer of the upload chooser.
+    pub(super) fn upload_answer(
+        self: &Rc<Self>,
+    ) -> impl FnOnce(Result<gio::ListModel, glib::Error>) + 'static {
         let sidebar = Rc::clone(self);
-        // Dismissing the dialog is an error too; like any cancel, it uploads
-        // nothing.
-        dialog.open_multiple(Some(&parent), gio::Cancellable::NONE, move |result| {
-            if let Ok(files) = result {
+        // The files go where the chooser was opened.
+        let dir = self.current_dir();
+        move |result| match chooser_answer(result) {
+            Ok(Some(files)) => {
                 let files = (0..files.n_items()).filter_map(|index| files.item(index));
                 let files = files.filter_map(|object| object.downcast::<gio::File>().ok());
-                sidebar.queue_uploads(local_paths(files));
+                let paths = sidebar.local_paths(files);
+                if !paths.is_empty() {
+                    sidebar.queue_uploads(&dir, paths);
+                }
             }
-        });
+            // Dismissed, like any cancel: nothing is uploaded.
+            Ok(None) => {}
+            Err(message) => sidebar.set_error(&message),
+        }
     }
 
     /// Ask where to save the selected row, then download it.
@@ -207,11 +317,27 @@ impl SidebarInner {
             .initial_name(name.as_str())
             .modal(true)
             .build();
+        dialog.save(
+            Some(&parent),
+            gio::Cancellable::NONE,
+            self.download_answer(remote),
+        );
+    }
+
+    /// What to do with the answer of the download chooser.
+    pub(super) fn download_answer(
+        self: &Rc<Self>,
+        remote: String,
+    ) -> impl FnOnce(Result<gio::File, glib::Error>) + 'static {
         let sidebar = Rc::clone(self);
-        dialog.save(Some(&parent), gio::Cancellable::NONE, move |result| {
-            if let Some(local) = local_paths(result.ok()).pop() {
-                sidebar.download(remote, local);
+        move |result| match chooser_answer(result) {
+            Ok(Some(file)) => {
+                if let Some(local) = sidebar.local_paths([file]).into_iter().next() {
+                    sidebar.download(remote, local);
+                }
             }
-        });
+            Ok(None) => {}
+            Err(message) => sidebar.set_error(&message),
+        }
     }
 }

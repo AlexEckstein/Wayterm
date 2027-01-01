@@ -2,6 +2,7 @@
 //! §Opening files): where its local copy lives, and which of its versions
 //! the server has.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -10,9 +11,17 @@ use std::time::SystemTime;
 /// without a cache directory of the user's own: a shared temporary
 /// directory is no place for a remote file's contents.
 pub fn edit_root() -> Option<PathBuf> {
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
+    edit_root_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+}
+
+/// [`edit_root`] from the two variables. An empty or relative value counts
+/// as unset, as the XDG Base Directory Specification says: it would put
+/// the copies under whatever directory Wayterm was started in.
+pub fn edit_root_from(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |value: OsString| Some(PathBuf::from(value)).filter(|dir| dir.is_absolute());
+    let cache = xdg_cache_home
+        .and_then(absolute)
+        .or_else(|| Some(home.and_then(absolute)?.join(".cache")))?;
     Some(cache.join("wayterm").join("sftp-edit"))
 }
 
@@ -78,6 +87,45 @@ pub fn place_download(staged: &Path, local: &Path) -> Option<FileStamp> {
     let stamp = FileStamp::of(staged)?;
     std::fs::rename(staged, local).ok()?;
     Some(stamp)
+}
+
+/// Where an ended download left the opened file's copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Landing {
+    /// The download replaced the copy.
+    Placed,
+    /// The download failed or a save overtook it: the copy stays as it was.
+    Kept,
+    /// The download arrived and was not overtaken, but could not replace
+    /// the copy.
+    Unwritten,
+}
+
+/// Land a finished download from `staged` onto the copy at `local`: stamp
+/// the copy, move `staged` over it unless it failed or was overtaken, and
+/// remove `staged` when it was not placed. Returns the [`Landing`] and
+/// whether the copy must now be looked at (and uploaded).
+pub fn land_download(
+    sync: &mut EditSync,
+    succeeded: bool,
+    staged: &Path,
+    local: &Path,
+) -> (Landing, bool) {
+    let overtaken = !sync.is_sent(FileStamp::of(local));
+    let placed = (succeeded && !overtaken)
+        .then(|| place_download(staged, local))
+        .flatten();
+    if placed.is_none() {
+        let _ = std::fs::remove_file(staged);
+    }
+    let landing = if placed.is_some() {
+        Landing::Placed
+    } else if succeeded && !overtaken {
+        Landing::Unwritten
+    } else {
+        Landing::Kept
+    };
+    (landing, sync.fetch_ended(placed) || overtaken)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

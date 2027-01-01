@@ -15,23 +15,34 @@ of a host.
 
 - **Shell:** the session's `local_shell`, else `$SHELL`, else `/bin/sh`.
   A bare name (`zsh`) is looked up in `$PATH` before the fork, so the
-  child only calls `execve`. A shell that is set but missing or not
-  executable is a connect error, never a silent fallback.
-- **Working directory:** `local_working_dir` when set; a missing
-  directory is a connect error. Unset, the child inherits Wayterm's.
+  child only calls `execve`. A shell that is set but missing, not
+  executable or refused by the kernel (a script whose `#!` interpreter is
+  missing) is a connect error, never a silent fallback.
+- **Working directory:** `local_working_dir` when set; a directory that is
+  missing or cannot be entered is a connect error. Unset, the child
+  inherits Wayterm's.
 - **Environment:** Wayterm's own, with `TERM=xterm-256color` and
-  `COLORTERM=truecolor` on top. The child closes every inherited
-  descriptor above stderr (`close_range`, or one by one on kernels before
-  5.9).
+  `COLORTERM=truecolor` on top. A `BW_SESSION` Wayterm was started with is
+  part of it: the shell is the user's own, as in any terminal. The child
+  closes every inherited descriptor above stderr (`close_range`, or one by
+  one on kernels before 5.9), but for a pipe on which it reports a failed
+  `chdir` or `execve`, and which `execve` closes. `connect` reads that pipe
+  before it succeeds.
 - **I/O:** an `AsyncFd` reader on the master pushes `DataReceived`, the
   same push model as SSH. `resize` sets `TIOCSWINSZ`; the kernel delivers
   `SIGWINCH` to the child's foreground process group. The PTY opens at the
-  terminal's measured grid.
-- **Ending:** `EIO` on the master means the child exited: it is reaped
-  and reported as `SessionEnded` (doc 03 §Session end). `disconnect`
-  closes the master, which hangs up the PTY (`SIGHUP`); the transport
-  reaps the child on disconnect and on drop, sending `SIGKILL` after 5 s
-  if a hung-up shell lingers, so no zombie remains.
+  terminal's measured grid, with `IUTF8` set, so that Backspace in
+  canonical mode erases a whole UTF-8 character.
+- **Ending:** the reader watches the shell's process as well as the PTY. A
+  shell that exits ends the session even while a job it left behind still
+  holds the PTY: what is queued on the master is forwarded first (at most
+  64 KiB, so a job that keeps writing cannot delay the end), then the shell
+  is reaped and reported as `SessionEnded` (doc 03 §Session end). `EIO` on
+  the master (every slave descriptor closed) ends it the same way. An ended
+  transport can `connect` again, which starts a new shell.
+  `disconnect` closes the master, which hangs up the PTY (`SIGHUP`); the
+  transport reaps the child on disconnect and on drop, sending `SIGKILL`
+  after 5 s if a hung-up shell lingers, so no zombie remains.
 - **tmux** does not apply locally: the flag is accepted and ignored.
 - **Host figures:** while the tab is shown, it runs the script an SSH
   tab runs on its server under this machine's `sh`
@@ -41,7 +52,8 @@ of a host.
   the background, so a hung network mount never stalls the other figures,
   and the window never waits on the script. The uptime is read when the
   tab is shown, and a hidden segment's figure is not read (doc 03
-  §Status bar). A serial tab shows none.
+  §Status bar). A serial tab shows none. This `sh` and its `df` get
+  Wayterm's environment without `BW_SESSION` (doc 05).
 
 The New Tab picker's "Local shell" and the tab bar's "+" open an unsaved
 local session: the login shell in the home directory (doc 03 §New Tab).
@@ -63,7 +75,17 @@ is off).
   every 100 ms to check its cancel token (a serial line never sends EOF).
   A read error — device unplugged, permission revoked — is
   `ConnectionLost`, so the reconnect policy applies (doc 03 §Reconnect).
-- **Writes** held off by flow control retry for up to 5 s in total.
+  The lost connection's port stays held, so `connect` on the same transport
+  lets go of it first, as `disconnect` does.
+- **Writes** held off by flow control are retried, and fail once the port
+  has taken no byte for 5 s. The limit is on that stall, not on the whole
+  write: a paste down a slow line takes as long as it takes. (The port is
+  made non-blocking for this: `serialport` opens it blocking, where a
+  write waits in the kernel past any limit.)
+- **Closing:** `disconnect`, or dropping the transport (a tab whose close
+  timed out), stops the reader, also one waiting for room to hand output
+  over, and a write still under way, so neither keeps the port open and
+  locked for more than 100 ms.
 - **`resize`** is a no-op: a serial line has no window size.
 - **Description:** `device@baud`, shown in the status bar.
 

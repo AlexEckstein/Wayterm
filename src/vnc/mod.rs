@@ -7,7 +7,8 @@
 
 pub mod client;
 pub mod framebuffer;
+mod limits;
 
 pub use ::vnc::{ClientKeyEvent, ClientMouseEvent, X11Event};
-pub use client::{VncEngine, VncError, VncInput, VncSession, VncUiEvent};
+pub use client::{VncEnd, VncEngine, VncError, VncInput, VncSession, VncUiEvent};
 pub use framebuffer::{FramebufferError, PixelRect, VncPixels};

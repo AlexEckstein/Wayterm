@@ -5,6 +5,7 @@
 //! there is no Apply button.
 
 pub mod about;
+mod apply;
 pub mod backup;
 pub mod credentials;
 pub mod customize;
@@ -14,6 +15,7 @@ pub mod hotkeys;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use gtk4::glib;
 use gtk4::prelude::*;
 
 use crate::hotkeys::HotkeyEngine;
@@ -31,7 +33,7 @@ pub const ABOUT_PAGE: &str = "about";
 /// The settings window (unpresented), opened on the page named `page` (a
 /// `*_PAGE`). `on_import` runs after the Backup / Restore page writes an
 /// import.
-pub fn create_settings_window(
+fn create_settings_window(
     engine: Rc<RefCell<HotkeyEngine>>,
     store: Rc<SessionStore>,
     on_import: Rc<dyn Fn()>,
@@ -69,19 +71,42 @@ pub fn create_settings_window(
     window
 }
 
-/// Build and present the settings window (see [`create_settings_window`]).
+/// Present the settings window: the one `open` still holds, else a new one
+/// (see `create_settings_window`), which `open` then holds. An open window
+/// switches to `page` when one is named and otherwise keeps the page it
+/// shows; a new window opens on `page`, or on General when `page` is `None`.
 pub fn show_settings(
+    open: &glib::WeakRef<gtk4::Window>,
     engine: Rc<RefCell<HotkeyEngine>>,
     store: Rc<SessionStore>,
     on_import: Rc<dyn Fn()>,
-    page: &str,
+    page: Option<&str>,
     parent: Option<&gtk4::Window>,
 ) {
-    let window = create_settings_window(engine, store, on_import, page);
+    // A closed window can still be referenced; only a shown one is reused.
+    if let Some(window) = open.upgrade().filter(|window| window.is_visible()) {
+        if let Some(page) = page {
+            show_page(&window, page);
+        }
+        window.present();
+        return;
+    }
+    let window = create_settings_window(engine, store, on_import, page.unwrap_or(GENERAL_PAGE));
     if let Some(parent) = parent {
         window.set_transient_for(Some(parent));
     }
+    open.set(Some(&window));
     window.present();
+}
+
+/// Switch a window of [`create_settings_window`] to the page named `page`.
+fn show_page(window: &gtk4::Window, page: &str) {
+    // The pages are the last child of its layout.
+    let layout = window.child();
+    let stack = layout.and_then(|layout| layout.last_child());
+    if let Some(stack) = stack.and_downcast::<gtk4::Stack>() {
+        stack.set_visible_child_name(page);
+    }
 }
 
 /// One stack page per sidebar entry; the first added is shown.
@@ -161,6 +186,23 @@ fn row(children: &[&gtk4::Widget]) -> gtk4::ListBoxRow {
         .child(&hbox)
         .activatable(false)
         .build()
+}
+
+/// title over subtitle | switch, initially `on`; `flipped` runs on each
+/// change with the switch's new state.
+fn switch_list_row(
+    title: &str,
+    subtitle: &str,
+    on: bool,
+    flipped: impl Fn(bool) + 'static,
+) -> gtk4::ListBoxRow {
+    let switch = gtk4::Switch::builder()
+        .active(on)
+        .valign(gtk4::Align::Center)
+        .build();
+    let text = described(title, Some(subtitle), &switch);
+    switch.connect_active_notify(move |switch| flipped(switch.is_active()));
+    row(&[text.upcast_ref(), switch.upcast_ref()])
 }
 
 /// `title` over a dimmed `subtitle` (when given), labelling and describing
@@ -335,6 +377,102 @@ pub(super) mod gtk_tests {
         }
     }
 
+    /// The offer to import at a first start and every later press of
+    /// Settings share one window, which the button and shortcut present as
+    /// it is; once it is closed, the next press builds a new one on General.
+    pub(in crate::ui) fn settings_opens_once() {
+        use gtk4::gio;
+
+        let _fatal = crate::ui::gtk_tests::FatalWarnings::new();
+        let app = gtk4::Application::new(
+            Some("com.alex-eckstein.wayterm.settings-test"),
+            gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gio::Cancellable>).expect("register");
+        // An empty store: the first start, which offers to import.
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        let engine = Rc::new(RefCell::new(HotkeyEngine::new()));
+        let main = crate::ui::MainWindow::new(&app, store, engine);
+        let window = main.window().clone();
+        let press = || gio::prelude::ActionGroupExt::activate_action(&window, "settings", None);
+        let open = || -> Vec<gtk4::Window> {
+            gtk4::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk4::Window>().ok())
+                .filter(|w| w.is_visible() && w.title().as_deref() == Some("Settings"))
+                .collect()
+        };
+        let page = |settings: &gtk4::Window| {
+            let layout = settings.child().unwrap();
+            let stack = layout.last_child().and_downcast::<gtk4::Stack>().unwrap();
+            stack.visible_child_name().unwrap().to_string()
+        };
+
+        let first = open();
+        assert_eq!(first.len(), 1, "the offer");
+        assert_eq!(page(&first[0]), BACKUP_PAGE);
+        press();
+        assert_eq!(open(), first, "a second Settings window");
+        assert_eq!(
+            page(&first[0]),
+            BACKUP_PAGE,
+            "a press leaves the open window on its page"
+        );
+        show_page(&first[0], CUSTOMIZE_PAGE);
+        press();
+        assert_eq!(open(), first, "still one Settings window");
+        assert_eq!(page(&first[0]), CUSTOMIZE_PAGE, "keeps another page too");
+
+        // The import offer still asks for Backup / Restore in an open window.
+        show_settings(
+            &first[0].downgrade(),
+            Rc::new(RefCell::new(HotkeyEngine::new())),
+            Rc::new(SessionStore::in_memory().unwrap()),
+            Rc::new(|| {}),
+            Some(BACKUP_PAGE),
+            None,
+        );
+        assert_eq!(page(&first[0]), BACKUP_PAGE, "the offer names its page");
+
+        first[0].close();
+        press();
+        let second = open();
+        assert_eq!(second.len(), 1);
+        assert_ne!(second, first, "the closed window came back");
+        assert_eq!(
+            page(&second[0]),
+            GENERAL_PAGE,
+            "a new window starts on General"
+        );
+
+        second[0].destroy();
+        window.destroy();
+    }
+
+    /// Show `page` in a window, close that, and check that every widget of
+    /// the page went with it.
+    pub(super) fn freed_with_its_window(page: gtk4::Widget) {
+        // Weak handles only: a strong one here would keep its widget.
+        let widgets: Vec<_> = {
+            let mut widgets: Vec<gtk4::Widget> = Vec::new();
+            descendants(&page, &mut widgets);
+            widgets.iter().map(|widget| widget.downgrade()).collect()
+        };
+        let window = gtk4::Window::builder().child(&page).build();
+        window.present();
+        let context = gtk4::glib::MainContext::default();
+        while context.iteration(false) {}
+        window.close();
+        drop((page, window));
+        while context.iteration(false) {}
+        let left: Vec<_> = widgets
+            .iter()
+            .filter_map(|widget| widget.upgrade())
+            .map(|widget| widget.type_().name())
+            .collect();
+        assert!(left.is_empty(), "outlives its window: {left:?}");
+    }
+
     /// Spin the main loop until `done`; numeric controls save on a timer.
     pub(super) fn wait_for(done: impl Fn() -> bool) {
         let context = gtk4::glib::MainContext::default();
@@ -446,9 +584,6 @@ pub(super) mod gtk_tests {
         general::apply(&SessionStore::in_memory().unwrap());
     }
 
-    /// Each section's controls open on its rows, write only those rows, and
-    /// reach `apply`; Reset blanks a color row without saving the color it
-    /// shows, and the color reads as unset again.
     /// A switch per status bar item, after every terminal row: all on
     /// for a fresh store, each saving the row and reaching the bar.
     fn status_bar_section() {
@@ -477,6 +612,9 @@ pub(super) mod gtk_tests {
         assert_eq!(shown_items(), Items::ALL);
     }
 
+    /// Each section's controls open on its rows, write only those rows, and
+    /// reach `apply`; Reset blanks a color row without saving the color it
+    /// shows, and the color reads as unset again.
     fn backend_sections() {
         use crate::terminal::options::{
             VTE_AUDIBLE_BELL_SETTING, VTE_BACKGROUND_SETTING, VTE_CURSOR_SHAPE_SETTING,
@@ -544,8 +682,72 @@ pub(super) mod gtk_tests {
         wait_for(|| vte().line_height == 1.3);
         assert_eq!(row(VTE_LINE_HEIGHT_SETTING).as_deref(), Some("1.3"));
 
+        // Each backend has its own Audible bell switch, with the same title,
+        // subtitle and place, and writes only its own row.
+        let mut rows: Vec<gtk4::ListBoxRow> = Vec::new();
+        descendants(&page, &mut rows);
+        let title_of = |row: &gtk4::ListBoxRow| {
+            let mut labels: Vec<gtk4::Label> = Vec::new();
+            descendants(row.upcast_ref(), &mut labels);
+            labels.first().map(|label| label.text().to_string())
+        };
+        let bell_rows: Vec<&gtk4::ListBoxRow> = rows
+            .iter()
+            .filter(|row| title_of(row).as_deref() == Some("Audible bell"))
+            .collect();
+        assert_eq!(
+            bell_rows.len(),
+            if crate::terminal::GHOSTTY_COMPILED {
+                2
+            } else {
+                1
+            }
+        );
+        for bell_row in &bell_rows {
+            let mut labels: Vec<gtk4::Label> = Vec::new();
+            descendants(bell_row.upcast_ref(), &mut labels);
+            assert_eq!(
+                labels.get(1).map(|label| label.text()),
+                Some("Sound the bell when a program rings it.".into())
+            );
+            let next = bell_row.next_sibling().expect("a row after the bell");
+            let mut labels: Vec<gtk4::Label> = Vec::new();
+            descendants(&next, &mut labels);
+            assert!(
+                labels
+                    .first()
+                    .is_some_and(|label| label.text() == "Selection color")
+            );
+        }
+        assert_eq!(
+            row("ghostty.audible_bell").as_deref(),
+            None,
+            "the VTE switch leaves the Ghostty row alone"
+        );
+
         if crate::terminal::GHOSTTY_COMPILED {
             let ghostty = || customize::terminal_defaults(&store).ghostty;
+            let ghostty_bell = || {
+                let mut switches: Vec<gtk4::Switch> = Vec::new();
+                descendants(bell_rows[1].upcast_ref(), &mut switches);
+                switches.into_iter().next().expect("bell switch")
+            };
+            let switch = ghostty_bell();
+            assert!(switch.is_active(), "the Ghostty bell starts on");
+            switch.set_active(false);
+            assert!(!switch.is_active());
+            assert_eq!(row("ghostty.audible_bell").as_deref(), Some("0"));
+            assert_eq!(
+                row(VTE_AUDIBLE_BELL_SETTING).as_deref(),
+                Some("0"),
+                "the Ghostty switch leaves the VTE row alone"
+            );
+            toggles[0].set_active(true);
+            assert_eq!(row(VTE_AUDIBLE_BELL_SETTING).as_deref(), Some("1"));
+            assert_eq!(row("ghostty.audible_bell").as_deref(), Some("0"));
+            switch.set_active(true);
+            assert_eq!(row("ghostty.audible_bell").as_deref(), Some("1"));
+
             spins[3].set_value(250.0);
             wait_for(|| ghostty().cursor_blink.as_millis() == 250);
             let kitty = spins.last().unwrap();

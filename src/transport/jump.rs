@@ -3,8 +3,8 @@
 //! A session with `jump_session_id` dials by opening a direct-tcpip channel
 //! on the jump hop's [`SshConnection`] to the target and running the
 //! target's SSH session over that stream (`russh-config` ProxyCommand
-//! style). Each hop authenticates on its own; host-key verification runs on
-//! the inner hop through the same [`AppClientHandler`] path, never skipped.
+//! style). Each hop authenticates on its own; the inner hop's host-key
+//! verification is that of any hop ([`dial_over`]), never skipped.
 //!
 //! [`dial_with_jump`] is the connect flow's entry: [`dial_jump_host`]
 //! checks depth and dials the jump hop through the supervisor, and
@@ -12,21 +12,23 @@
 //! over the live jump connection (testable against one sshd). The inner
 //! connection is never pooled: the caller owns it outright.
 
-use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-use crate::store::model::{AuthMethod as StoredMethod, SessionConfig, expand_tilde};
-use crate::transport::connection::{AppClientHandler, AuthMethod, SshConnection};
+use crate::store::model::SessionConfig;
+use crate::transport::connection::SshConnection;
 use crate::transport::handshake::Handshake;
-use crate::transport::supervisor::{
-    ConnectParams, ConnectionSupervisor, HopAuth, authenticated, client_config, connect_error,
-};
-use crate::transport::traffic::{CountingStream, Traffic};
+use crate::transport::hop::{ConnectParams, HopAuth, dial_over};
+use crate::transport::supervisor::ConnectionSupervisor;
 use crate::transport::types::TransportError;
+
+pub use crate::transport::hop::{hop_auth_method, hop_params};
+
+mod stream;
+use stream::FailOnClose;
 
 /// Depth and self-jump checks (doc 04: depth ≤ 1). Pure so the connect flow
 /// and tests can call it without dialing anything.
@@ -48,47 +50,6 @@ pub fn check_jump_chain(
         )));
     }
     Ok(())
-}
-
-/// Where a hop dials: host and username, trimmed, and port (default 22). A
-/// row missing either is a connect error, never a dial to the wrong place.
-pub fn hop_params(config: &SessionConfig) -> Result<ConnectParams, TransportError> {
-    let filled = |field: &Option<String>, what: &str| {
-        let text = field.as_deref().unwrap_or_default().trim();
-        if text.is_empty() {
-            return Err(TransportError::ConnectionFailed(format!(
-                "session '{}' has no {what} configured",
-                config.name
-            )));
-        }
-        Ok(text.to_string())
-    };
-    Ok(ConnectParams {
-        host: filled(&config.host, "host")?,
-        port: config.port.unwrap_or(22),
-        username: filled(&config.username, "username")?,
-    })
-}
-
-/// Map the stored method onto the auth chain's input, for any hop, jumped
-/// or not. Secrets are never on the row: the chain asks the credential
-/// manager at connect time. A key path's leading `~/` is the user's home
-/// directory; the row keeps it as typed.
-pub fn hop_auth_method(config: &SessionConfig) -> AuthMethod {
-    auth_method_in_home(config, std::env::home_dir().as_deref())
-}
-
-fn auth_method_in_home(config: &SessionConfig, home: Option<&Path>) -> AuthMethod {
-    match config.auth_method.clone().unwrap_or(StoredMethod::Password) {
-        StoredMethod::Password => AuthMethod::Password(String::new()),
-        StoredMethod::Key => AuthMethod::Key {
-            path: expand_tilde(config.key_path.as_deref().unwrap_or_default(), home),
-            passphrase: None,
-        },
-        StoredMethod::Agent => AuthMethod::Agent,
-        StoredMethod::KeyboardInteractive => AuthMethod::KeyboardInteractive,
-        StoredMethod::None => AuthMethod::None,
-    }
 }
 
 /// Config-level jump dial for the connect flow: check the chain, dial the
@@ -143,9 +104,9 @@ pub(crate) async fn dial_target(
 
 /// Dial `target` over an already-connected jump hop: open direct-tcpip to
 /// it, run its SSH session over the channel stream with the SAME dial
-/// semantics as a direct dial (host-key verification + auth chain via the
-/// supervisor's shared helpers), and return the target's connection, which
-/// holds `jump_conn` for as long as it runs over that channel.
+/// semantics as a direct dial (host-key verification + auth chain, via
+/// [`dial_over`]), and return the target's connection, which holds
+/// `jump_conn` for as long as it runs over that channel.
 ///
 /// When the direct-tcpip open fails and `ssh_w_fallback` is set
 /// (`sessions.ssh_options.ssh_w_fallback`), spawn `ssh -W` as the stream
@@ -178,9 +139,12 @@ pub async fn dial_via_jump(
         .await;
     let result = match opened {
         Err(timeout) => Err(timeout.into()),
-        Ok(Ok(channel)) => connect_inner(channel.into_stream(), &handshake, target, auth)
-            .await
-            .map(|conn| conn.holding_jump(Arc::clone(jump_conn))),
+        Ok(Ok(channel)) => {
+            let stream = FailOnClose::new(channel.into_stream());
+            dial_over(stream, &handshake, target, auth)
+                .await
+                .map(|conn| conn.holding_jump(Arc::clone(jump_conn)))
+        }
         Ok(Err(err @ (TransportError::ChannelError(_) | TransportError::ConnectionFailed(_))))
             if ssh_w_fallback =>
         {
@@ -191,7 +155,7 @@ pub async fn dial_via_jump(
                 "direct-tcpip through the jump host failed; falling back to ssh -W"
             );
             match SshWStream::spawn(jump, &target.host, target.port).await {
-                Ok(stream) => connect_inner(stream, &handshake, target, auth).await,
+                Ok(stream) => dial_over(stream, &handshake, target, auth).await,
                 Err(err) => Err(err),
             }
         }
@@ -217,38 +181,21 @@ pub async fn dial_via_jump(
     result
 }
 
-/// Run the target's SSH session over `stream`: the key exchange in what
-/// `handshake` has left, with full host-key verification (never skipped),
-/// then the standard auth chain, as a direct dial does.
-async fn connect_inner<S>(
-    stream: S,
-    handshake: &Handshake<'_>,
-    target: &ConnectParams,
-    auth: &HopAuth,
-) -> Result<SshConnection, TransportError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let traffic = Traffic::new(auth.compression);
-    let handler = AppClientHandler::new(target.host.clone(), target.port, auth.verifier.clone())
-        .with_traffic(Arc::clone(&traffic));
-    let stream = CountingStream::new(stream, Arc::clone(&traffic));
-    let handle = handshake
-        .connect(client_config(target, auth), stream, handler)
-        .await
-        .map_err(|err| connect_error(&target.host, err))?;
-    authenticated(handle, target, auth, traffic).await
-}
-
 /// `ssh -W host:port -- user@host` argv. No secrets ever appear here: the
 /// child is only the transport, auth happens through the stream.
 /// `BatchMode=yes` keeps OpenSSH from ever prompting on a tty Wayterm does
 /// not own (doc 04). The destination follows `--`, so a user name starting
 /// with `-` — the row may come from an import — is never read as an option.
 pub(crate) fn ssh_w_argv(jump: &ConnectParams, target_host: &str, target_port: u16) -> Vec<String> {
+    // An IPv6 address goes in brackets, else `ssh` cannot tell the port off.
+    let forward = if target_host.contains(':') && !target_host.starts_with('[') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
     let mut argv = vec![
         "-W".to_string(),
-        format!("{target_host}:{target_port}"),
+        forward,
         "-o".to_string(),
         "BatchMode=yes".to_string(),
     ];

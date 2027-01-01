@@ -5,8 +5,8 @@ use std::path::Path;
 
 use crate::store::SessionStore;
 use crate::store::model::{
-    AuthMethod, Folder, RDP_COLOR_DEPTHS, SERIAL_DATA_BITS, SERIAL_FLOW_CONTROLS, SERIAL_PARITIES,
-    SERIAL_STOP_BITS, SessionConfig, SessionType,
+    AuthMethod, DEFAULT_SERIAL_BAUD, Folder, RDP_COLOR_DEPTHS, SERIAL_DATA_BITS,
+    SERIAL_FLOW_CONTROLS, SERIAL_PARITIES, SERIAL_STOP_BITS, SessionConfig, SessionType,
 };
 use crate::transport::keys::{
     Account, KeyFile, KeyKind, generate, generate_passphrase, inspect, write,
@@ -15,12 +15,12 @@ use crate::ui::dialogs::tunnels::model::ForwardRuleDraft;
 
 use super::key_file::{describe, start_folder};
 use super::{
-    DEFAULT_SERIAL_BAUD, DialogFields, JUMP_NONE_LABEL, OVERRIDE_DEFAULT_LABEL, TYPE_INDEX_LOCAL,
-    TYPE_INDEX_RDP, TYPE_INDEX_SERIAL, TYPE_INDEX_SSH, TYPE_INDEX_VNC, auth_index_for,
-    backend_picker, collect_folders, collect_peer_sessions, config_from_fields,
-    default_tmux_session_name, folder_labels, format_resolution, jump_candidates, jump_error,
-    jump_missing_label, jump_picker_model, parse_resolution, resolve_jump, scheme_picker,
-    session_type_from_index, type_index_for,
+    DialogFields, JUMP_NONE_LABEL, OVERRIDE_DEFAULT_LABEL, TYPE_INDEX_LOCAL, TYPE_INDEX_RDP,
+    TYPE_INDEX_SERIAL, TYPE_INDEX_SSH, TYPE_INDEX_VNC, auth_index_for, backend_picker,
+    collect_folders, config_from_fields, default_tmux_session_name, folder_labels,
+    format_resolution, jump_candidates, jump_error, jump_missing_label, jump_picker_model,
+    parse_resolution, resolution_error, resolve_jump, scheme_picker, session_type_from_index,
+    type_index_for, type_save_error,
 };
 
 /// The key path is the shown one for the key method; any other method hides
@@ -242,6 +242,24 @@ fn auth_dropdown_keeps_the_stored_method() {
         assert_eq!(saved(Some(&method)), Some(method));
     }
     assert_eq!(saved(None), Some(AuthMethod::Password));
+}
+
+/// The method is part of the SSH group (doc 09): other types store none.
+#[test]
+fn only_ssh_stores_an_auth_method() {
+    let folders = sample_folders();
+    let stored = |type_index| {
+        let fields = DialogFields {
+            type_index,
+            auth_index: auth_index_for(Some(&AuthMethod::Key)),
+            ..Default::default()
+        };
+        config_from_fields(&fields, &folders, &[]).auth_method
+    };
+    assert_eq!(stored(TYPE_INDEX_SSH), Some(AuthMethod::Key));
+    for type_index in [1, 2, 3, 4] {
+        assert_eq!(stored(type_index), None, "type_index {type_index}");
+    }
 }
 
 #[test]
@@ -846,6 +864,18 @@ fn resolution_parsing() {
     assert_eq!(parse_resolution("0x1080"), None);
 }
 
+/// OK refuses what would be stored as the default although something else
+/// was typed.
+#[test]
+fn only_a_blank_or_readable_resolution_saves() {
+    for fine in ["", "  ", "1920x1080", " 800 X 600 "] {
+        assert_eq!(resolution_error(fine), None, "{fine:?}");
+    }
+    for bad in ["1920*1080", "1920×1080", "1920", "0x600", "wide"] {
+        assert!(resolution_error(bad).is_some(), "{bad:?}");
+    }
+}
+
 #[test]
 fn resolution_formatting_round_trips() {
     assert_eq!(format_resolution(Some(1920), Some(1080)), "1920x1080");
@@ -1233,6 +1263,34 @@ fn jump_stale_ids_report_missing_and_resolve_to_none() {
     assert_eq!(resolve_jump(&peers, 9, Some(1)), Some(1));
 }
 
+/// The depth rule holds from both ends: a session that another jumps through
+/// takes no jump host, or that other one would be two hops out.
+#[test]
+fn a_jump_host_takes_no_jump_host_of_its_own() {
+    let peers = vec![
+        ssh_peer(1, "bastion", None),
+        ssh_peer(2, "via-bastion", Some(1)),
+        ssh_peer(3, "other", None),
+    ];
+    let reason = jump_error(&peers, 1, Some(3)).expect("via-bastion still jumps through it");
+    assert!(reason.contains("“via-bastion”"), "{reason}");
+    assert_eq!(resolve_jump(&peers, 1, Some(3)), None);
+    assert_eq!(jump_error(&peers, 1, None), None, "direct is always fine");
+    assert_eq!(jump_error(&peers, 3, Some(1)), None, "sharing it is fine");
+
+    // A row that names itself is not someone else's jump, and only SSH
+    // sessions use the column.
+    let peers = vec![
+        ssh_peer(1, "loop", Some(1)),
+        SessionConfig {
+            session_type: SessionType::RDP,
+            ..ssh_peer(2, "win", Some(1))
+        },
+        ssh_peer(3, "other", None),
+    ];
+    assert_eq!(jump_error(&peers, 1, Some(3)), None);
+}
+
 #[test]
 fn jump_picker_model_lists_candidates_and_flags_stale() {
     let peers = sample_peers();
@@ -1252,6 +1310,50 @@ fn jump_picker_model_lists_candidates_and_flags_stale() {
     );
     assert_eq!(*ids.last().expect("missing id"), Some(77));
     assert_eq!(selected, (labels.len() - 1) as u32);
+}
+
+/// A jump host that has been given another type is still there: the picker
+/// names it rather than calling it missing.
+#[test]
+fn a_jump_host_that_is_no_longer_ssh_is_named() {
+    let peers = [
+        SessionConfig {
+            session_type: SessionType::RDP,
+            ..ssh_peer(1, "gate", None)
+        },
+        ssh_peer(2, "web", Some(1)),
+    ];
+    let (labels, ids, selected) = jump_picker_model(&peers, 2, Some(1));
+    assert_eq!(labels[selected as usize], "gate (not an SSH session)");
+    assert_eq!(ids[selected as usize], Some(1));
+}
+
+/// The sessions behind a jump host need it to stay SSH.
+#[test]
+fn a_jump_host_cannot_take_another_type() {
+    let peers = [
+        ssh_peer(1, "bastion", None),
+        ssh_peer(2, "via-bastion", Some(1)),
+        ssh_peer(3, "other", None),
+    ];
+    let reason = type_save_error(&peers, &peers[0], &SessionType::Serial).expect("refused");
+    assert!(reason.contains("“via-bastion”"), "{reason}");
+    assert!(
+        reason.contains("only SSH sessions can be jump hosts"),
+        "{reason}"
+    );
+    assert_eq!(type_save_error(&peers, &peers[0], &SessionType::SSH), None);
+    assert_eq!(
+        type_save_error(&peers, &peers[2], &SessionType::Serial),
+        None
+    );
+
+    // One that already has another type breaks nothing by keeping it.
+    let serial = SessionConfig {
+        session_type: SessionType::Serial,
+        ..peers[0].clone()
+    };
+    assert_eq!(type_save_error(&peers, &serial, &SessionType::Serial), None);
 }
 
 #[test]
@@ -1315,27 +1417,6 @@ fn empty_forward_editor_stores_no_rules() {
         config_from_fields(&fields, &folders, &peers).forward_rules,
         None
     );
-}
-
-#[test]
-fn collect_peer_sessions_walks_every_folder() {
-    let store = SessionStore::in_memory().expect("in-memory store");
-    let folder = store.insert_folder("ops", None).expect("folder");
-    let root = SessionConfig {
-        name: "root-box".to_string(),
-        ..Default::default()
-    };
-    store.insert_session(&root).expect("root session");
-    let nested = SessionConfig {
-        name: "nested-box".to_string(),
-        folder_id: Some(folder),
-        ..Default::default()
-    };
-    store.insert_session(&nested).expect("nested session");
-    let peers = collect_peer_sessions(&store);
-    let names: Vec<&str> = peers.iter().map(|s| s.name.as_str()).collect();
-    assert!(names.contains(&"root-box"), "root sessions: {names:?}");
-    assert!(names.contains(&"nested-box"), "nested sessions: {names:?}");
 }
 
 #[test]

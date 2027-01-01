@@ -1,6 +1,6 @@
-//! X11 embedding helpers for the RDP tab: find the area's XID, track the
-//! xfreerdp child window, and keep it sized, mapped and focused. GTK
-//! thread only; the x11rb connection never leaves it.
+//! X11 embedding helpers for the RDP tab: find the area's XID, make the
+//! window xfreerdp opens in, and keep it and xfreerdp's window sized, mapped
+//! and focused. GTK thread only; the x11rb connections never leave it.
 
 use std::cell::Cell;
 
@@ -35,32 +35,60 @@ pub(super) fn surface_xid(area: &gtk4::DrawingArea) -> XidState {
     }
 }
 
-/// All current children of the host window; empty when the query fails.
-pub(super) fn child_windows(conn: &RustConnection, host: u32) -> Vec<u32> {
+/// One attempt's own X connection, and on it a window of its own in the
+/// toplevel `host` to pass as `/parent-window:`: only that attempt's xfreerdp
+/// can open a window in it, however many tabs are connecting.
+///
+/// It starts mapped just outside the toplevel, where nothing shows, because
+/// xfreerdp waits for its window to become viewable. The server destroys it
+/// when the connection closes.
+pub(super) fn open_container(
+    host: u32,
+) -> Result<(RustConnection, u32), Box<dyn std::error::Error>> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};
+    let (conn, _) = x11rb::connect(None)?;
+    let container = conn.generate_id()?;
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        container,
+        host,
+        -1,
+        -1,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        x11rb::COPY_FROM_PARENT,
+        &CreateWindowAux::new(),
+    )?
+    .check()?;
+    conn.map_window(container)?.check()?;
+    Ok((conn, container))
+}
+
+/// Whether `window` is mapped, viewable or not.
+pub(super) fn window_mapped(conn: &RustConnection, window: u32) -> bool {
+    use x11rb::protocol::xproto::{ConnectionExt, MapState};
+    conn.get_window_attributes(window)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .is_some_and(|attributes| attributes.map_state != MapState::UNMAPPED)
+}
+
+/// All current children of `window`; empty when the query fails.
+pub(super) fn child_windows(conn: &RustConnection, window: u32) -> Vec<u32> {
     use x11rb::protocol::xproto::ConnectionExt;
-    conn.query_tree(host)
+    conn.query_tree(window)
         .ok()
         .and_then(|cookie| cookie.reply().ok())
         .map(|tree| tree.children)
         .unwrap_or_default()
 }
 
-/// Our freshly spawned child: the youngest window under `host` that was not
-/// in `baseline` (the tree snapshot taken before OUR spawn). A pre-existing
-/// child — GTK itself keeps at least one under the toplevel, and an orphan
-/// from a killed previous run may linger — is never ours. `None` when
-/// nothing new appeared yet.
-pub(super) fn track_newcomer(baseline: &[u32], children: &[u32]) -> Option<u32> {
-    children
-        .iter()
-        .rev()
-        .find(|child| !baseline.contains(child))
-        .copied()
-}
-
-/// Resize our tracked child to the area allocation at the area's
-/// surface-relative origin; a zero child or size is a no-op. Errors are
-/// ignored: the 250 ms poll retries.
+/// Place one of our windows (the container, or xfreerdp's in it) at `x`, `y`
+/// in its parent; a zero window or size is a no-op. Errors are ignored: the
+/// 250 ms poll retries.
 pub(super) fn configure_child(
     conn: &RustConnection,
     child: u32,
@@ -85,10 +113,10 @@ pub(super) fn configure_child(
     let _ = conn.flush();
 }
 
-/// Map or unmap our tracked child. GTK knows nothing of the foreign
-/// window, so when the area is hidden (another tab selected, the window
-/// sent to the tray, the tab closed) the remote desktop would otherwise
-/// stay drawn over whatever the toplevel shows next.
+/// Map or unmap one of our windows. GTK knows nothing of them, so when the
+/// area is hidden (another tab selected, the window sent to the tray, the tab
+/// closed) the remote desktop would otherwise stay drawn over whatever the
+/// toplevel shows next.
 pub(super) fn set_child_mapped(conn: &RustConnection, child: u32, mapped: bool) {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::ConnectionExt;
@@ -102,11 +130,28 @@ pub(super) fn set_child_mapped(conn: &RustConnection, child: u32, mapped: bool) 
 
 /// The area's origin in toplevel-surface coordinates. The host XID comes
 /// from `native().surface()` — the toplevel window, which the area shares —
-/// so the child must sit at the translated origin, not at (0, 0).
+/// so the child must sit at the translated origin, not at (0, 0). Widgets
+/// are placed from inside any border or shadow the window draws itself.
 pub(super) fn area_origin(area: &gtk4::DrawingArea) -> Option<(i32, i32)> {
     let root = area.root()?;
     let point = area.compute_point(&root, &gtk4::graphene::Point::new(0.0, 0.0))?;
-    Some((point.x() as i32, point.y() as i32))
+    let (left, top) = area.native()?.surface_transform();
+    Some((
+        (f64::from(point.x()) + left) as i32,
+        (f64::from(point.y()) + top) as i32,
+    ))
+}
+
+/// The `ConfigureWindow` rectangle covering `size` at `origin`: GTK counts in
+/// logical pixels, X in device pixels.
+pub(super) fn device_rect(
+    origin: (i32, i32),
+    size: (i32, i32),
+    scale: i32,
+) -> (i32, i32, i32, i32) {
+    let (x, y) = origin;
+    let (width, height) = size;
+    (x * scale, y * scale, width * scale, height * scale)
 }
 
 /// The 1x1 child GTK keeps X focus on. A window manager's `WM_TAKE_FOCUS`
@@ -134,11 +179,13 @@ pub(super) fn gtk_focus_window(conn: &RustConnection, host: u32) -> u32 {
 
 /// Move X input focus to whichever side should have the keyboard: our
 /// child when `remote`, GTK otherwise. Focus held by any other window (a
-/// dialog, another application) is never touched.
+/// dialog, another application) is never touched. X leaves the focus on the
+/// container when the child goes away, so that counts as either side's.
 pub(super) fn settle_focus(
     conn: &RustConnection,
     host: u32,
     gtk_focus: u32,
+    container: u32,
     child: u32,
     remote: bool,
 ) {
@@ -152,9 +199,9 @@ pub(super) fn settle_focus(
     else {
         return;
     };
-    let target = if remote && (focus == host || focus == gtk_focus) {
+    let target = if remote && [host, gtk_focus, container].contains(&focus) {
         child
-    } else if !remote && focus == child {
+    } else if !remote && [child, container].contains(&focus) {
         gtk_focus
     } else {
         return;
@@ -183,18 +230,18 @@ pub(super) fn watch_clicks(
     conn.xinput_xi_select_events(root, &[mask])?.check()
 }
 
-/// Ask for the pointer entering and leaving our child; returns whether it
-/// is there now.
+/// Ask for the pointer entering and leaving our child in `container`;
+/// returns whether it is there now.
 pub(super) fn watch_pointer(
     conn: &RustConnection,
-    host: u32,
+    container: u32,
     child: u32,
 ) -> Result<bool, x11rb::errors::ReplyError> {
     use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt, EventMask};
     let crossings = EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW;
     let aux = ChangeWindowAttributesAux::new().event_mask(crossings);
     conn.change_window_attributes(child, &aux)?.check()?;
-    Ok(conn.query_pointer(host)?.reply()?.child == child)
+    Ok(conn.query_pointer(container)?.reply()?.child == child)
 }
 
 /// Drain the queued events; true when the last click (not the wheel,

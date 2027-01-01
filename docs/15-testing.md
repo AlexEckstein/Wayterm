@@ -176,8 +176,10 @@ Highlights:
   and shutdown
   (`src/sftp/local/tests.rs`).
 - **RDP:** the argv builder (order, toggles, never `/cert:ignore` or
-  `/p:`, no password), the certificate decisions and fingerprint parsing,
-  the version gate (`src/rdp/*/tests.rs`, `tests/rdp_tab_flow.rs`).
+  `/p:`, no password), the certificate pin a session is started with, that
+  a changed certificate is noticed, fingerprint parsing, the version gate
+  (`src/rdp/*/tests.rs`, `src/ui/tabs/rdp/tests.rs`,
+  `tests/rdp_tab_flow.rs`).
 - **Ghostty:** the engine suite
   (`src/terminal/ghostty/engine/tests/`) drives the FFI end to end and
   checks the C struct layouts; a `--no-default-features` run has none of
@@ -187,17 +189,19 @@ Highlights:
 
 Display-free: the recorder's pause arithmetic and report filtering, the
 notation (an exhaustive roundtrip over all byte pairs), the tap's ordering
-and arming, playback order, stop and a dropped terminal (`FakeBackend`),
-the editor's `Draft` operations and validation, and the store's CRUD.
-Under xvfb: the editor's rows and validation, the panel's
-list and toolbar, and a record-then-play roundtrip through a real VTE
-terminal, including a non-UTF-8 byte.
+and arming, playback order, stop, a dropped terminal and a connection that
+ends (`FakeBackend`), the editor's `Draft` operations and validation, and
+the store's CRUD. Under xvfb: the editor's rows and validation, the panel's
+list and toolbar, a playback that goes on while its tab is out of view and
+ends with that tab's connection, and a record-then-play roundtrip through a
+real VTE terminal, including a non-UTF-8 byte.
 
 ## Widget tests
 
 GTK binds to the first thread that initializes it, so every widget check
 in the library runs from one ignored test, `ui::gtk_tests::widgets`, under
-xvfb, with GLib warnings and criticals made fatal for each check. It
+xvfb. A check can make GLib warnings and criticals fatal while it runs
+(`FatalWarnings` in `src/ui/mod.rs`); most only print them. The test
 covers the challenge dialog, the host-key and RDP certificate dialogs
 (focus on the text, none of it selected), session dialog, the key setup
 dialog (clicked through against the flow tests' server), Tunnels dialog,

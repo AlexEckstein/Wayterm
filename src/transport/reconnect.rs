@@ -4,7 +4,10 @@
 //!
 //! The backoff delay applies before every attempt, the first included, so
 //! attempts land at 1s, 2s, 5s, 10s, then every 60s. Every connect error is
-//! retried except [`TransportError::Cancelled`], which ends the run.
+//! retried except [`TransportError::Cancelled`] and
+//! [`TransportError::HostKeyRejected`], which end the run; a policy with a
+//! limit on refused sign-ins also gives up at that many
+//! [`TransportError::AuthFailed`].
 
 use std::future::Future;
 use std::pin::Pin;
@@ -26,6 +29,10 @@ pub const BACKOFF_SCHEDULE: [Duration; 4] = [
 
 /// Every attempt past the schedule waits this long.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// The refused sign-in at which a run that retries on its own gives up:
+/// one a minute for as long as the tab is open could lock the account.
+pub const MAX_REFUSED_SIGN_INS: u32 = 3;
 
 /// Delay before attempt `attempt` (1-based; 0 is treated as 1).
 ///
@@ -51,19 +58,20 @@ pub enum ReconnectMode {
     Auto,
 }
 
-/// Retry policy for one tab; `max_attempts: None` retries while the tab is
-/// open.
+/// Retry policy for one tab. A run gives up at its `max_refusals`th refused
+/// sign-in ([`TransportError::AuthFailed`]); other failures do not count,
+/// and `None` retries while the tab is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReconnectPolicy {
     pub mode: ReconnectMode,
-    pub max_attempts: Option<u32>,
+    pub max_refusals: Option<u32>,
 }
 
 impl ReconnectPolicy {
     pub const fn new(mode: ReconnectMode) -> Self {
         Self {
             mode,
-            max_attempts: None,
+            max_refusals: None,
         }
     }
 
@@ -75,23 +83,24 @@ impl ReconnectPolicy {
         Self::new(ReconnectMode::Auto)
     }
 
-    /// Auto when the `reconnect_on_drop` setting is on, prompt otherwise.
+    /// Auto, giving up at [`MAX_REFUSED_SIGN_INS`], when the
+    /// `reconnect_on_drop` setting is on; prompt otherwise.
     pub const fn for_setting(reconnect_on_drop: bool) -> Self {
         if reconnect_on_drop {
-            Self::auto()
+            Self::auto().with_max_refusals(MAX_REFUSED_SIGN_INS)
         } else {
             Self::prompt()
         }
     }
 
-    pub const fn with_max_attempts(mut self, max_attempts: u32) -> Self {
-        self.max_attempts = Some(max_attempts);
+    pub const fn with_max_refusals(mut self, max_refusals: u32) -> Self {
+        self.max_refusals = Some(max_refusals);
         self
     }
 
-    /// May attempt number `attempt` (1-based) run?
-    pub fn allows_attempt(&self, attempt: u32) -> bool {
-        self.max_attempts.is_none_or(|max| attempt <= max)
+    /// May a run go on after `refusals` refused sign-ins?
+    pub fn allows_retry(&self, refusals: u32) -> bool {
+        self.max_refusals.is_none_or(|max| refusals < max)
     }
 }
 
@@ -172,12 +181,14 @@ impl ReconnectDriver {
         &self.policy
     }
 
-    /// Retry until connected, cancelled, declined, or out of attempts.
+    /// Retry until connected, cancelled, declined, or refused too often
+    /// ([`ReconnectOutcome::Exhausted`]).
     ///
     /// `confirm` is only consulted in prompt mode, where a missing responder
     /// declines rather than hanging. `state_tx`, when given, receives the
     /// status-bar transitions: `Reconnecting { attempt }` before each
     /// attempt, then `Connected`, or `Disconnected` when the run gives up.
+    /// One declined before its first attempt sends nothing.
     pub async fn run(
         &self,
         connect: ConnectFn,
@@ -200,14 +211,17 @@ impl ReconnectDriver {
         };
 
         let mut attempt = 1;
-        let mut last_error = String::from("attempt budget exhausted");
+        let mut refusals = 0;
+        // Replaced by the first failure; a run shows it only if its limit
+        // is zero.
+        let mut last_error = String::from("no sign-in allowed");
         loop {
             if self.is_cancelled() {
                 return cancelled();
             }
-            if !self.policy.allows_attempt(attempt) {
+            if !self.policy.allows_retry(refusals) {
                 let attempts = attempt - 1;
-                tracing::warn!(attempts, error = %last_error, "reconnect: out of attempts");
+                tracing::warn!(attempts, error = %last_error, "reconnect: sign-in refused, giving up");
                 emit(ReconnectEvent::Exhausted {
                     attempts,
                     error: last_error.clone(),
@@ -244,7 +258,11 @@ impl ReconnectDriver {
                 if !confirmed {
                     tracing::info!(attempt, "reconnect: declined at the prompt");
                     emit(ReconnectEvent::Declined { attempt });
-                    set_state(TransportState::Disconnected);
+                    // Before its first attempt a run has touched nothing,
+                    // and a tab asked by hand may still be connected.
+                    if attempt > 1 {
+                        set_state(TransportState::Disconnected);
+                    }
                     return ReconnectOutcome::Declined { attempt };
                 }
             }
@@ -263,7 +281,18 @@ impl ReconnectDriver {
                     set_state(TransportState::Disconnected);
                     return cancelled();
                 }
+                // A declined prompt: trying again would only raise the
+                // same warning (doc 03 §Reconnect).
+                Err(err @ TransportError::HostKeyRejected(_)) => {
+                    tracing::warn!(attempt, error = %err, "reconnect: host key rejected");
+                    emit(ReconnectEvent::Declined { attempt });
+                    set_state(TransportState::Disconnected);
+                    return ReconnectOutcome::Declined { attempt };
+                }
                 Err(err) => {
+                    if matches!(err, TransportError::AuthFailed(_)) {
+                        refusals += 1;
+                    }
                     last_error = err.to_string();
                     tracing::warn!(attempt, error = %last_error, "reconnect: attempt failed");
                     emit(ReconnectEvent::AttemptFailed {

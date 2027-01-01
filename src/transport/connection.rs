@@ -5,20 +5,26 @@
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use russh::client::{self, Handle, Msg};
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
-use russh::{Channel, ChannelId, Disconnect};
-use tokio::sync::Mutex;
+use russh::{Channel, ChannelId, ChannelMsg, Disconnect};
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::transport::auth::{AuthConfig, AuthOutcome, ChallengeResponder, authenticate_chain};
-use crate::transport::credentials::CredentialManager;
+use crate::transport::credentials::{CredentialManager, secret_types};
 use crate::transport::handshake::{HandshakeTimeout, ServerClock};
 use crate::transport::hostkey::{HostKeyDecision, HostKeyFacts, HostKeyVerifier};
-use crate::transport::keys::{KeyFile, inspect};
+use crate::transport::keys::{KeyError, KeyFile, inspect, unlock};
 use crate::transport::traffic::Traffic;
 use crate::transport::types::TransportError;
+
+/// How long the server gets to answer a subsystem request: what russh-sftp
+/// gives it for each request after that.
+const SUBSYSTEM_ANSWER: Duration = Duration::from_secs(10);
 
 /// The method a session uses, which decides what the chain tries
 /// (`auth_config`). Secrets are looked up through the
@@ -42,7 +48,11 @@ pub enum AuthMethod {
 /// One authenticated SSH session. Consumers hold an `Arc`; the supervisor
 /// disconnects it after the last one lets go.
 pub struct SshConnection {
-    handle: Mutex<Handle<AppClientHandler>>,
+    /// Written only to authenticate, which needs it exclusively. Everything
+    /// else reads: a channel open waits for the server's answer, and must
+    /// not make the other consumers wait with it. Shared with the task of
+    /// each open.
+    handle: Arc<RwLock<Handle<AppClientHandler>>>,
     host: String,
     port: u16,
     username: String,
@@ -50,6 +60,55 @@ pub struct SshConnection {
     /// `handle` so the session closes before its bastion is let go.
     jump: Option<Arc<SshConnection>>,
     traffic: Arc<Traffic>,
+    /// Cancelled when the connection is let go, which ends the channel opens
+    /// that are still waiting for an answer.
+    released: CancellationToken,
+}
+
+impl Drop for SshConnection {
+    fn drop(&mut self) {
+        self.released.cancel();
+    }
+}
+
+/// What a channel open asks the server for.
+enum Open {
+    Session,
+    DirectTcpip { host: String, port: u16 },
+}
+
+/// A channel on its way to its caller, from the confirmation of its open until
+/// it is set up. Closed if it is dropped on the way: one dropped without a
+/// close stays open on the server.
+pub(crate) struct Unclaimed(Option<Channel<Msg>>);
+
+impl Unclaimed {
+    /// The channel, to set it up while it is held here.
+    pub(crate) fn channel(&mut self) -> Result<&mut Channel<Msg>, TransportError> {
+        self.0.as_mut().ok_or_else(gone)
+    }
+
+    /// The channel for good: from here on, closing it is the caller's part.
+    pub(crate) fn claim(mut self) -> Result<Channel<Msg>, TransportError> {
+        self.0.take().ok_or_else(gone)
+    }
+}
+
+impl Drop for Unclaimed {
+    fn drop(&mut self) {
+        let channel = self.0.take();
+        if let (Some(channel), Ok(runtime)) = (channel, tokio::runtime::Handle::try_current()) {
+            runtime.spawn(async move {
+                let _ = channel.close().await;
+            });
+        }
+    }
+}
+
+/// Only a released connection has no channel to give, and no caller lives to
+/// see that: each one holds the connection.
+fn gone() -> TransportError {
+    TransportError::from_russh(russh::Error::Disconnect)
 }
 
 impl SshConnection {
@@ -60,12 +119,13 @@ impl SshConnection {
         username: String,
     ) -> Self {
         Self {
-            handle: Mutex::new(handle),
+            handle: Arc::new(RwLock::new(handle)),
             host,
             port,
             username,
             jump: None,
             traffic: Traffic::new(false),
+            released: CancellationToken::new(),
         }
     }
 
@@ -100,12 +160,13 @@ impl SshConnection {
     /// Shell/exec/PTY channels (`SSHTransport`, the SFTP sidebar's shell
     /// probes).
     pub async fn open_session_channel(&self) -> Result<Channel<Msg>, TransportError> {
-        self.handle
-            .lock()
-            .await
-            .channel_open_session()
-            .await
-            .map_err(TransportError::from_russh)
+        self.open_unclaimed_session().await?.claim()
+    }
+
+    /// The same, still held, for a caller with more to ask of the channel
+    /// before it has one to close.
+    pub(crate) async fn open_unclaimed_session(&self) -> Result<Unclaimed, TransportError> {
+        self.open(Open::Session).await
     }
 
     /// direct-tcpip channels for local forwards and jump hosts (doc 04
@@ -117,38 +178,91 @@ impl SshConnection {
         host: &str,
         port: u16,
     ) -> Result<Channel<Msg>, TransportError> {
-        self.handle
-            .lock()
-            .await
-            .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
-            .await
-            .map_err(TransportError::from_russh)
+        let host = host.to_string();
+        self.open(Open::DirectTcpip { host, port }).await?.claim()
+    }
+
+    /// Open a channel in a task of its own. A caller may give up while the
+    /// server still has to answer (a stopped forward, a cancelled or timed
+    /// out dial), and russh leaves a channel that is confirmed after that
+    /// open on the server. The task sees the open through and closes such a
+    /// channel. It holds the russh handle but not this connection, and ends
+    /// when the connection is let go.
+    async fn open(&self, request: Open) -> Result<Unclaimed, TransportError> {
+        let handle = Arc::clone(&self.handle);
+        let released = self.released.clone();
+        let opening = tokio::spawn(async move {
+            let open = async {
+                let handle = handle.read().await;
+                let opened = match request {
+                    Open::Session => handle.channel_open_session().await,
+                    Open::DirectTcpip { host, port } => {
+                        handle
+                            .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+                            .await
+                    }
+                };
+                opened.map(|channel| Unclaimed(Some(channel)))
+            };
+            released.run_until_cancelled(open).await
+        });
+        match opening.await {
+            Ok(Some(opened)) => opened.map_err(TransportError::from_russh),
+            // `None` once released.
+            Ok(None) => Err(gone()),
+            Err(failed) => Err(TransportError::ChannelError(failed.to_string())),
+        }
     }
 
     /// A session channel with the `sftp` subsystem requested; the SFTP task
-    /// turns it into a session with `into_stream()` (doc 07).
+    /// turns it into a session with `into_stream()` (doc 07). A server that
+    /// refuses the subsystem is an error.
     pub async fn open_sftp_channel(&self) -> Result<Channel<Msg>, TransportError> {
-        let channel = self.open_session_channel().await?;
+        // Held until the answer is in, so that a caller which gives up while it
+        // is owed, or a refusal, closes the channel.
+        let mut opened = self.open_unclaimed_session().await?;
+        let channel = opened.channel()?;
         channel
             .request_subsystem(true, "sftp")
             .await
             .map_err(TransportError::from_russh)?;
-        Ok(channel)
+        // Read here, since the stream the channel becomes drops the answer.
+        // Nothing else is due before it: the client speaks SFTP first.
+        let answer = tokio::time::timeout(SUBSYSTEM_ANSWER, async {
+            loop {
+                match channel.wait().await {
+                    Some(ChannelMsg::Success) => return Ok(()),
+                    Some(ChannelMsg::Failure) => {
+                        return Err("the server refused the sftp subsystem");
+                    }
+                    Some(ChannelMsg::Close) | None => {
+                        return Err("the channel closed before the sftp subsystem started");
+                    }
+                    Some(_) => {}
+                }
+            }
+        })
+        .await;
+        // No answer at all is left to the SFTP handshake.
+        if let Ok(Err(why)) = answer {
+            return Err(TransportError::ChannelError(why.into()));
+        }
+        opened.claim()
     }
 
     /// Whether the session has ended: a server disconnect, or a dead link
-    /// caught by keepalives (doc 04 §Keepalives). A handle busy in another
-    /// call counts as open.
+    /// caught by keepalives (doc 04 §Keepalives). A session still
+    /// authenticating counts as open.
     pub fn is_closed(&self) -> bool {
         self.handle
-            .try_lock()
+            .try_read()
             .is_ok_and(|handle| handle.is_closed())
     }
 
     pub async fn disconnect(&self) -> Result<(), TransportError> {
         tracing::info!(host = %self.host, port = self.port, "disconnecting");
         self.handle
-            .lock()
+            .read()
             .await
             .disconnect(Disconnect::ByApplication, "", "English")
             .await
@@ -180,7 +294,7 @@ impl SshConnection {
                 "authentication cancelled at a credential prompt"
             );
         })?;
-        let mut handle = self.handle.lock().await;
+        let mut handle = self.handle.write().await;
         let outcome = authenticate_chain(&mut handle, &self.username, &config)
             .await
             .inspect_err(|err| {
@@ -226,9 +340,10 @@ impl fmt::Debug for SshConnection {
 }
 
 /// Turn the preferred method into the chain's inputs. A key passphrase is
-/// looked up here; a prompt for it the user cancels aborts the connect with
-/// [`TransportError::Cancelled`] instead of falling through to a failure
-/// screen. The chain looks the password up itself, when it needs one.
+/// looked up here ([`key_passphrase`]); a prompt for it the user cancels
+/// aborts the connect with [`TransportError::Cancelled`] instead of falling
+/// through to a failure screen. The chain looks the password up itself, when
+/// it needs one.
 pub(crate) fn auth_config<'a>(
     method: &AuthMethod,
     creds: &'a CredentialManager,
@@ -251,11 +366,7 @@ pub(crate) fn auth_config<'a>(
                 Some(pw) => Some(Zeroizing::new(pw.as_bytes().to_vec())),
                 // Only an encrypted key prompts; nothing can rescue a
                 // missing or corrupt one.
-                None if key_needs_passphrase(path) => Some(
-                    creds
-                        .lookup(creds.session_id(), "key_passphrase")
-                        .ok_or(TransportError::Cancelled)?,
-                ),
+                None if key_needs_passphrase(path) => Some(key_passphrase(path, creds)?),
                 None => None,
             };
         }
@@ -277,6 +388,30 @@ fn key_needs_passphrase(path: &str) -> bool {
             ..
         }
     )
+}
+
+/// The passphrase of the encrypted key at `path`: a saved one that opens it,
+/// else what the user types, asked once. That is neither checked here nor
+/// saved.
+fn key_passphrase(
+    path: &str,
+    creds: &CredentialManager,
+) -> Result<Zeroizing<Vec<u8>>, TransportError> {
+    creds
+        .lookup_saved(secret_types::KEY_PASSPHRASE)
+        .map(|saved| saved.secret)
+        .filter(|saved| !is_wrong_passphrase(path, saved))
+        .or_else(|| creds.ask(secret_types::KEY_PASSPHRASE))
+        .ok_or(TransportError::Cancelled)
+}
+
+/// Whether `passphrase` fails to open the key at `path`. A file that cannot
+/// be read or holds no usable key is not the passphrase's fault: the chain
+/// reports it.
+fn is_wrong_passphrase(path: &str, passphrase: &[u8]) -> bool {
+    // As the chain reads it.
+    let text = Zeroizing::new(String::from_utf8_lossy(passphrase).into_owned());
+    matches!(unlock(Path::new(path), Some(&text)), Err(KeyError::Locked))
 }
 
 /// Why a dial ended during key exchange, as the handler saw it.
@@ -355,7 +490,23 @@ impl client::Handler for AppClientHandler {
             key_type: key.algorithm().to_string(),
             fingerprint_sha256: key.fingerprint(HashAlg::Sha256).to_string(),
         };
-        match self.clock.paused(|| self.verifier.verify(&facts, key)) {
+        // The verifier may wait on the user for as long as they take, and
+        // this task shares its worker thread with every other session's I/O,
+        // so it runs on the blocking pool. The clock stops for all of it.
+        let decision = {
+            let _paused = self.clock.pause();
+            let verifier = self.verifier.clone();
+            let deciding = verifier.session_keys().deciding();
+            let (asked, key) = (facts.clone(), key.clone());
+            tokio::task::spawn_blocking(move || {
+                let _deciding = deciding;
+                verifier.verify(&asked, &key)
+            })
+            .await
+            // A prompt that panicked gave no answer to trust.
+            .unwrap_or(HostKeyDecision::Reject)
+        };
+        match decision {
             HostKeyDecision::Accept
             | HostKeyDecision::AcceptAndSave
             | HostKeyDecision::AcceptAndSaveSession => Ok(true),
@@ -407,9 +558,12 @@ impl client::Handler for AppClientHandler {
 mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use russh::keys::load_secret_key;
 
     use super::*;
-    use crate::transport::credentials::PromptSource;
+    use crate::transport::credentials::{CredentialSource, PromptSource};
 
     const SESSION: &str = "42";
 
@@ -505,6 +659,70 @@ mod tests {
 
         let config = auth_config(&key("/nonexistent-wayterm-key"), &creds, None).unwrap();
         assert!(config.key_passphrase.is_none(), "unreadable key: no prompt");
+    }
+
+    /// A source that answers without asking, as the keyring does.
+    struct Saved(&'static [u8]);
+
+    impl CredentialSource for Saved {
+        fn lookup(&self, _: &str, _: &str) -> Option<Zeroizing<Vec<u8>>> {
+            Some(Zeroizing::new(self.0.to_vec()))
+        }
+
+        fn source_name(&self) -> &str {
+            "saved"
+        }
+    }
+
+    /// `saved` in a saved source, then a prompt answering `typed`, and how
+    /// often it was asked.
+    fn saved_then_prompt(
+        saved: &'static [u8],
+        typed: Option<&'static [u8]>,
+    ) -> (CredentialManager, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let prompt = PromptSource::new(Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            typed.map(|typed| Zeroizing::new(typed.to_vec()))
+        }));
+        let sources: Vec<Box<dyn CredentialSource>> =
+            vec![Box::new(Saved(saved)), Box::new(prompt)];
+        (CredentialManager::for_session(SESSION, sources), asked)
+    }
+
+    /// The key's passphrase was changed, with `ssh-keygen -p` say, since it
+    /// was saved.
+    #[test]
+    fn a_saved_passphrase_that_does_not_open_the_key_is_asked_for_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = generate_test_key(dir.path(), "new-secret") else {
+            eprintln!("ssh-keygen unavailable; skipping");
+            return;
+        };
+        let method = key(path.to_string_lossy());
+        let passphrase = |creds: &CredentialManager| {
+            let config = auth_config(&method, creds, None)?;
+            let secret = config.key_passphrase.expect("an encrypted key");
+            Ok::<_, TransportError>(String::from_utf8(secret.to_vec()).unwrap())
+        };
+
+        let (creds, asked) = saved_then_prompt(b"old-secret", Some(b"new-secret"));
+        let typed = passphrase(&creds).unwrap();
+        load_secret_key(&path, Some(&typed)).expect("the key loads");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        let (creds, asked) = saved_then_prompt(b"new-secret", None);
+        assert_eq!(passphrase(&creds).unwrap(), "new-secret");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "it opens the key");
+
+        // One question: a wrong answer is the chain's to report.
+        let (creds, asked) = saved_then_prompt(b"old-secret", Some(b"wrong-too"));
+        assert_eq!(passphrase(&creds).unwrap(), "wrong-too");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        let (creds, _) = saved_then_prompt(b"old-secret", None);
+        assert!(matches!(passphrase(&creds), Err(TransportError::Cancelled)));
     }
 
     #[test]

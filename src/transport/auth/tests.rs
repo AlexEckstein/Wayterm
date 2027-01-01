@@ -3,6 +3,7 @@
 //! in temp directories, keyrings in memory.
 
 use std::collections::VecDeque;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -81,6 +82,10 @@ struct Script {
     /// Stop offering a method once it has rejected something.
     drops_rejected: bool,
     accepts_key: Option<PublicKey>,
+    /// Methods still required after the accepted key.
+    then_after_key: Option<MethodKind>,
+    /// The key accepted next, when a key is what is still required.
+    second_key: Option<PublicKey>,
     /// The hash an accepted RSA key must be offered with.
     rsa_hash: Option<HashAlg>,
     /// What `server-sig-algs` says of RSA; by default it is not sent.
@@ -176,7 +181,15 @@ impl server::Handler for Server {
         _: &str,
         _: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        Ok(Auth::Accept)
+        let Some(method) = self.script.then_after_key.take() else {
+            return Ok(Auth::Accept);
+        };
+        self.script.accepts_key = self.script.second_key.take();
+        self.offers = MethodSet::from(&[method][..]);
+        Ok(Auth::Reject {
+            proceed_with_methods: Some(self.offers.clone()),
+            partial_success: true,
+        })
     }
 
     async fn auth_keyboard_interactive<'a>(
@@ -1097,6 +1110,53 @@ async fn keys_stop_when_the_server_takes_no_more() {
     }
 }
 
+/// `AuthenticationMethods publickey,publickey`: the server lists `publickey`
+/// again after the first key, and so gets the next one, from the agent or the
+/// default key files, within the three offers.
+#[tokio::test]
+async fn a_password_session_gives_a_second_key_to_a_server_that_wants_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (random_key(), random_key());
+    let script = Script {
+        offers: vec![KEY],
+        accepts_key: Some(first.public_key().clone()),
+        then_after_key: Some(KEY),
+        second_key: Some(second.public_key().clone()),
+        ..Script::default()
+    };
+    let agent = vec![first.clone(), second.clone()];
+    let files = [("id_ed25519", &first), ("id_ecdsa", &second)];
+    let fourth = vec![first.clone(), random_key(), random_key(), second.clone()];
+    for (name, keys, signs_in) in [
+        ("agent", identities(&dir.path().join("a"), agent, &[]), true),
+        (
+            "files",
+            identities(&dir.path().join("f"), vec![], &files),
+            true,
+        ),
+        (
+            "fourth",
+            identities(&dir.path().join("4"), fourth, &[]),
+            false,
+        ),
+    ] {
+        let (result, log) = Attempt {
+            script: script.clone(),
+            identities: keys,
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        if signs_in {
+            result.unwrap();
+            assert_eq!(log, ["key", "key"], "{name}");
+        } else {
+            failure(result);
+            assert_eq!(log, ["key", "key", "key"], "{name}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn cancelling_a_prompt_cancels_the_connect() {
     let dir = tempfile::tempdir().unwrap();
@@ -1174,6 +1234,171 @@ async fn an_agent_session_without_an_agent_says_so() {
         log.is_empty(),
         "key files are not the agent method: {log:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Key paths that are no key file
+// ---------------------------------------------------------------------------
+
+fn make_fifo(path: &Path) {
+    let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: `name` is a valid C string for the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+}
+
+/// `attempt` on a thread and runtime of its own, since opening a FIFO blocks
+/// the thread that does it. Past five seconds the write end of `fifo` is
+/// opened, which lets that thread go, and the test fails.
+fn sign_in_within_5s(attempt: Attempt, fifo: &Path) -> (Result<(), TransportError>, Vec<String>) {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        done.send(runtime.block_on(attempt.run()))
+    });
+    let waited = finished.recv_timeout(std::time::Duration::from_secs(5));
+    waited.unwrap_or_else(|err| {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo);
+        panic!("the sign-in did not end: {err}")
+    })
+}
+
+/// A key path can come from an imported file. A FIFO there would hold the dial
+/// in `open` for good, and a device such as /dev/zero would be read until
+/// memory runs out.
+#[test]
+fn a_key_path_that_is_no_key_file_fails_the_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fifo");
+    make_fifo(&fifo);
+    let large = dir.path().join("large");
+    let file = std::fs::File::create(&large).unwrap();
+    file.set_len(2 * 1024 * 1024).unwrap();
+    for (path, why) in [(&fifo, "not a regular file"), (&large, "too large")] {
+        let attempt = Attempt {
+            script: Script {
+                offers: vec![KEY],
+                ..Script::default()
+            },
+            key_path: Some(path.clone()),
+            ..Attempt::default()
+        };
+        let (result, log) = sign_in_within_5s(attempt, &fifo);
+        let reason = failure(result);
+        assert!(reason.starts_with("publickey: load key "), "{reason}");
+        assert!(reason.contains(why), "{reason}");
+        assert!(log.is_empty(), "{log:?}");
+    }
+}
+
+/// The same for the default key files, which a password session reads unasked.
+#[test]
+fn a_default_key_file_that_is_no_file_is_passed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let identities = identities(dir.path(), vec![], &[("id_ecdsa", &key)]);
+    let fifo = dir.path().join("ssh/id_ed25519");
+    make_fifo(&fifo);
+    let attempt = Attempt {
+        script: Script {
+            accepts_key: Some(key.public_key().clone()),
+            ..password_server()
+        },
+        identities,
+        ..Attempt::default()
+    };
+    let (result, log) = sign_in_within_5s(attempt, &fifo);
+    result.unwrap();
+    assert_eq!(log, ["key"]);
+}
+
+/// `AuthenticationMethods publickey,password`: the server takes the key, and
+/// no further key is what it wants.
+#[tokio::test]
+async fn an_agent_session_names_the_second_factor_the_server_wants() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys: Vec<PrivateKey> = (0..3).map(|_| random_key()).collect();
+    let (result, log) = Attempt {
+        script: Script {
+            offers: vec![KEY],
+            accepts_key: Some(keys[0].public_key().clone()),
+            then_after_key: Some(PASSWORD),
+            ..Script::default()
+        },
+        identities: identities(dir.path(), keys, &[]),
+        agent_session: true,
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    assert_eq!(
+        failure(result),
+        "agent: the server takes the key but wants another factor too"
+    );
+    assert_eq!(log, ["key"]);
+}
+
+/// `AuthenticationMethods publickey,publickey`: the server lists `publickey`
+/// again, so the next key is its second factor, if the agent has it.
+#[tokio::test]
+async fn an_agent_session_gives_a_second_key_to_a_server_that_wants_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (random_key(), random_key());
+    for has_second in [true, false] {
+        let other = if has_second {
+            second.clone()
+        } else {
+            random_key()
+        };
+        let (result, log) = Attempt {
+            script: Script {
+                offers: vec![KEY],
+                accepts_key: Some(first.public_key().clone()),
+                then_after_key: Some(KEY),
+                second_key: Some(second.public_key().clone()),
+                ..Script::default()
+            },
+            identities: identities(
+                &dir.path().join(has_second.to_string()),
+                vec![first.clone(), other],
+                &[],
+            ),
+            agent_session: true,
+            ..Attempt::default()
+        }
+        .run()
+        .await;
+        if has_second {
+            result.unwrap();
+        } else {
+            let reason = failure(result);
+            assert!(reason.contains("wants another factor"), "{reason}");
+        }
+        assert_eq!(log, ["key", "key"]);
+    }
+}
+
+#[tokio::test]
+async fn an_agent_session_stops_when_the_server_takes_no_more_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let (result, log) = Attempt {
+        script: Script {
+            drops_rejected: true,
+            ..password_server()
+        },
+        identities: identities(dir.path(), vec![random_key(), random_key()], &[]),
+        agent_session: true,
+        ..Attempt::default()
+    }
+    .run()
+    .await;
+    assert_eq!(failure(result), "agent: no identity accepted by server");
+    assert_eq!(log, ["key"]);
 }
 
 /// OpenSSL's container for an encrypted key, which russh does not report as

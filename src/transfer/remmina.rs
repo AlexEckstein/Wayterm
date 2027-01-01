@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 
-use super::{FolderSet, ImportReport, Parsed, split_server};
-use crate::store::model::{AuthMethod, SessionConfig, SessionType};
+use super::{FolderSet, ImportError, ImportReport, Parsed, split_server};
+use crate::store::model::{AuthMethod, RDP_COLOR_DEPTHS, SessionConfig, SessionType};
 
 /// Remmina keys that hold a secret (encrypted or not).
 const SECRET_KEYS: [&str; 6] = [
@@ -18,7 +18,33 @@ const SECRET_KEYS: [&str; 6] = [
     "gateway_password",
 ];
 
-pub fn parse(text: &str) -> Parsed {
+/// The value a key file line stands for: Remmina writes GLib key files,
+/// whose escapes are `\s`, `\n`, `\t`, `\r` and `\\`. Any other backslash
+/// stays as it is written.
+fn unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            other => {
+                out.push('\\');
+                out.extend(other);
+            }
+        }
+    }
+    out
+}
+
+pub fn parse(text: &str) -> Result<Parsed, ImportError> {
     let mut report = ImportReport::default();
     let mut fields: HashMap<String, String> = HashMap::new();
     let mut section: Option<String> = None;
@@ -41,7 +67,7 @@ pub fn parse(text: &str) -> Parsed {
             }
             continue;
         }
-        fields.entry(key).or_insert_with(|| value.to_string());
+        fields.entry(key).or_insert_with(|| unescape(value));
     }
 
     let get = |key: &str| {
@@ -65,7 +91,7 @@ pub fn parse(text: &str) -> Parsed {
             report.warn(format!(
                 "{name}: protocol \"{other}\" is not supported, skipped"
             ));
-            return (Vec::new(), Vec::new(), report);
+            return Ok((Vec::new(), Vec::new(), report));
         }
     };
     if protocol == "SFTP" {
@@ -74,10 +100,16 @@ pub fn parse(text: &str) -> Parsed {
     let Some(server) = server else {
         report.skipped += 1;
         report.warn(format!("{name}: no server, skipped"));
-        return (Vec::new(), Vec::new(), report);
+        return Ok((Vec::new(), Vec::new(), report));
     };
 
     let (server_user, host, port) = split_server(server);
+    // `user@` and `:22` name no host.
+    if host.trim().is_empty() {
+        report.skipped += 1;
+        report.warn(format!("{name}: no host, skipped"));
+        return Ok((Vec::new(), Vec::new(), report));
+    }
     let port = port.unwrap_or_else(|text| {
         report.warn(format!(
             "{name}: port in \"{text}\" is not a number, ignored"
@@ -85,9 +117,10 @@ pub fn parse(text: &str) -> Parsed {
         None
     });
     let mut folders = FolderSet::default();
-    let folder = get("group")
-        .or(get("groups"))
-        .and_then(|g| folders.ensure(g.split('/')));
+    let folder = match get("group").or(get("groups")) {
+        Some(g) => folders.ensure(g.split('/'))?,
+        None => None,
+    };
     let mut session = SessionConfig {
         name: name.clone(),
         session_type: session_type.clone(),
@@ -121,9 +154,27 @@ pub fn parse(text: &str) -> Parsed {
         }
         SessionType::RDP => {
             session.rdp_domain = get("domain").map(str::to_string);
-            session.rdp_width = get("resolution_width").and_then(|v| v.parse().ok());
-            session.rdp_height = get("resolution_height").and_then(|v| v.parse().ok());
-            session.rdp_color_depth = get("colordepth").and_then(|v| v.parse().ok());
+            // A size of zero is no size: the session keeps the default one.
+            let size = |key: &str| get(key).and_then(|v| v.parse().ok()).filter(|&n| n > 0);
+            session.rdp_width = size("resolution_width");
+            session.rdp_height = size("resolution_height");
+            match get("colordepth") {
+                // "Automatic", the default of a new install: no depth is set.
+                None | Some("99") => {}
+                // Remmina's other kinds of 32-bit color.
+                Some("0" | "63" | "64" | "65" | "66") => session.rdp_color_depth = Some(32),
+                Some(value) => {
+                    session.rdp_color_depth = value
+                        .parse()
+                        .ok()
+                        .filter(|depth| RDP_COLOR_DEPTHS.contains(depth));
+                    if session.rdp_color_depth.is_none() {
+                        report.warn(format!(
+                            "{name}: colordepth {value} has no Wayterm equivalent, ignored"
+                        ));
+                    }
+                }
+            }
         }
         _ => {
             session.vnc_color_depth = get("colordepth").and_then(|v| v.parse().ok());
@@ -132,7 +183,7 @@ pub fn parse(text: &str) -> Parsed {
     if get("ssh_tunnel_enabled") == Some("1") {
         report.warn(format!("{name}: SSH tunnel settings not imported"));
     }
-    (folders.folders, vec![session], report)
+    Ok((folders.folders, vec![session], report))
 }
 
 #[cfg(test)]
@@ -141,7 +192,7 @@ mod tests {
 
     #[test]
     fn unsupported_protocol_is_skipped() {
-        let (_, sessions, report) = parse("[remmina]\nname=x\nprotocol=SPICE\nserver=h\n");
+        let (_, sessions, report) = parse("[remmina]\nname=x\nprotocol=SPICE\nserver=h\n").unwrap();
         assert!(sessions.is_empty());
         assert_eq!(report.skipped, 1);
         assert!(report.warnings[0].text.contains("SPICE"));
@@ -149,8 +200,21 @@ mod tests {
 
     #[test]
     fn missing_server_is_skipped() {
-        let (_, sessions, report) = parse("[remmina]\nname=x\nprotocol=SSH\n");
+        let (_, sessions, report) = parse("[remmina]\nname=x\nprotocol=SSH\n").unwrap();
         assert!(sessions.is_empty());
         assert_eq!(report.skipped, 1);
+    }
+
+    #[test]
+    fn server_without_a_host_is_skipped() {
+        for server in ["user@", ":22"] {
+            let (_, sessions, report) = parse(&format!(
+                "[remmina]\nname=x\nprotocol=SSH\nserver={server}\n"
+            ))
+            .unwrap();
+            assert!(sessions.is_empty(), "{server}");
+            assert_eq!(report.skipped, 1, "{server}");
+            assert_eq!(report.warnings[0].text, "x: no host, skipped", "{server}");
+        }
     }
 }

@@ -199,6 +199,40 @@ async fn only_regular_files_are_copied() {
     }
 }
 
+#[tokio::test]
+async fn a_copy_is_logged_under_this_modules_name() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("from"), b"data").unwrap();
+    let (buffer, guard) = crate::logging::tests::capture(None);
+    let client = SftpClient::local();
+    let copied = copy(&client, true, &dir.join("from"), &dir.join("to")).await;
+    assert_eq!(copied, Ok(4));
+    let failed = copy(&client, false, &dir.join("gone"), &dir.join("back")).await;
+    failed.unwrap_err();
+    drop(guard);
+
+    let output = buffer.contents();
+    let logged = |message: &str| {
+        let line = output.lines().find(|line| line.contains(message));
+        let line = line.unwrap_or_else(|| panic!("no {message:?} in {output:?}"));
+        assert!(line.contains("wayterm::sftp::local"), "{line}");
+        line
+    };
+    let started = logged("transfer started");
+    for field in [
+        "direction=upload".to_string(),
+        format!("local={}", text_of(&dir.join("from"))),
+        format!("remote={}", text_of(&dir.join("to"))),
+    ] {
+        assert!(started.contains(&field), "no {field} in {started}");
+    }
+    assert!(logged("transfer finished").contains("bytes=4"));
+    let failed = logged("transfer failed");
+    assert!(failed.contains("WARN"), "{failed}");
+    assert!(failed.contains("direction=download"), "{failed}");
+}
+
 /// Creating the target first would empty the file being read.
 #[tokio::test]
 async fn a_file_is_never_copied_onto_itself() {
@@ -229,4 +263,50 @@ async fn shutdown_ends_the_task_unanswered() {
     let _ = client.request(SftpCommand::Cd { path, reply }).await;
     let gone = timeout(Duration::from_secs(5), rx).await.expect("no end");
     assert!(gone.is_err(), "a stopped task answered");
+}
+
+/// A listing that waits for the blocking pool, as one of a hung file system
+/// does: the pool has one thread, and something else holds it.
+#[test]
+fn a_cancel_does_not_wait_for_a_listing() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("file"), b"data").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || held.recv());
+        let client = SftpClient::local();
+
+        let (progress, _samples) = mpsc::channel(4);
+        let (reply, copied) = oneshot::channel();
+        let transfer_id = client.next_transfer_id();
+        let cmd = SftpCommand::Upload {
+            transfer_id,
+            local_path: text_of(&dir.join("file")),
+            remote_path: text_of(&dir.join("copy")),
+            progress,
+            reply,
+        };
+        client.request(cmd).await.unwrap();
+        let (reply, listing) = oneshot::channel();
+        let path = text_of(dir);
+        client
+            .request(SftpCommand::Cd { path, reply })
+            .await
+            .unwrap();
+        client
+            .request(SftpCommand::Cancel { transfer_id })
+            .await
+            .unwrap();
+
+        assert_eq!(answer(copied).await, Err("transfer cancelled".into()));
+        release.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        answer(listing).await.expect("the listing was left to run");
+    });
 }

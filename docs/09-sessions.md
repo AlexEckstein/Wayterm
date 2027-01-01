@@ -5,15 +5,18 @@ session tree that shows them, the session dialog that edits them, and
 their icons. Credentials never live here (doc 05); the settings rows in the
 same database are doc 13 §Settings rows.
 
-Code: `src/store/` (`db.rs` the store, `model.rs` the row types),
-`src/ui/panels/session_tree.rs`, `src/ui/dialogs/session.rs` with
-`session/model.rs`, `session/key_file.rs` and `session/secret.rs`,
-`src/ui/dialogs/folder.rs`, `src/ui/icons.rs`.
+Code: `src/store/` (`db.rs` the store, `model.rs` the row types, `tree.rs`
+the folder and session walks), `src/ui/panels/session_tree.rs` with
+`session_tree/model.rs`, `src/ui/dialogs/session.rs` with
+`session/model.rs`, `session/form.rs`, `session/groups.rs`, `session/jump.rs`,
+`session/key_file.rs` and `session/secret.rs`, `src/ui/dialogs/folder.rs`,
+`src/ui/icons.rs`.
 
 ## Database
 
 One SQLite database, `$XDG_DATA_HOME/wayterm/wayterm.sqlite3` (default
-`~/.local/share/wayterm/`), through `rusqlite`. It holds folders,
+`~/.local/share/wayterm/`; an empty or relative `XDG_DATA_HOME` counts as
+unset), through `rusqlite`. It holds folders,
 sessions, hotkey overrides (doc 11 §Persistence), settings (doc 13),
 macros (doc 12), RDP certificate trust (doc 08 §Certificates) and the
 open-tab list (doc 03 §Restoring tabs). The UI shares one `SessionStore`
@@ -181,12 +184,14 @@ sessions — each with its icon.
   on folders; New Session, Edit Session, Clone Session, Delete Session on
   sessions, and on SSH sessions without a usable key **Set Up Key Login…**
   (doc 04 §Key setup).
+  New Folder trims the name, and creates nothing for a blank one.
   Deletes ask first.
 - **Activate** (double-click, Return): a session opens in a new tab; a
   folder expands or collapses.
 - **Drag and drop:** dragging a session or folder onto a folder moves it
   there (a folder brings its contents); dropping on a session joins that
-  session's folder; dropping below the rows moves to the root. A folder
+  session's folder; dropping below the rows moves to the root, and only
+  there: the padding around a row takes no drop. A folder
   never moves into itself or one of its sub-folders
   (`SessionStore::move_folder` refuses). Drags carry their own GType, so
   only drags from this tree are accepted.
@@ -194,7 +199,15 @@ sessions — each with its icon.
   without the id or connection history; keyring secrets stay with the
   original, and the copy trusts the original's host keys.
 - **Delete** also removes the session's keyring entries (doc 05 §Saving
-  and deleting).
+  and deleting), off the UI thread: the window does not wait for a keyring
+  that waits to be unlocked.
+- **Failures:** a folder change, a move, a clone or a delete that the store
+  refuses shows an alert; the session dialog shows its own (below). A folder
+  or session that cannot be read is logged with its id and left out of the
+  tree, a folder with all it holds; the rest is listed as usual, and the
+  jump host picker offers every session that can be read, in whatever
+  folder. An alert also says why an editor cannot open: what it needs cannot
+  be read, a session's jump host included.
 - The session-tree shortcuts (`edit_session`, `duplicate_session`,
   `delete_session`, `connect_session`) act on the selected row (doc 11
   §Handlers).
@@ -220,7 +233,8 @@ and is display-free; the GTK part only gathers `DialogFields`.
     as `~/…`. While the file is a key without a passphrase, an empty
     passphrase field takes none. Any other method hides the key file and
     keeps the stored path; jump host (only
-    SSH sessions that do not themselves jump; depth > 1 and self-jump are
+    SSH sessions that do not themselves jump, and none for a session that
+    another jumps through: depth > 1 and self-jump are
     refused); forward rules (the Tunnels dialog's editor, doc 04
     §Tunnels dialog); tmux toggle and name (doc 04 §Tmux session
     persistence); **Compress traffic** (`ssh_options.compression`, doc 04
@@ -244,9 +258,17 @@ and is display-free; the GTK part only gathers `DialogFields`.
   back unchanged. Both columns store as picked whatever the type, like the
   tmux ones.
 - OK validates and saves; errors (an unparsable forward rule, a bad
-  resolution, a jump chain) show inline and keep the dialog open.
-- The fields scroll, with OK, Cancel and a keyring error kept in view
-  below them. The port and baud spins ignore the mouse wheel, so
+  resolution, a jump chain) show inline, scrolled into view, and keep the
+  dialog open. That
+  includes a stored jump host that can no longer be one (it has a jump
+  host of its own now, or is not SSH any more, which the picker says beside
+  its name): OK waits for another, or for none. A deleted jump host is
+  cleared on save. An SSH session that another jumps through cannot take
+  another type: OK names a session behind it. What a hidden group
+  holds is neither checked nor stored. When the save itself fails, the
+  dialog stays open with the reason, and nothing is written to the keyring.
+- The fields scroll, with OK, Cancel and a save or keyring error kept in
+  view below them. The port and baud spins ignore the mouse wheel, so
   scrolling over one moves the dialog rather than the value.
 
 ## Folders
@@ -300,6 +322,11 @@ and a reset to the default.
   is, so a later change to a table's columns needs its own step for
   databases created before it.
 - `sort_order` is never edited: siblings sort by name.
+- A folder or session that cannot be read is missing from the tree with no
+  notice there, only in the log. One such folder also keeps the session
+  dialog from opening, as a session of a folder it did not offer would be
+  saved to the root; one such row of either kind fails the JSON export as a
+  whole, so that no backup is silently incomplete.
 - The dialog edits none of `font_family`, `font_size`,
   `opacity`, `ssh_options` beyond its `compression`, `host_key_policy`,
   `host_keys`, `vnc_options` or `vnc_color_depth`; imports and JSON

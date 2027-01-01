@@ -12,7 +12,9 @@ use zeroize::Zeroizing;
 
 use super::model::{auth_index_for, session_type_from_index};
 use crate::store::model::AuthMethod;
-use crate::transport::credentials::CredentialError;
+use crate::transport::credentials::{
+    CredentialError, CredentialSource, KeyringSource, secret_types,
+};
 
 /// A secret an SSH auth method can keep in the keyring.
 #[derive(Debug, PartialEq)]
@@ -24,13 +26,13 @@ pub(super) struct SshSecret {
 }
 
 pub(super) const PASSWORD: SshSecret = SshSecret {
-    secret_type: "password",
+    secret_type: secret_types::PASSWORD,
     method: AuthMethod::Password,
     noun: "password",
     label: "Password:",
 };
 pub(super) const KEY_PASSPHRASE: SshSecret = SshSecret {
-    secret_type: "key_passphrase",
+    secret_type: secret_types::KEY_PASSPHRASE,
     method: AuthMethod::Key,
     noun: "passphrase",
     label: "Passphrase:",
@@ -137,6 +139,34 @@ pub struct SecretActions {
 }
 
 impl SecretActions {
+    /// The OS keyring's actions.
+    pub fn keyring() -> Self {
+        SecretActions {
+            is_saved: Arc::new(|id, name, secret_type| {
+                let id = id.to_string();
+                KeyringSource::new(&id, name)
+                    .contains(&id, secret_type)
+                    .unwrap_or_else(|err| {
+                        tracing::debug!(
+                            session = %id,
+                            secret_type,
+                            error = %err,
+                            "cannot tell whether a secret is saved"
+                        );
+                        false
+                    })
+            }),
+            store: Arc::new(|id, name, secret_type, secret| {
+                let id = id.to_string();
+                KeyringSource::new(&id, name).store(&id, name, secret_type, secret)
+            }),
+            forget: Arc::new(|id, name, secret_type| {
+                let id = id.to_string();
+                KeyringSource::new(&id, name).delete_entry(&id, secret_type)
+            }),
+        }
+    }
+
     /// Carry out `change` for the session saved as `id`; an error is the
     /// line to show.
     pub(super) fn apply(

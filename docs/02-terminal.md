@@ -69,10 +69,10 @@ orchestration decision.
 
 ## Backend selection
 
-`create_terminal_for(kind)` builds the backend and its event channel
-together and returns a `TerminalHandle { backend, events }`; the receiver
-goes to the transport pump (doc 03 §Wiring). `create_terminal()` builds the
-installed preference.
+`create_terminal_for(kind)` (`src/terminal/factory.rs`) builds the
+backend and its event channel together and returns a `TerminalHandle
+{ backend, events }`; the receiver goes to the transport pump (doc 03
+§Wiring). `create_terminal()` builds the installed preference.
 
 - VTE is the default and the fallback.
 - Settings' General page shows a "Ghostty terminal" check box that
@@ -110,10 +110,18 @@ through an `IdleSender` (`src/backpressure.rs`):
    until the queue is empty — then it ends.
 
 Nothing runs while the channel stays full. A new event always queues
-behind parked ones, so order holds. Nothing is dropped unless the pump is
-gone; then the queue is cleared and the drain stops. Keystrokes take the
-fast path; large pastes exercise the queue. The SFTP sidebar sends its
-commands the same way (doc 07 §Commands).
+behind parked ones, so order holds. When the pump is gone the queue is
+cleared and the drain stops. Keystrokes take the fast path; large pastes
+exercise the queue. The SFTP sidebar sends its commands the same way
+(doc 07 §Commands).
+
+The remote side's output raises events too — replies to its queries,
+bells and notifications — and a remote that asks without reading the
+answers must not grow the queue without end: once 4,096 events wait,
+more of these are dropped (the reply to a query naming many colors is
+13 KB, so that is some 50 MB at worst). Keystrokes, pastes and new sizes
+are never dropped on Ghostty. VTE hands Wayterm its replies and the typed
+input through the one `commit` signal, so there the cap counts for both.
 
 Output flows the other way through a bounded channel drained on the main
 context, so a stalled UI backs up into the transport and, for SSH, into
@@ -123,15 +131,18 @@ flow control (doc 01 §Threading model).
 
 `src/terminal/vte.rs`, the GTK4 VTE widget (`vte4`):
 
-- **Size.** `resize-window` only reports child-initiated resizes. Pane and
-  window resizes surface as new row and column counts on
-  `contents-changed`, which also fires on every byte of output, so only a
-  changed grid is sent as `SizeChange`. Counts are clamped to at least 1.
+- **Size.** Pane and window resizes surface as new row and column counts
+  on `contents-changed`, which also fires on every byte of output, so only
+  a changed grid is sent as `SizeChange`. Counts are clamped to at least 1.
+  A program's request for another size (`resize-window`) is ignored: the
+  widget does not resize for it, so the PTY keeps the grid's size.
 - **Input.** `commit` sends `DataOut`. `send_input` calls `feed_child`,
   which emits `commit`, so injected input reaches every `commit` listener
   like a keystroke. The vte4 `commit` binding reads its text as a
   NUL-terminated UTF-8 string, so bytes it cannot carry (invalid UTF-8,
-  NUL) are queued as `DataOut` directly instead, still in order.
+  NUL) are queued as `DataOut` directly instead, still in order. A key
+  that types a NUL (Ctrl+Space, Ctrl+@) has only `commit`, so the handler
+  restores it from the byte count the signal carries.
 - **Search** sets a PCRE2 regex (case-sensitive) with wrap-around. The
   current match is the selection, and a lone match stays selected when
   stepped; an empty or invalid query clears it.
@@ -143,8 +154,9 @@ flow control (doc 01 §Threading model).
   its colors. An unknown name changes nothing.
 - **Clear and reset** both call `reset(true, true)`: screen and
   scrollback.
-- **SIXEL** is reported from the runtime VTE version (≥ 0.62), never
-  hardcoded. VTE has no Kitty graphics.
+- **SIXEL** is turned on in the widget, and `features()` reports what the
+  widget then says, so a VTE library built without SIXEL reports none.
+  VTE has no Kitty graphics.
 - **Opacity** is the default background's alpha
   (`set_color_background`), kept across scheme changes (§Opacity).
   VTE's own stylesheet paints the widget's CSS background under the
@@ -166,7 +178,8 @@ paste (from the clipboard), select all, clear, and the two searches.
 Both searches open a popover anchored to the terminal: Enter finds the
 next match, Shift+Enter the previous one, Escape closes. `search` starts
 forwards, `search_scrollback` backwards. The popover holds the backend
-weakly, so a closed tab is not kept alive by it.
+weakly, so a closed tab is not kept alive by it, and it is taken off the
+terminal widget when that widget is destroyed, so it goes too.
 
 ## Color schemes
 
@@ -272,8 +285,8 @@ mouse while typing.
 
 `GhosttyOptions`: text and background colors, cursor style and whether it
 blinks, the periods of the cursor's blink and of blinking text, rows per
-wheel notch, selection and search colors, and the Kitty image limit. Their
-defaults are the values §GhosttyBackend gives.
+wheel notch, audible bell, selection and search colors, and the Kitty
+image limit. Their defaults are the values §GhosttyBackend gives.
 
 They do not cross `TerminalBackend`: the trait carries what every backend
 takes per session. When the rows change, `install_terminal_defaults` hands
@@ -297,7 +310,9 @@ for a new view and from `set_options` when they change. libghostty-vt's
 default cursor applies only at `CSI 0 q`, so the engine sends one: a cursor
 setting changed by hand takes the cursor from a program that set its own,
 and for that reason only a change to it does. A program's own cursor
-otherwise holds, and a full reset goes back to the default.
+otherwise holds, and a full reset goes back to the default. The engine's
+`CSI 0 q` waits until the program's output is between sequences, so it
+never splits an escape sequence or a UTF-8 character.
 
 To add a setting:
 
@@ -314,9 +329,10 @@ To add a setting:
 A shell may report its directory at each prompt with OSC 7
 (`file://host/path`, percent-encoded). Every terminal tab, SSH, local or
 serial and on either backend, keeps the last report on its page:
-`finish_connect` (`src/ui/tabs/terminal.rs`) connects to VTE's
+`finish_connect` (`src/ui/tabs/terminal.rs`) connects the widget with
+`widget::connect_directory` (`src/terminal/widget.rs`), which hooks VTE's
 `current-directory-uri-changed` signal or the Ghostty view's
-`connect_directory` hook, so `TerminalBackend` and `TerminalEvent` are
+`connect_directory`, so `TerminalBackend` and `TerminalEvent` are
 unchanged. `SessionTab::shell_directory_for_page` returns it.
 
 - **Decoded.** Both backends pass the raw URI on; the tab keeps the
@@ -337,9 +353,9 @@ it follows the same signals itself, and also probes, on SSH tabs only.
 ## FakeBackend
 
 `src/terminal/fake.rs`: an in-memory backend with no widget that records
-every `write`, `send_input` and interaction call, so the pump, the
-bridge, macro playback and terminal-action routing are tested without a
-display. Clones share the recordings.
+every `write`, `send_input` and interaction call but `set_size` and
+`reset`, so the pump, the bridge, macro playback and terminal-action
+routing are tested without a display. Clones share the recordings.
 
 ## GhosttyBackend
 
@@ -351,13 +367,13 @@ says so (§Backend selection).
 `src/terminal/ghostty/`:
 
 - **FFI.** `shim.c` wraps the C API, whose sized structs and tagged unions
-  stay on the C side; `ffi.rs` declares only the shim's plain functions
-  and five flat structs (a cell, a frame, a span of search highlight, an
-  image placement, an image's pixels), checked against the C compiler by
-  unit tests: their sizes, and where the cell's grapheme, link, wrap and
-  underline fields, and the fields after any padding, sit. `build.rs`
-  compiles the shim and links the library statically (§libghostty-vt
-  pin); nothing beyond libc is needed.
+  stay on the C side; `ffi.rs` declares only the shim's plain functions,
+  seven flat structs (a cell, a frame, a span of search highlight, an image
+  placement, an image's pixels, a key press, a mouse event) and the codes
+  that cross. A unit test checks every struct's size and field offsets, and
+  every code, against the C compiler. `build.rs` compiles the shim and
+  links the library statically (§libghostty-vt pin); nothing beyond libc is
+  needed.
 - **`Engine`.** The safe owner of one terminal, with no display: VT
   parsing, resize with reflow, scrollback limit, viewport scrolling,
   selection, search, plain-text export, key, paste, mouse and focus
@@ -382,20 +398,23 @@ says so (§Backend selection).
   the view's directory hook instead (§Reported directory), a clipboard
   write to the view (§GhosttyBackend, Program clipboard), and a
   notification reaches the tray as `Notification` (doc 03 §Tray,
-  Desktop notifications).
+  Desktop notifications). For BEL the view also rings GTK's
+  `error_bell`, once for a chunk of output, unless `ghostty.audible_bell`
+  is off; the desktop's own switch for it silences it too.
 - **`GhosttyView`.** The GTK4 widget. Each frame snapshots the engine and
   paints it with `GtkSnapshot`: one background rectangle per run of equal
   color, and per run of equal style (bold, italic, strikethrough, faint;
   inverse, the selection and the block cursor swap colors) glyphs that
   Pango picks and shapes but does not place. The cell is the font's "M"
-  rounded up to whole pixels; each glyph goes at its own cell, not where
+  rounded up to whole pixels, measured again when the desktop's text scale
+  or font setup changes; each glyph goes at its own cell, not where
   the font's advances would take it, since those are rarely whole pixels
   and would drift off the grid along a line. A ligature sits at its first
   cell. A cell's whole grapheme cluster — a base with its combining marks,
   a ZWJ sequence, a flag, an emoji with its variation selector — is shaped
   together and sits at that cell; a wide cluster's tail cell adds a blank,
   so the cells after it keep their columns. Strikethrough is a rectangle
-  across the run, on whole pixels. Underlines have runs of their own, of
+  across the run, blank cells included, on whole pixels. Underlines have runs of their own, of
   equal style and color, so a line carries on under text that changes
   color, and they are drawn in the cell's underline color, otherwise the
   text color, fading with faint text and absent under hidden text. Single
@@ -410,8 +429,11 @@ says so (§Backend selection).
   The timer runs only while the view is mapped and text that would change
   shows on screen. A frame paints the whole grid's backgrounds, then its
   text, with images between them (§Kitty graphics). A changed allocation
-       resizes the grid and sends `SizeChange`
-  once per new grid.
+  or cell size resizes the grid, sends `SizeChange` once per new grid,
+  and sends the in-band size report to a program that asked for it (mode
+  2048). A connect requests its PTY with the grid of the view's first
+  allocation (`GhosttyView::grid`), as it reads VTE's row and column
+  counts, both through `widget::measured_grid`.
 - **Cursor.** It takes the shape the terminal asks for: block, underline
   or bar, per DECSCUSR, starting from the configured default (§View
   options). The block swaps its cell's colors. The others are
@@ -432,19 +454,33 @@ says so (§Backend selection).
   focus starts the blink over with the cursor on.
 - **Input.** Keys go to the input method first (§Input methods), then
   through libghostty-vt's key encoder, so cursor-key
-  and Kitty keyboard modes apply. Shift+PageUp/PageDown scroll a page and
+  and Kitty keyboard modes apply. The encoder is told which key it was by
+  what the key types, so Latin layouts keep their own letters. A key that
+  types another script (Cyrillic, Greek, Hebrew, …: anything past the
+  Latin blocks) is told by what the first configured layout with an ASCII
+  sign on it types there (`map_keycode`), so Ctrl chords follow the Latin
+  layout beside it; with no such layout, or a sign the encoder has no key
+  for, by its position, as a US keyboard labels it.
+  Shift that only chose the text is spent on
+  it, so under the Kitty protocol a typed capital or symbol stays text;
+  where a key is reported as a code, it is what the key types unshifted,
+  from the keymap. With Num Lock off the keypad's navigation keys send
+  what the main ones do (the Kitty protocol names them as keypad keys).
+  Shift+PageUp/PageDown scroll a page and
   Shift+Home/End jump to the top and bottom, as in VTE, instead of
   reaching the remote side. Ctrl+Shift+Up/Down jump between shell prompts
   and Ctrl+Shift+O selects a command's output (§Prompt marks and command
   output). Each mouse event goes one of three ways
   (`route` in `view/input.rs`, read from the terminal's modes per event):
   - **Reported** while the program tracks the mouse (mode 9, 1000, 1002
-    or 1003): presses, drags and releases of the primary, middle and
+    or 1003; the one set last counts, and resetting any of them ends
+    tracking, as in xterm): presses, drags and releases of the primary, middle and
     right buttons, motion, and the wheel (vertical as buttons 4 and 5,
     horizontal as 6 and 7) go through libghostty-vt's mouse encoder,
     which the terminal's modes also give its format — X10 bytes unless
     the program picked SGR (1006), UTF-8, urxvt or SGR-pixels — and which
-    drops what the tracking mode does not report. A reported press
+    drops what the tracking mode does not report. Motion is reported once
+    per cell entered, and every move under SGR-pixels. A reported press
     selects nothing and ends any click sequence. A press decides for its
     whole drag, so a reported press always gets its release and a local
     one never does. Each report is a `DataOut` chunk of its own, so macro
@@ -465,8 +501,11 @@ says so (§Backend selection).
   indentation included, each then dragging by word or line. A selection
   reaches PRIMARY when
   the button is released, and Select All at once; a click that selects
-  nothing leaves PRIMARY alone. A middle click pastes like the Paste
-  action, bracketed when the program enabled mode 2004.
+  nothing leaves PRIMARY alone. A selection of blank cells holds no text,
+  so neither it nor Copy replaces what PRIMARY or the clipboard holds. A
+  middle click pastes like the Paste
+  action, bracketed when the program enabled mode 2004, unless the
+  desktop turned middle-click paste off (`gtk-enable-primary-paste`).
 
   Holding Shift keeps a press, its drag, a middle click and the wheel
   local even while the program tracks the mouse. The wheel counts three rows per notch by default,
@@ -475,7 +514,9 @@ says so (§Backend selection).
   sends one report or key per row. The horizontal wheel counts columns
   the same way, on its own carry and by cell width, one report per
   column. With mode 1004 set, keyboard focus
-  entering and leaving the widget sends `CSI I` and `CSI O`.
+  entering and leaving the widget sends `CSI I` and `CSI O`. Keys, pastes
+  and composing bring a scrolled-back viewport to the cursor; mouse and
+  focus reports leave it where it is.
 - **Input methods.** IBus, Fcitx, dead keys and Compose reach the view
   through a `GtkIMMulticontext` (`view/im.rs`), which sees every press
   and release after the hotkey engine's capture phase (doc 11) and before
@@ -547,6 +588,10 @@ says so (§Backend selection).
   - trailing `.` `,` `;` `:` `!` `?` `'` `*` `(` `[` are left out;
   - what remains has a target: a host name or bracketed IPv6 address, with
     an optional user and numeric port, or for `mailto:` an address.
+  A URL on a line that goes on from above the viewport is none either
+  when only URL characters lie between it and the top left corner: it may
+  be the tail of a longer one.
+
   An OSC 8 link's URI is the program's word: it is not put through
   these rules, only through `may_open`.
 
@@ -581,10 +626,13 @@ says so (§Backend selection).
   state stays as it is. Ctrl+Shift+O selects one command's output onto
   PRIMARY: scrolled back, the output that follows the viewport's top
   down to the next prompt; at the bottom, the last output above the
-  cursor up. Without marks the selection is left alone. None of these
-  keys reaches the program (`scroll_key` and `select_output_key` in
-  `view/input.rs`, `Scroll::Prompts` and `Engine::select_output` in
-  `engine.rs`).
+  cursor up. Without marks the selection is left alone. On a key of
+  another script, the O of that chord is the key a Latin layout types O
+  on, or, with no Latin layout, the key at the US O's place (X11 keycode
+  32), as for the encoder's Ctrl chords. None of these keys reaches the
+  program (`scroll_key` and
+  `select_output_key` in `view/input.rs`, `Scroll::Prompts` and
+  `Engine::select_output` in `engine.rs`).
 - **Program clipboard.** An OSC 52 write sets a GTK clipboard, so a remote
   Neovim yank or tmux copy reaches the desktop: `p` and `s` go to PRIMARY,
   `c` and any other selection letter to the system clipboard. OSC 1337
@@ -618,7 +666,8 @@ says so (§Backend selection).
   in for VTE's `commit`, `contents-changed` and
   `current-directory-uri-changed` signals, which the SFTP sidebar
   follows the shell by (doc 07 §Following the shell); the directory
-  hook also feeds the tab's kept directory (§Reported directory).
+  hook also feeds the tab's kept directory (§Reported directory). The
+  tab reaches either backend's through `src/terminal/widget.rs`.
 - **Color schemes.** `set_color_scheme` looks the name up as VTE does
   (§Color schemes) and makes the palette's foreground, background, cursor
   and 16 ANSI colors libghostty-vt's default colors, with the custom colors
@@ -668,7 +717,9 @@ deleted, with nothing to track on Wayterm's side.
 - **Animation.** Each paint ticks libghostty-vt's animations before the
   snapshot. A new frame changes the image's generation, so it uploads like
   any new pixels. A one-shot timeout asks for a redraw when the next frame
-  is due; a tab that is not shown draws nothing, so its animations wait.
+  is due, of all the animations on screen, moving earlier when another
+  comes due first; a tab that is not shown draws nothing, so its
+  animations wait.
 
 ### libghostty-vt pin
 
@@ -819,17 +870,22 @@ power, VTE 0.84.1, two runs agreeing within 10%:
   holds through Light, Dark, the desktop's changes and a session's own
   scheme. The ANSI colors stay Tango, so some may be hard to read on a
   background neither palette has.
-- **Session overrides reach new tabs only.** A saved backend or scheme
-  override applies to the session's tabs opened afterwards; open tabs keep
-  what they started with.
+- **Session overrides wait for a connect.** A saved backend or scheme
+  override applies to the session's tabs opened afterwards, and to an open
+  tab when it next connects (doc 03 §Connect flow); until then the tab keeps
+  what it started with.
 - **The kept directory has no consumer** (§Reported directory), and only
   OSC 7 fills it: a shell that reports nothing, as many do over SSH (doc
   07 §Following the shell), leaves it empty, and probes do not update it.
-- **VTE:** no Kitty graphics. Search steps between rows, reaching only
+- **VTE:** no Kitty graphics, and SIXEL only where the distribution built
+  VTE with it. Search steps between rows, reaching only
   the first match on each. `features()` reports URL detection, but no
   match is registered with the widget, so links are not lit or opened.
   There are no OSC 133 prompt marks either, so prompt scrolling and
-  Ctrl+Shift+O select nothing (§Prompt marks and command output).
+  Ctrl+Shift+O select nothing (§Prompt marks and command output). A
+  program that tracks the mouse without mode 1006 (SGR) gets no mouse
+  reports, because the widget never hands the old encoding to Wayterm.
+  With only a non-Latin layout configured, Ctrl chords type the letter.
 - **Ghostty:** no SIXEL (`features()` says so); no local use of a right
   click or the
   horizontal wheel, which only reach a program tracking the mouse; a
@@ -876,7 +932,9 @@ power, VTE 0.84.1, two runs agreeing within 10%:
   first one, and a host with an underscore is no link. A link cut off by the
   viewport is not detected: scrolled so its tail is below the bottom edge
   it would open the wrong address, and with its scheme above the top edge
-  nothing marks it as a link. A row broken by the program instead of
+  nothing marks it as a link — nor a whole URL further on in the same
+  wrapped line with no space or other break before it, which cannot be told
+  from the tail of a longer one. A row broken by the program instead of
   soft-wrapped ends a link, so one split by a pager or `tmux` pane is only
   its first row.
 - **Ghostty search:** a query is plain text, not a regular expression as

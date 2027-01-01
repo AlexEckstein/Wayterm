@@ -1,57 +1,8 @@
-//! The open-tab list's format and every decision about it that needs no
-//! display (doc 03 §Restoring tabs). It is one JSON array in the
-//! `open_tabs` settings row — always read and written whole, so no table. Only tab
-//! identity is stored, never a credential or connection detail.
+//! Every decision about the open-tab list that needs no display (doc 03
+//! §Restoring tabs). The stored format itself lives in
+//! `crate::store::open_tabs`.
 
-use serde::{Deserialize, Serialize};
-
-/// The settings row holding the list.
-pub const OPEN_TABS_SETTING_KEY: &str = "open_tabs";
-
-/// One saved tab. Missing fields default and unknown ones are ignored, so
-/// lists from older and newer builds both restore; an incompatible format
-/// change should use a new settings key.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TabState {
-    /// `None` for a tab without a saved session (it restores unconnected).
-    pub session_id: Option<i64>,
-    /// As shown, so the tab reads the same even if the row was renamed.
-    pub label: String,
-    /// Unix millis; restored tabs keep their age.
-    pub created_at: i64,
-    /// Notebook position among saved tabs, dense from 0.
-    pub order: i64,
-}
-
-impl TabState {
-    pub fn session(session_id: i64, label: impl Into<String>, created_at: i64, order: i64) -> Self {
-        Self {
-            session_id: Some(session_id),
-            label: label.into(),
-            created_at,
-            order,
-        }
-    }
-
-    pub fn detached(label: impl Into<String>, created_at: i64, order: i64) -> Self {
-        Self {
-            session_id: None,
-            label: label.into(),
-            created_at,
-            order,
-        }
-    }
-}
-
-pub fn tabs_to_json(tabs: &[TabState]) -> Result<String, serde_json::Error> {
-    serde_json::to_string(tabs)
-}
-
-/// Malformed JSON is an error, for the caller to handle.
-pub fn tabs_from_json(json: &str) -> Result<Vec<TabState>, serde_json::Error> {
-    serde_json::from_str(json)
-}
+pub use crate::store::open_tabs::{OPEN_TABS_SETTING_KEY, TabState, tabs_from_json, tabs_to_json};
 
 /// Reopen order: `(order, created_at, session_id)`, a total order so ties
 /// never reorder tabs between runs.
@@ -83,6 +34,7 @@ pub fn renumber(tabs: &mut [TabState]) {
 pub struct PageInfo {
     pub session_id: Option<i64>,
     pub label: String,
+    pub renamed: bool,
     pub created_at: i64,
 }
 
@@ -93,11 +45,12 @@ pub fn states_from_pages(pages: &[PageInfo], home_index: Option<usize>) -> Vec<T
         .iter()
         .enumerate()
         .filter(|(index, _)| Some(*index) != home_index)
-        .map(|(_, page)| match page.session_id {
-            Some(session_id) => {
-                TabState::session(session_id, page.label.clone(), page.created_at, 0)
-            }
-            None => TabState::detached(page.label.clone(), page.created_at, 0),
+        .map(|(_, page)| TabState {
+            session_id: page.session_id,
+            label: page.label.clone(),
+            renamed: page.renamed,
+            created_at: page.created_at,
+            order: 0,
         })
         .collect();
     renumber(&mut tabs);

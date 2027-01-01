@@ -23,36 +23,33 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 
-use crate::store::model::{
-    AuthMethod, DEFAULT_SERIAL_BAUD, Folder, RDP_COLOR_DEPTH_DEFAULT, RDP_COLOR_DEPTHS,
-    SERIAL_DATA_BITS, SERIAL_DATA_BITS_DEFAULT, SERIAL_FLOW_CONTROL_DEFAULT, SERIAL_FLOW_CONTROLS,
-    SERIAL_PARITIES, SERIAL_PARITY_DEFAULT, SERIAL_STOP_BITS, SERIAL_STOP_BITS_DEFAULT,
-    SessionConfig, SessionType, vocab_index,
-};
+use crate::store::model::{AuthMethod, Folder, SessionConfig, SessionType};
 use crate::transport::keys::KeyFile;
 use crate::ui::dialogs::tunnels::editor::RuleEditor;
 use crate::ui::dialogs::tunnels::model::{ForwardRuleDraft, V2_NOTE, drafts_from_rules};
 use crate::ui::icons::{IconPicker, session_type_icon};
-use crate::ui::widgets::{Modal, button_row, dim_label, error_label, release_wheel, set_margins};
+use crate::ui::widgets::{Modal, button_row, dim_label, error_label, set_margins};
 
+mod form;
+mod groups;
+mod jump;
 mod key_file;
 mod model;
 mod secret;
+use form::FormGrid;
+use groups::{LocalRows, RdpRows, SerialRows, TerminalRows, vnc_rows};
+use jump::JumpField;
 pub(in crate::ui) use key_file::KeyFileField;
 pub use model::*;
 pub use secret::{ForgetSecretFn, SecretActions, SecretSavedFn, StoreSecretFn};
+// Re-exported for key_setup's unedited paths; the walks live in store::tree.
+pub use crate::store::tree::{collect_folders, collect_peer_sessions};
 use secret::{KEY_PASSPHRASE, PASSWORD, SecretChange, SecretRows, SshSecret};
 
 // ---------------------------------------------------------------------------
 // GTK layer
 // ---------------------------------------------------------------------------
 
-const VNC_UNENCRYPTED_NOTE: &str =
-    "VNC is not encrypted. Tunnel it over SSH on untrusted networks.";
-const VNC_KEYRING_NOTE: &str = "The VNC password is looked up in your OS keyring \
-                                (saved sessions only) — never stored in Wayterm's database. \
-                                Save it with your keyring tools (or via KeePassXC's Secret \
-                                Service); the connect prompt stores nothing.";
 const TMUX_LABEL: &str = "Persist via tmux — survive reconnects; sessions on the remote host \
                           are named wayterm-<session name>";
 const COMPRESSION_LABEL: &str = "Compress traffic";
@@ -60,93 +57,8 @@ const COMPRESSION_TOOLTIP: &str = "Helps on slow links, costs CPU on fast ones. 
                                    without compression still connects, uncompressed. Open \
                                    tabs keep their connection.";
 
-const BACKEND_TOOLTIP: &str = "The terminal this session's tabs open in; Default follows \
-                               Settings. Open tabs keep theirs.";
-const SCHEME_TOOLTIP: &str = "This session's colors; Default follows the backend's scheme \
-                              in Settings. A text or background color set there still applies.";
-
-/// Persists the saved session: its id, or `None` when saving failed (the
-/// callback reports why).
-pub type SaveSessionFn = Box<dyn Fn(&SessionConfig) -> Option<i64>>;
-
-/// Labelled rows in a two-column grid.
-struct FormGrid {
-    grid: gtk4::Grid,
-    row: i32,
-}
-
-impl FormGrid {
-    fn new(margin: i32) -> Self {
-        let grid = gtk4::Grid::builder()
-            .row_spacing(6)
-            .column_spacing(12)
-            .build();
-        set_margins(&grid, margin);
-        Self { grid, row: 0 }
-    }
-
-    fn add(&mut self, label: &str, widget: &impl IsA<gtk4::Widget>) {
-        let label = gtk4::Label::builder()
-            .label(label)
-            .halign(gtk4::Align::End)
-            .build();
-        self.grid.attach(&label, 0, self.row, 1, 1);
-        self.grid.attach(widget, 1, self.row, 1, 1);
-        self.row += 1;
-    }
-
-    fn entry(&mut self, label: &str, placeholder: &str) -> gtk4::Entry {
-        let entry = gtk4::Entry::builder()
-            .hexpand(true)
-            .placeholder_text(placeholder)
-            .activates_default(true)
-            .build();
-        self.add(label, &entry);
-        entry
-    }
-
-    /// The dialog scrolls, so the spin leaves the wheel to it.
-    fn spin(&mut self, label: &str, min: f64, max: f64) -> gtk4::SpinButton {
-        let spin = gtk4::SpinButton::with_range(min, max, 1.0);
-        release_wheel(&spin);
-        self.add(label, &spin);
-        spin
-    }
-
-    fn dropdown<T: ToString>(&mut self, label: &str, values: &[T]) -> gtk4::DropDown {
-        let labels: Vec<String> = values.iter().map(ToString::to_string).collect();
-        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let dropdown = gtk4::DropDown::builder()
-            .model(&gtk4::StringList::new(&labels))
-            .hexpand(true)
-            .build();
-        self.add(label, &dropdown);
-        dropdown
-    }
-
-    /// A widget spanning both columns.
-    fn span(&mut self, widget: &impl IsA<gtk4::Widget>) {
-        self.grid.attach(widget, 0, self.row, 2, 1);
-        self.row += 1;
-    }
-
-    /// The rows under a title, in a revealer that starts hidden.
-    fn into_group(self, title: &str) -> gtk4::Revealer {
-        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        let title = gtk4::Label::builder()
-            .label(title)
-            .halign(gtk4::Align::Start)
-            .margin_start(6)
-            .margin_top(8)
-            .build();
-        content.append(&title);
-        content.append(&self.grid);
-        gtk4::Revealer::builder()
-            .child(&content)
-            .transition_type(gtk4::RevealerTransitionType::SlideDown)
-            .build()
-    }
-}
+/// Persists the saved session: its id, or why saving failed.
+pub type SaveSessionFn = Box<dyn Fn(&SessionConfig) -> Result<i64, String>>;
 
 /// The per-type groups, by type index, and the Terminal group.
 #[derive(Clone)]
@@ -186,6 +98,7 @@ impl TmuxNameFollow {
 struct Widgets {
     name: gtk4::Entry,
     session_type: gtk4::DropDown,
+    type_message: gtk4::Label,
     folder: gtk4::DropDown,
     host: gtk4::Entry,
     port: gtk4::SpinButton,
@@ -197,25 +110,13 @@ struct Widgets {
     tmux: gtk4::CheckButton,
     tmux_name: gtk4::Entry,
     compression: gtk4::CheckButton,
-    jump: gtk4::DropDown,
-    jump_ids: Vec<Option<i64>>,
+    jump: JumpField,
     forward_rules: RuleEditor,
     forward_error: gtk4::Label,
-    serial_device: gtk4::Entry,
-    serial_baud: gtk4::SpinButton,
-    serial_data_bits: gtk4::DropDown,
-    serial_parity: gtk4::DropDown,
-    serial_stop_bits: gtk4::DropDown,
-    serial_flow_control: gtk4::DropDown,
-    rdp_domain: gtk4::Entry,
-    rdp_resolution: gtk4::Entry,
-    rdp_color_depth: gtk4::DropDown,
-    local_shell: gtk4::Entry,
-    local_working_dir: gtk4::Entry,
-    terminal_backend: gtk4::DropDown,
-    backend_picker: OverridePicker,
-    color_scheme: gtk4::DropDown,
-    scheme_picker: OverridePicker,
+    serial: SerialRows,
+    rdp: RdpRows,
+    local: LocalRows,
+    terminal: TerminalRows,
 }
 
 impl Widgets {
@@ -234,31 +135,67 @@ impl Widgets {
             tmux_enabled: self.tmux.is_active(),
             tmux_session_name: self.tmux_name.text().into(),
             ssh_compression: self.compression.is_active(),
-            jump_session_id: self
-                .jump_ids
-                .get(self.jump.selected() as usize)
-                .copied()
-                .flatten(),
+            jump_session_id: self.jump.selected_id(),
             forward_drafts: self.forward_rules.drafts(),
-            serial_device: self.serial_device.text().into(),
-            serial_baud: self.serial_baud.value() as u32,
-            serial_data_bits_index: self.serial_data_bits.selected(),
-            serial_parity_index: self.serial_parity.selected(),
-            serial_stop_bits_index: self.serial_stop_bits.selected(),
-            serial_flow_control_index: self.serial_flow_control.selected(),
-            rdp_domain: self.rdp_domain.text().into(),
-            rdp_resolution: self.rdp_resolution.text().into(),
-            rdp_color_depth_index: self.rdp_color_depth.selected(),
-            local_shell: self.local_shell.text().into(),
-            local_working_dir: self.local_working_dir.text().into(),
-            terminal_backend: self.backend_picker.value(self.terminal_backend.selected()),
-            color_scheme: self.scheme_picker.value(self.color_scheme.selected()),
+            serial_device: self.serial.device.text().into(),
+            serial_baud: self.serial.baud.value() as u32,
+            serial_data_bits_index: self.serial.data_bits.selected(),
+            serial_parity_index: self.serial.parity.selected(),
+            serial_stop_bits_index: self.serial.stop_bits.selected(),
+            serial_flow_control_index: self.serial.flow_control.selected(),
+            rdp_domain: self.rdp.domain.text().into(),
+            rdp_resolution: self.rdp.resolution.text().into(),
+            rdp_color_depth_index: self.rdp.color_depth.selected(),
+            local_shell: self.local.shell.text().into(),
+            local_working_dir: self.local.working_dir.text().into(),
+            terminal_backend: self
+                .terminal
+                .backend_picker
+                .value(self.terminal.backend.selected()),
+            color_scheme: self
+                .terminal
+                .scheme_picker
+                .value(self.terminal.color_scheme.selected()),
             base: base.clone(),
         }
     }
 
     fn apply_auth(&self) {
         show_auth_rows(&self.key_file, &self.secrets, self.auth.selected());
+    }
+
+    /// Show why OK cannot save `fields`, if saving would lose something from
+    /// the selected type's group or cut off the sessions that jump through
+    /// this one; `false` when it can.
+    fn refuses(&self, fields: &DialogFields, peers: &[SessionConfig]) -> bool {
+        // What an earlier OK said may no longer hold. The jump host's
+        // message follows the dropdown.
+        self.type_message.set_visible(false);
+        self.forward_error.set_text("");
+        self.rdp.resolution_message.set_visible(false);
+        let session_type = session_type_from_index(fields.type_index);
+        let refusal = type_save_error(peers, &fields.base, &session_type)
+            .map(|message| (&self.type_message, message))
+            .or_else(|| match session_type {
+                SessionType::SSH => self
+                    .forward_rules
+                    .rules()
+                    .err()
+                    .map(|message| (&self.forward_error, message))
+                    .or_else(|| {
+                        jump_save_error(peers, fields.base.id, fields.jump_session_id)
+                            .map(|message| (&self.jump.message, message))
+                    }),
+                SessionType::RDP => resolution_error(&fields.rdp_resolution)
+                    .map(|message| (&self.rdp.resolution_message, message)),
+                _ => None,
+            });
+        if let Some((label, message)) = &refusal {
+            label.set_text(message);
+            label.set_visible(true);
+            scroll_into_view(*label);
+        }
+        refusal.is_some()
     }
 
     /// What OK does to the keyring; the auth methods exclude each other,
@@ -296,43 +233,17 @@ impl Widgets {
         self.tmux.set_active(config.tmux_enabled);
         self.compression
             .set_active(config.ssh_options.as_ref().is_some_and(|o| o.compression));
-        self.serial_device.set_text(&text(&config.serial_device));
-        let baud = config
-            .serial_baud_rate
-            .filter(|b| *b > 0)
-            .unwrap_or(DEFAULT_SERIAL_BAUD);
-        self.serial_baud.set_value(baud.into());
-        self.serial_data_bits.set_selected(vocab_index(
-            &SERIAL_DATA_BITS,
-            config.serial_data_bits,
-            SERIAL_DATA_BITS_DEFAULT,
-        ));
-        self.serial_parity.set_selected(vocab_index(
-            &SERIAL_PARITIES,
-            config.serial_parity.as_deref(),
-            SERIAL_PARITY_DEFAULT,
-        ));
-        self.serial_stop_bits.set_selected(vocab_index(
-            &SERIAL_STOP_BITS,
-            config.serial_stop_bits,
-            SERIAL_STOP_BITS_DEFAULT,
-        ));
-        self.serial_flow_control.set_selected(vocab_index(
-            &SERIAL_FLOW_CONTROLS,
-            config.serial_flow_control.as_deref(),
-            SERIAL_FLOW_CONTROL_DEFAULT,
-        ));
-        self.rdp_domain.set_text(&text(&config.rdp_domain));
-        self.rdp_resolution
-            .set_text(&format_resolution(config.rdp_width, config.rdp_height));
-        self.rdp_color_depth.set_selected(vocab_index(
-            &RDP_COLOR_DEPTHS,
-            config.rdp_color_depth,
-            RDP_COLOR_DEPTH_DEFAULT,
-        ));
-        self.local_shell.set_text(&text(&config.local_shell));
-        self.local_working_dir
-            .set_text(&text(&config.local_working_dir));
+        self.serial.fill(config);
+        self.rdp.fill(config);
+        self.local.fill(config);
+    }
+}
+
+/// Scroll the dialog's fields so that `widget`, one of them, shows.
+fn scroll_into_view(widget: &impl IsA<gtk4::Widget>) {
+    let viewport = widget.ancestor(gtk4::Viewport::static_type());
+    if let Some(viewport) = viewport.and_downcast::<gtk4::Viewport>() {
+        viewport.scroll_to(widget, None);
     }
 }
 
@@ -371,7 +282,7 @@ impl SessionDialog {
         folders: &[Folder],
         peers: &[SessionConfig],
     ) -> Self {
-        let mut dialog = Self::build(parent, folders, peers, config);
+        let dialog = Self::build(parent, folders, peers, config);
         // Fills the type before the port: a type change resets the port.
         dialog.widgets.fill(config, folders);
         // A pre-fill is not a user edit, but a stored name is the user's
@@ -382,7 +293,6 @@ impl SessionDialog {
         if config.tmux_session_name.is_some() {
             dialog.tmux_follow.overridden.set(true);
         }
-        dialog.base = config.clone();
         // `set_selected` only notifies on change, so apply SSH explicitly.
         dialog.groups.apply(type_index_for(&config.session_type));
         dialog.widgets.apply_auth();
@@ -390,24 +300,27 @@ impl SessionDialog {
     }
 
     /// Run modally; `None` on cancel. OK only closes on success: an
-    /// invalid forward draft keeps the dialog open with the error inline,
-    /// and the jump choice resolves through [`resolve_jump`] on save.
+    /// invalid forward draft or resolution, an SSH jump host that cannot be
+    /// one, or another type for a session others jump through keeps the
+    /// dialog open with the error inline. A deleted jump host resolves to
+    /// none through [`resolve_jump`] on save.
     ///
-    /// OK saves through `save`, then hands the keyring change, if there is
-    /// one, to `secrets` with the saved id, off the UI thread; the dialog
-    /// closes once that is done. A failed change leaves the session saved
-    /// and the dialog open on the reason, with OK turned into Close.
+    /// OK saves through `save`; when that fails the dialog stays open on the
+    /// reason. It then hands the keyring change, if there is one, to
+    /// `secrets` with the saved id, off the UI thread; the dialog closes
+    /// once that is done. A failed change leaves the session saved and the
+    /// dialog open on the reason, with OK turned into Close.
     pub fn run(self, save: SaveSessionFn, secrets: SecretActions) -> Option<SessionConfig> {
         let checks = self.check_saved_secrets(&secrets.is_saved);
         let ok = gtk4::Button::with_label("OK");
         let cancel = self.modal.button("Cancel", || None);
-        let keyring_error = error_label();
-        keyring_error.set_visible(false);
-        set_margins(&keyring_error, 12);
-        self.vbox.append(&keyring_error);
+        let failure = error_label();
+        failure.set_visible(false);
+        set_margins(&failure, 12);
+        self.vbox.append(&failure);
         let saved = Rc::new(Cell::new(false));
         {
-            let (window, result, cancel, widgets, base, folders, peers) = (
+            let (window, result, cancel, widgets, base, folders, peers, failure) = (
                 self.modal.window.clone(),
                 self.modal.result.clone(),
                 cancel.clone(),
@@ -415,22 +328,27 @@ impl SessionDialog {
                 self.base.clone(),
                 self.folders.clone(),
                 self.peers.clone(),
+                failure.clone(),
             );
             ok.connect_clicked(move |ok| {
                 if saved.get() {
                     window.close();
                     return;
                 }
-                if let Err(message) = widgets.forward_rules.rules() {
-                    widgets.forward_error.set_text(&message);
+                let fields = widgets.fields(&base);
+                if widgets.refuses(&fields, &peers) {
                     return;
                 }
-                let fields = widgets.fields(&base);
                 let mut config = config_from_fields(&fields, &folders, &peers);
                 let change = widgets.secret_change();
-                let Some(id) = save(&config) else {
-                    window.close();
-                    return;
+                failure.set_visible(false);
+                let id = match save(&config) {
+                    Ok(id) => id,
+                    Err(reason) => {
+                        failure.set_text(&format!("Could not save the session: {reason}"));
+                        failure.set_visible(true);
+                        return;
+                    }
                 };
                 config.id = id;
                 let (name, opened_name) = (config.name.clone(), base.name.clone());
@@ -446,15 +364,14 @@ impl SessionDialog {
                 let work = tokio::task::spawn_blocking(move || {
                     secrets.apply(secret, &change, id, &name, &opened_name)
                 });
-                let (window, ok, keyring_error) =
-                    (window.clone(), ok.clone(), keyring_error.clone());
+                let (window, ok, failure) = (window.clone(), ok.clone(), failure.clone());
                 gtk4::glib::spawn_future_local(async move {
                     let changed = work.await.unwrap_or_else(|err| Err(err.to_string()));
                     if let Err(message) = changed {
                         // The window may have been closed meanwhile.
                         tracing::warn!(session = id, error = %message, "keyring change failed");
-                        keyring_error.set_text(&message);
-                        keyring_error.set_visible(true);
+                        failure.set_text(&message);
+                        failure.set_visible(true);
                         ok.set_label("Close");
                         ok.set_sensitive(true);
                     } else {
@@ -497,25 +414,28 @@ impl SessionDialog {
         peers: &[SessionConfig],
         config: &SessionConfig,
     ) -> Self {
-        let (self_id, current_jump) = (config.id, config.jump_session_id);
         let modal = Modal::new("Session", Some(parent));
         modal.window.set_default_size(560, 680);
 
         let mut form = FormGrid::new(12);
         let name = form.entry("Name:", "");
         let session_type = form.dropdown("Type:", &TYPE_LABELS);
+        let type_message = error_label();
+        type_message.set_visible(false);
+        form.span(&type_message);
         let folder_names: Vec<String> = std::iter::once("None (root)".to_string())
             .chain(folder_labels(folders))
             .collect();
         let folder = form.dropdown("Folder:", &folder_names);
         let host = form.entry("Host:", "");
-        let port = form.spin("Port:", 1.0, 65535.0);
+        // 0 is the type's default port.
+        let port = form.spin("Port:", 0.0, 65535.0);
         let username = form.entry("Username:", "");
-        let auth = form.dropdown("Auth Method:", &AUTH_LABELS);
         let icon = IconPicker::new(session_type_icon(&SessionType::SSH));
         form.add("Icon:", icon.widget());
 
         let mut ssh = FormGrid::new(6);
+        let auth = ssh.dropdown("Auth Method:", &AUTH_LABELS);
         let key_file = KeyFileField::new();
         ssh.span(key_file.widget());
         let secrets = [&PASSWORD, &KEY_PASSPHRASE].map(SecretRows::new);
@@ -541,54 +461,7 @@ impl SessionDialog {
         compression.set_tooltip_text(Some(COMPRESSION_TOOLTIP));
         ssh.span(&compression);
 
-        // Jump host (doc 04): one ProxyJump hop through another SSH
-        // session. Depth>1 choices stay listed but are refused with an
-        // inline message; a stale stored id shows the missing entry.
-        let (jump_labels, jump_ids, jump_selected) =
-            jump_picker_model(peers, self_id, current_jump);
-        let jump = ssh.dropdown("Jump host:", &jump_labels);
-        jump.set_selected(jump_selected);
-        jump.set_tooltip_text(Some(
-            "The SSH session to connect through (one ProxyJump hop). Depth > 1 is refused.",
-        ));
-        let jump_message = error_label();
-        if let Some(message) = jump_error(peers, self_id, current_jump) {
-            jump_message.set_text(&message);
-        } else {
-            jump_message.set_visible(false);
-        }
-        ssh.span(&jump_message);
-        let last_good = Rc::new(Cell::new(jump_selected));
-        let choosing = Rc::new(Cell::new(false));
-        {
-            let (ids, message, last_good, choosing) = (
-                jump_ids.clone(),
-                jump_message.clone(),
-                last_good.clone(),
-                choosing.clone(),
-            );
-            let peers = peers.to_vec();
-            jump.connect_notify_local(Some("selected"), move |dropdown, _| {
-                if choosing.get() {
-                    return;
-                }
-                let desired = ids.get(dropdown.selected() as usize).copied().flatten();
-                match jump_error(&peers, self_id, desired) {
-                    None => {
-                        message.set_visible(false);
-                        message.set_text("");
-                        last_good.set(dropdown.selected());
-                    }
-                    Some(reason) => {
-                        message.set_text(&reason);
-                        message.set_visible(true);
-                        choosing.set(true);
-                        dropdown.set_selected(last_good.get());
-                        choosing.set(false);
-                    }
-                }
-            });
-        }
+        let jump = JumpField::add_to(&mut ssh, peers, config.id, config.jump_session_id);
 
         // Forward rules (doc 04 §Port forwarding): the same drafts the
         // Tunnels dialog edits for a connected session.
@@ -597,70 +470,37 @@ impl SessionDialog {
         let forward_rules = RuleEditor::new(None);
         ssh.span(forward_rules.widget());
         for draft in &drafts_from_rules(config.forward_rules.as_ref()) {
-            forward_rules.add(draft, None);
+            forward_rules.add(draft);
         }
         let forward_add = gtk4::Button::with_label("Add forward");
         let for_add = forward_rules.clone();
-        forward_add.connect_clicked(move |_| for_add.add(&ForwardRuleDraft::default(), None));
+        forward_add.connect_clicked(move |_| for_add.add(&ForwardRuleDraft::default()));
         ssh.span(&forward_add);
         let forward_error = error_label();
         ssh.span(&forward_error);
 
-        let mut serial = FormGrid::new(6);
-        let serial_device = serial.entry("Device:", "/dev/ttyUSB0");
-        let serial_baud = serial.spin("Baud:", 50.0, 4_000_000.0);
-        let serial_data_bits = serial.dropdown("Data Bits:", &SERIAL_DATA_BITS);
-        let serial_parity = serial.dropdown("Parity:", &SERIAL_PARITIES);
-        let serial_stop_bits = serial.dropdown("Stop Bits:", &SERIAL_STOP_BITS);
-        let serial_flow_control = serial.dropdown("Flow Control:", &SERIAL_FLOW_CONTROLS);
-
-        let mut rdp = FormGrid::new(6);
-        let rdp_domain = rdp.entry("Domain:", "optional");
-        let rdp_resolution = rdp.entry("Resolution:", "1024x768 (default)");
-        let rdp_color_depth = rdp.dropdown("Color Depth:", &RDP_COLOR_DEPTHS);
-
-        let mut vnc = FormGrid::new(6);
-        for note in [VNC_UNENCRYPTED_NOTE, VNC_KEYRING_NOTE] {
-            vnc.span(
-                &gtk4::Label::builder()
-                    .label(note)
-                    .wrap(true)
-                    .xalign(0.0)
-                    .build(),
-            );
-        }
-
-        let mut local = FormGrid::new(6);
-        let local_shell = local.entry("Shell:", "$SHELL (default)");
-        let local_working_dir = local.entry("Working Directory:", "~ (default)");
-
-        // Overrides of the Settings rows for this session's tabs (doc 02
-        // §Backend selection, §Color schemes).
-        let mut terminal = FormGrid::new(6);
-        let backend_picker = backend_picker(config.preferred_backend.as_deref());
-        let terminal_backend = terminal.dropdown("Backend:", &backend_picker.labels);
-        terminal_backend.set_selected(backend_picker.selected);
-        terminal_backend.set_tooltip_text(Some(BACKEND_TOOLTIP));
-        let scheme_picker = scheme_picker(config.color_scheme.as_deref());
-        let color_scheme = terminal.dropdown("Color Scheme:", &scheme_picker.labels);
-        color_scheme.set_selected(scheme_picker.selected);
-        color_scheme.set_tooltip_text(Some(SCHEME_TOOLTIP));
+        let (serial_form, serial) = SerialRows::new();
+        let (rdp_form, rdp) = RdpRows::new();
+        let vnc = vnc_rows();
+        let (local_form, local) = LocalRows::new();
+        let (terminal_form, terminal) = TerminalRows::new(config);
 
         let groups = TypeGroups {
             // In TYPE_INDEX_* order.
             per_type: [
                 ssh.into_group("SSH"),
-                rdp.into_group("RDP"),
+                rdp_form.into_group("RDP"),
                 vnc.into_group("VNC"),
-                serial.into_group("Serial"),
-                local.into_group("Local Shell"),
+                serial_form.into_group("Serial"),
+                local_form.into_group("Local Shell"),
             ],
-            terminal: terminal.into_group("Terminal"),
+            terminal: terminal_form.into_group("Terminal"),
         };
 
         let widgets = Widgets {
             name,
             session_type,
+            type_message,
             folder,
             host,
             port,
@@ -673,40 +513,13 @@ impl SessionDialog {
             tmux_name,
             compression,
             jump,
-            jump_ids,
             forward_rules,
             forward_error,
-            serial_device,
-            serial_baud,
-            serial_data_bits,
-            serial_parity,
-            serial_stop_bits,
-            serial_flow_control,
-            rdp_domain,
-            rdp_resolution,
-            rdp_color_depth,
-            local_shell,
-            local_working_dir,
-            terminal_backend,
-            backend_picker,
-            color_scheme,
-            scheme_picker,
+            serial,
+            rdp,
+            local,
+            terminal,
         };
-        let defaults = DialogFields::default();
-        widgets.serial_baud.set_value(defaults.serial_baud.into());
-        for (dropdown, index) in [
-            (&widgets.serial_data_bits, defaults.serial_data_bits_index),
-            (&widgets.serial_parity, defaults.serial_parity_index),
-            (&widgets.serial_stop_bits, defaults.serial_stop_bits_index),
-            (
-                &widgets.serial_flow_control,
-                defaults.serial_flow_control_index,
-            ),
-            (&widgets.rdp_color_depth, defaults.rdp_color_depth_index),
-        ] {
-            dropdown.set_selected(index);
-        }
-
         // A type change reveals its group, resets the port to its default
         // (so a stale 22 is never stored for RDP), and swaps the default
         // icon.
@@ -722,7 +535,7 @@ impl SessionDialog {
             });
         groups.apply(widgets.session_type.selected());
         // The handler above only runs on a change, so a new session would
-        // otherwise start at the spin's minimum (1); `fill` overrides this
+        // otherwise start at the spin's minimum (0); `fill` overrides this
         // when editing.
         let initial_type = session_type_from_index(widgets.session_type.selected());
         widgets.port.set_value(
@@ -778,7 +591,7 @@ impl SessionDialog {
             widgets,
             groups,
             tmux_follow,
-            base: SessionConfig::default(),
+            base: config.clone(),
             folders: folders.to_vec(),
             peers: peers.to_vec(),
             vbox,
@@ -794,479 +607,4 @@ pub(in crate::ui) use key_file::gtk_tests as key_file_gtk_tests;
 
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
 #[cfg(test)]
-pub(in crate::ui) mod gtk_tests {
-    use std::cell::RefCell;
-    use std::ops::ControlFlow;
-    use std::sync::{Arc, Mutex, mpsc};
-    use std::time::Duration;
-
-    use gtk4::glib;
-
-    use super::secret::Saved;
-    use super::*;
-    use crate::transport::credentials::CredentialError;
-
-    /// What the dialog asked its callbacks for, in order.
-    type Calls = Arc<Mutex<Vec<String>>>;
-
-    /// Edit session 7, "prod" on the key method, to its end: `step` drives
-    /// the widgets from inside the nested loop until it breaks, which must
-    /// have closed the dialog, or be about to. Stores are refused.
-    fn run_edit(
-        is_saved: SecretSavedFn,
-        step: impl Fn(&Widgets, &gtk4::ApplicationWindow) -> ControlFlow<()> + 'static,
-    ) -> (Option<SessionConfig>, Vec<String>) {
-        let stored = SessionConfig {
-            id: 7,
-            name: "prod".into(),
-            auth_method: Some(crate::store::model::AuthMethod::Key),
-            ..Default::default()
-        };
-        let dialog = SessionDialog::edit(&gtk4::Window::new(), &stored, &[], &[]);
-        let (widgets, window) = (dialog.widgets.clone(), dialog.modal.window.clone());
-        let ticks = Cell::new(0);
-        glib::timeout_add_local(Duration::from_millis(10), move || {
-            ticks.set(ticks.get() + 1);
-            assert!(ticks.get() < 1000, "the dialog never got there");
-            match step(&widgets, &window) {
-                ControlFlow::Continue(()) => glib::ControlFlow::Continue,
-                ControlFlow::Break(()) => glib::ControlFlow::Break,
-            }
-        });
-        let calls = Calls::default();
-        let ui_thread = std::thread::current().id();
-        let (for_save, for_store, for_forget) = (calls.clone(), calls.clone(), calls.clone());
-        let answer = dialog.run(
-            Box::new(move |config| {
-                for_save
-                    .lock()
-                    .unwrap()
-                    .push(format!("save {}", config.name));
-                Some(config.id)
-            }),
-            SecretActions {
-                is_saved,
-                store: Arc::new(move |id, name, secret_type, secret| {
-                    assert_ne!(std::thread::current().id(), ui_thread);
-                    let secret = String::from_utf8_lossy(secret);
-                    let call = format!("store {id} {name} {secret_type} {secret}");
-                    for_store.lock().unwrap().push(call);
-                    Err(CredentialError::StoreError("locked".into()))
-                }),
-                forget: Arc::new(move |id, name, secret_type| {
-                    assert_ne!(std::thread::current().id(), ui_thread);
-                    let call = format!("forget {id} {name} {secret_type}");
-                    for_forget.lock().unwrap().push(call);
-                    Ok(())
-                }),
-            },
-        );
-        let calls = std::mem::take(&mut *calls.lock().unwrap());
-        (answer, calls)
-    }
-
-    fn click_ok(window: &gtk4::ApplicationWindow) -> gtk4::Button {
-        let ok = window.default_widget().and_downcast::<gtk4::Button>();
-        let ok = ok.expect("OK is the default widget");
-        ok.emit_clicked();
-        ok
-    }
-
-    fn placeholder(rows: &SecretRows) -> String {
-        rows.entry.placeholder_text().unwrap_or_default().into()
-    }
-
-    pub(in crate::ui) fn a_saved_secret_shows_and_is_forgotten_on_ok_only() {
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let _guard = runtime.enter();
-        let ui_thread = std::thread::current().id();
-        for confirm in [false, true] {
-            let entries: Rc<RefCell<Vec<glib::WeakRef<gtk4::PasswordEntry>>>> = Rc::default();
-            let for_step = entries.clone();
-            let is_saved: SecretSavedFn = Arc::new(move |id, name, secret_type| {
-                assert_ne!(std::thread::current().id(), ui_thread);
-                // The keyring's oo7 backend needs it on the calling thread.
-                tokio::runtime::Handle::current();
-                (id, name, secret_type) == (7, "prod", "key_passphrase")
-            });
-            let (answer, calls) = run_edit(is_saved, move |w, window| {
-                let [password, passphrase] = &w.secrets;
-                assert!(!password.rows.get_visible());
-                assert!(passphrase.rows.get_visible());
-                if !passphrase.forget.get_visible() {
-                    return ControlFlow::Continue(());
-                }
-                assert_eq!(placeholder(passphrase), SshSecret::placeholder(Saved::Yes));
-                assert!(!password.forget.get_visible());
-                w.name.set_text("renamed");
-                passphrase.entry.set_text("typed, not saved");
-                *for_step.borrow_mut() = w.secrets.iter().map(|s| s.entry.downgrade()).collect();
-                for (label, saved) in [
-                    ("Keep", Saved::ForgetOnOk),
-                    ("Forget", Saved::Yes),
-                    ("Keep", Saved::ForgetOnOk),
-                ] {
-                    passphrase.forget.emit_clicked();
-                    assert_eq!(passphrase.forget.label().as_deref(), Some(label));
-                    assert_eq!(placeholder(passphrase), SshSecret::placeholder(saved));
-                }
-                if confirm {
-                    click_ok(window);
-                } else {
-                    window.close();
-                }
-                ControlFlow::Break(())
-            });
-            assert_eq!(answer.is_some(), confirm);
-            let expected: &[&str] = if confirm {
-                &["save renamed", "forget 7 prod key_passphrase"]
-            } else {
-                &[]
-            };
-            assert_eq!(calls, expected);
-            while glib::MainContext::default().iteration(false) {}
-            assert_eq!(entries.borrow().len(), 2);
-            for entry in entries.borrow().iter() {
-                assert!(
-                    entry.upgrade().is_none(),
-                    "the typed secret outlives the dialog"
-                );
-            }
-        }
-    }
-
-    pub(in crate::ui) fn a_refused_passphrase_store_keeps_the_dialog_open() {
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let _guard = runtime.enter();
-        let clicked: RefCell<Option<gtk4::Button>> = RefCell::default();
-        let (answer, calls) = run_edit(Arc::new(|_, _, _| false), move |w, window| {
-            if let Some(ok) = clicked.borrow().as_ref() {
-                assert!(window.is_visible(), "the reason stays on screen");
-                if !ok.is_sensitive() {
-                    return ControlFlow::Continue(());
-                }
-                assert_eq!(ok.label().as_deref(), Some("Close"));
-                ok.emit_clicked();
-                return ControlFlow::Break(());
-            }
-            let passphrase = &w.secrets[1];
-            assert!(!passphrase.save.is_sensitive());
-            passphrase.entry.set_text("test-secret");
-            assert!(passphrase.save.is_sensitive());
-            passphrase.save.set_active(true);
-            let ok = click_ok(window);
-            assert!(!ok.is_sensitive(), "until the keyring answers");
-            *clicked.borrow_mut() = Some(ok);
-            ControlFlow::Continue(())
-        });
-        assert!(answer.is_some(), "the session stays saved");
-        assert_eq!(
-            calls,
-            ["save prod", "store 7 prod key_passphrase test-secret"]
-        );
-    }
-
-    /// Closed before the keyring answers, and run without a tokio runtime
-    /// to ask on.
-    pub(in crate::ui) fn the_keyring_check_may_never_answer() {
-        let shows_nothing_saved = |w: &Widgets| {
-            for rows in &w.secrets {
-                assert_eq!(placeholder(rows), SshSecret::placeholder(Saved::Unknown));
-                assert!(!rows.forget.get_visible());
-            }
-        };
-        let close = move |w: &Widgets, window: &gtk4::ApplicationWindow| {
-            shows_nothing_saved(w);
-            window.close();
-            ControlFlow::Break(())
-        };
-        assert!(tokio::runtime::Handle::try_current().is_err());
-        let unasked: SecretSavedFn = Arc::new(|_, _, _| panic!("asked without a runtime"));
-        assert_eq!(run_edit(unasked, close).1, [""; 0]);
-
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let _guard = runtime.enter();
-        let (release, gate) = mpsc::channel::<()>();
-        let gate = std::sync::Mutex::new(gate);
-        let blocked: SecretSavedFn = Arc::new(move |_, _, _| {
-            let _ = gate.lock().unwrap().recv();
-            true
-        });
-        let closed: Rc<RefCell<Option<Widgets>>> = Rc::default();
-        let keep = closed.clone();
-        run_edit(blocked, move |w, window| {
-            *keep.borrow_mut() = Some(w.clone());
-            close(w, window)
-        });
-        drop(release);
-        drop(_guard);
-        drop(runtime);
-        while glib::MainContext::default().iteration(false) {}
-        shows_nothing_saved(closed.borrow().as_ref().expect("the step ran"));
-    }
-
-    pub(in crate::ui) fn tmux_group_entry_follows_name_until_user_edits() {
-        let revealed = |g: &gtk4::Revealer| g.reveals_child();
-
-        let parent = gtk4::Window::new();
-        let dialog = SessionDialog::new_session(&parent, &[], &[]);
-        let w = &dialog.widgets;
-        assert_eq!(w.tmux_name.text(), "wayterm-");
-        assert!(!w.tmux.is_active());
-        assert!(!w.compression.is_active());
-        w.name.set_text("prod");
-        assert_eq!(w.tmux_name.text(), "wayterm-prod");
-        w.tmux_name.set_text("wayterm-custom");
-        w.name.set_text("other");
-        assert_eq!(w.tmux_name.text(), "wayterm-custom", "a user edit wins");
-        dialog.groups.apply(TYPE_INDEX_SSH);
-        assert!(revealed(&dialog.groups.per_type[TYPE_INDEX_SSH as usize]));
-        dialog.groups.apply(TYPE_INDEX_SERIAL);
-        assert!(!revealed(&dialog.groups.per_type[TYPE_INDEX_SSH as usize]));
-
-        // Edit mode: a stored name is shown in full and survives renames.
-        let stored = SessionConfig {
-            id: 7,
-            name: "prod".into(),
-            port: Some(2222),
-            tmux_enabled: true,
-            tmux_session_name: Some("shared".into()),
-            ssh_options: Some(crate::store::model::SshOptions {
-                compression: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let dialog = SessionDialog::edit(&parent, &stored, &[], &[]);
-        assert_eq!(dialog.widgets.icon.icon(), None);
-        assert!(dialog.widgets.tmux.is_active());
-        assert!(dialog.widgets.compression.is_active());
-        assert_eq!(dialog.widgets.tmux_name.text(), "wayterm-shared");
-        assert_eq!(dialog.widgets.port.value(), 2222.0);
-        dialog.widgets.name.set_text("renamed");
-        assert_eq!(dialog.widgets.tmux_name.text(), "wayterm-shared");
-        dialog.widgets.session_type.set_selected(TYPE_INDEX_LOCAL);
-        assert_eq!(
-            dialog.widgets.icon.shown_icon().as_deref(),
-            Some("wayterm-terminal-symbolic"),
-            "the default icon follows the type"
-        );
-
-        // Without a stored name, the derived one keeps following.
-        let derived = SessionConfig {
-            id: 8,
-            name: "prod".into(),
-            tmux_enabled: true,
-            icon: Some("wayterm-homelab".into()),
-            ..Default::default()
-        };
-        let dialog = SessionDialog::edit(&parent, &derived, &[], &[]);
-        assert_eq!(
-            dialog.widgets.icon.icon().as_deref(),
-            Some("wayterm-homelab")
-        );
-        assert_eq!(dialog.widgets.tmux_name.text(), "wayterm-prod");
-        dialog.widgets.name.set_text("renamed");
-        assert_eq!(dialog.widgets.tmux_name.text(), "wayterm-renamed");
-    }
-
-    /// The fields scroll, the buttons stay outside the scroller, and the
-    /// spins leave the wheel to it.
-    pub(in crate::ui) fn fields_scroll_and_spins_leave_the_wheel() {
-        let parent = gtk4::Window::new();
-        let dialog = SessionDialog::new_session(&parent, &[], &[]);
-        let w = &dialog.widgets;
-        let scrolled = |widget: &gtk4::Widget| {
-            widget
-                .ancestor(gtk4::ScrolledWindow::static_type())
-                .is_some()
-        };
-        assert!(scrolled(w.name.upcast_ref()));
-        assert!(scrolled(dialog.groups.terminal.upcast_ref()));
-        for spin in [&w.port, &w.serial_baud] {
-            let wheels = spin
-                .observe_controllers()
-                .iter::<gtk4::glib::Object>()
-                .flatten()
-                .filter(|c| c.is::<gtk4::EventControllerScroll>())
-                .count();
-            assert_eq!(wheels, 0);
-        }
-        dialog.modal.window.close();
-    }
-
-    /// The warning shows for VNC only, whether the session is new or edited.
-    pub(in crate::ui) fn vnc_says_it_is_not_encrypted() {
-        fn says_so(widget: &gtk4::Widget) -> bool {
-            if let Some(label) = widget.downcast_ref::<gtk4::Label>() {
-                return label.text() == VNC_UNENCRYPTED_NOTE;
-            }
-            std::iter::successors(widget.first_child(), |child| child.next_sibling())
-                .any(|child| says_so(&child))
-        }
-        let shown = |dialog: &SessionDialog| {
-            dialog
-                .groups
-                .per_type
-                .iter()
-                .any(|group| group.reveals_child() && says_so(group.upcast_ref()))
-        };
-        let parent = gtk4::Window::new();
-        let dialog = SessionDialog::new_session(&parent, &[], &[]);
-        for (type_index, expected) in [
-            (TYPE_INDEX_RDP, false),
-            (TYPE_INDEX_VNC, true),
-            (TYPE_INDEX_SSH, false),
-        ] {
-            dialog.widgets.session_type.set_selected(type_index);
-            assert_eq!(shown(&dialog), expected, "type {type_index}");
-        }
-        dialog.modal.window.close();
-
-        let vnc = SessionConfig {
-            id: 6,
-            session_type: SessionType::VNC,
-            ..Default::default()
-        };
-        let dialog = SessionDialog::edit(&parent, &vnc, &[], &[]);
-        assert!(shown(&dialog));
-        dialog.modal.window.close();
-    }
-
-    /// The Terminal group shows for terminal types only, prefills the
-    /// stored overrides, and hands the picked ones to the fields.
-    pub(in crate::ui) fn terminal_overrides_prefill_and_follow_the_type() {
-        let parent = gtk4::Window::new();
-        let dialog = SessionDialog::new_session(&parent, &[], &[]);
-        let w = &dialog.widgets;
-        assert!(dialog.groups.terminal.reveals_child(), "SSH has a terminal");
-        assert_eq!(w.terminal_backend.selected(), 0);
-        assert_eq!(w.color_scheme.selected(), 0);
-        let fields = w.fields(&dialog.base);
-        assert_eq!(fields.terminal_backend, None);
-        assert_eq!(fields.color_scheme, None);
-        w.session_type.set_selected(TYPE_INDEX_RDP);
-        assert!(!dialog.groups.terminal.reveals_child());
-        w.session_type.set_selected(TYPE_INDEX_SERIAL);
-        assert!(dialog.groups.terminal.reveals_child());
-        dialog.modal.window.close();
-
-        let stored = SessionConfig {
-            id: 4,
-            name: "box".into(),
-            preferred_backend: Some("ghostty".into()),
-            color_scheme: Some("Solarized".into()),
-            ..Default::default()
-        };
-        let dialog = SessionDialog::edit(&parent, &stored, &[], &[]);
-        let w = &dialog.widgets;
-        assert_eq!(w.terminal_backend.selected(), 2);
-        let fields = w.fields(&dialog.base);
-        assert_eq!(fields.terminal_backend.as_deref(), Some("ghostty"));
-        assert_eq!(
-            fields.color_scheme.as_deref(),
-            Some("Solarized"),
-            "an unknown scheme survives an untouched save"
-        );
-        w.terminal_backend.set_selected(0);
-        w.color_scheme.set_selected(2);
-        let fields = w.fields(&dialog.base);
-        assert_eq!(fields.terminal_backend, None);
-        assert_eq!(fields.color_scheme.as_deref(), Some("Light"));
-        dialog.modal.window.close();
-
-        let rdp = SessionConfig {
-            id: 5,
-            session_type: SessionType::RDP,
-            ..Default::default()
-        };
-        let dialog = SessionDialog::edit(&parent, &rdp, &[], &[]);
-        assert!(!dialog.groups.terminal.reveals_child());
-        dialog.modal.window.close();
-    }
-
-    /// The jump picker lists SSH peers only, refuses depth>1 with a message
-    /// and a revert, shows the missing entry for a stale id, and the
-    /// forward editor adds rows that round-trip into drafts.
-    pub(in crate::ui) fn jump_picker_and_forward_editor() {
-        use crate::store::model::{ForwardKind, ForwardRule};
-
-        let ssh = |id: i64, name: &str, jump: Option<i64>| SessionConfig {
-            id,
-            name: name.to_string(),
-            session_type: crate::store::model::SessionType::SSH,
-            jump_session_id: jump,
-            ..Default::default()
-        };
-        let peers = vec![
-            ssh(1, "bastion", None),
-            ssh(2, "via-bastion", Some(1)),
-            SessionConfig {
-                id: 3,
-                name: "win".to_string(),
-                session_type: crate::store::model::SessionType::RDP,
-                ..Default::default()
-            },
-        ];
-        let parent = gtk4::Window::new();
-
-        // New session: direct + SSH peers only (no self yet, no RDP).
-        let dialog = SessionDialog::new_session(&parent, &[], &peers);
-        assert_eq!(dialog.widgets.jump_ids, vec![None, Some(1), Some(2)]);
-        assert_eq!(dialog.widgets.jump.selected(), 0);
-
-        // Picking the depth>1 peer is refused: the selection reverts to
-        // direct (the message text itself is covered display-free).
-        dialog.widgets.jump.set_selected(2);
-        assert_eq!(dialog.widgets.jump.selected(), 0, "depth>1 reverts");
-        let fields = dialog.widgets.fields(&dialog.base);
-        assert_eq!(fields.jump_session_id, None);
-
-        // Picking the clean bastion sticks.
-        dialog.widgets.jump.set_selected(1);
-        assert_eq!(dialog.widgets.jump.selected(), 1);
-        let fields = dialog.widgets.fields(&dialog.base);
-        assert_eq!(fields.jump_session_id, Some(1));
-        dialog.modal.window.close();
-
-        // Edit with a stale id: the missing entry renders and is selected.
-        let stale = SessionConfig {
-            id: 9,
-            name: "web".to_string(),
-            session_type: crate::store::model::SessionType::SSH,
-            jump_session_id: Some(77),
-            forward_rules: Some(vec![ForwardRule {
-                kind: ForwardKind::Local,
-                bind_addr: "127.0.0.1".to_string(),
-                bind_port: 8080,
-                remote_host: "web1.lan".to_string(),
-                remote_port: 80,
-                enabled: true,
-            }]),
-            ..Default::default()
-        };
-        let dialog = SessionDialog::edit(&parent, &stale, &[], &peers);
-        let selected = dialog.widgets.jump.selected() as usize;
-        assert_eq!(dialog.widgets.jump_ids[selected], Some(77));
-        let fields = dialog.widgets.fields(&dialog.base);
-        assert_eq!(
-            fields.jump_session_id,
-            Some(77),
-            "the raw picker value survives"
-        );
-        assert_eq!(
-            config_from_fields(&fields, &[], &peers).jump_session_id,
-            None,
-            "saving a stale id clears it instead of violating the FK"
-        );
-        assert_eq!(dialog.widgets.forward_rules.rows().len(), 1);
-        let fields = dialog.widgets.fields(&dialog.base);
-        assert_eq!(
-            fields.forward_drafts.len(),
-            1,
-            "stored rules load into the editor"
-        );
-        assert_eq!(fields.forward_drafts[0].bind_port, "8080");
-        dialog.modal.window.close();
-    }
-}
+pub(in crate::ui) mod gtk_tests;

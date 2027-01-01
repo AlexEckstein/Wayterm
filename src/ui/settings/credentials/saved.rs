@@ -10,7 +10,9 @@ use zeroize::Zeroizing;
 
 use super::on_runtime_pool;
 use crate::store::SessionStore;
-use crate::transport::credentials::{CredentialError, SavedCredential, SavedCredentials};
+use crate::transport::credentials::{
+    CredentialError, SavedCredential, SavedCredentials, secret_types,
+};
 use crate::ui::settings::{boxed_list, heading, row};
 use crate::ui::widgets::{
     Modal, confirm, dim_label, error_label, ok_cancel_row, set_margins, window_of, wrapped_label,
@@ -69,10 +71,10 @@ impl SavedRow {
 /// A secret type as the table names it.
 pub fn kind(secret_type: &str) -> String {
     match secret_type {
-        "password" => "SSH password",
-        "key_passphrase" => "key passphrase",
-        "vnc_password" => "VNC password",
-        "rdp_password" => "RDP password",
+        secret_types::PASSWORD => "SSH password",
+        secret_types::KEY_PASSPHRASE => "key passphrase",
+        secret_types::VNC_PASSWORD => "VNC password",
+        secret_types::RDP_PASSWORD => "RDP password",
         "" => "secret",
         other => other,
     }
@@ -318,15 +320,19 @@ impl Table {
             if let Some(viewport) = viewport.and_downcast::<gtk4::Viewport>()
                 && !text.is_empty()
             {
-                let label = label.clone();
                 // It gets its place in the page in the layout after the
                 // first tick.
                 let placed = std::cell::Cell::new(false);
-                label.clone().add_tick_callback(move |_, _| {
+                // Weak: closing the window stops the ticks, and a callback
+                // still waiting must not keep the page.
+                let viewport = viewport.downgrade();
+                label.add_tick_callback(move |label, _| {
                     if !placed.replace(true) {
                         return glib::ControlFlow::Continue;
                     }
-                    viewport.scroll_to(&label, None);
+                    if let Some(viewport) = viewport.upgrade() {
+                        viewport.scroll_to(label, None);
+                    }
                     glib::ControlFlow::Break
                 });
             }

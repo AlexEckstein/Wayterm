@@ -3,6 +3,8 @@
 
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
@@ -10,6 +12,7 @@ use std::time::Duration;
 
 use russh::client::{self, Config, Handle};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
@@ -42,6 +45,8 @@ impl From<HandshakeTimeout> for TransportError {
 pub(crate) struct Handshake<'a> {
     params: &'a ConnectParams,
     clock: Arc<ServerClock>,
+    /// [`HANDSHAKE_TIMEOUT`], less in tests that wait it out.
+    limit: Duration,
 }
 
 impl<'a> Handshake<'a> {
@@ -50,6 +55,7 @@ impl<'a> Handshake<'a> {
         Self {
             params,
             clock: Arc::default(),
+            limit: HANDSHAKE_TIMEOUT,
         }
     }
 
@@ -61,12 +67,62 @@ impl<'a> Handshake<'a> {
         tokio::select! {
             biased;
             done = step => Ok(done),
-            () = self.clock.reaches(HANDSHAKE_TIMEOUT) => Err(HandshakeTimeout {
+            () = self.clock.reaches(self.limit) => Err(HandshakeTimeout {
                 host: self.params.host.clone(),
                 port: self.params.port,
-                limit: HANDSHAKE_TIMEOUT,
+                limit: self.limit,
             }),
         }
+    }
+
+    /// The TCP connection to the server: its name looked up, then its
+    /// addresses tried in order. With `give_up_after`, the kernel ends it once
+    /// what was sent has made no headway for that long.
+    pub(crate) async fn tcp(
+        &self,
+        give_up_after: Option<Duration>,
+    ) -> Result<TcpStream, HandlerError> {
+        let io = |err| HandlerError::Ssh(russh::Error::IO(err));
+        let lookup = lookup_host((self.params.host.as_str(), self.params.port));
+        let addresses: Vec<SocketAddr> = self.within(lookup).await?.map_err(io)?.collect();
+        let socket = self
+            .within(self.first_to_accept(&addresses))
+            .await?
+            .map_err(io)?;
+        if let Some(limit) = give_up_after {
+            set_user_timeout(&socket, limit);
+        }
+        Ok(socket)
+    }
+
+    /// Connect to the first of `addresses` that takes the connection. Each
+    /// but the last gets an equal share of the time left when its turn comes,
+    /// so that a silent one cannot use it all up.
+    async fn first_to_accept(&self, addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+        let mut failed = io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "could not resolve to any address",
+        );
+        for (tried, address) in addresses.iter().enumerate() {
+            let attempt = TcpStream::connect(address);
+            let waiting = addresses.len() - tried;
+            // The last one has whatever `within` leaves it.
+            let answered = if waiting == 1 {
+                attempt.await
+            } else {
+                let waited = self.clock.waited().unwrap_or_default();
+                let left = self.limit.saturating_sub(waited);
+                let share = left / u32::try_from(waiting).unwrap_or(u32::MAX);
+                tokio::time::timeout(share, attempt)
+                    .await
+                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            };
+            match answered {
+                Ok(socket) => return Ok(socket),
+                Err(err) => failed = err,
+            }
+        }
+        Err(failed)
     }
 
     /// Exchange SSH keys over `stream` in what is left of the limit, not
@@ -96,6 +152,26 @@ impl<'a> Handshake<'a> {
     }
 }
 
+/// Set `TCP_USER_TIMEOUT` (tcp(7)): the kernel ends `socket` once what was
+/// sent on it has gone `limit` without being acknowledged, or without the other
+/// end making room for it. russh looks to its keepalives between writes only,
+/// so this is what ends a link that dies while one is under way. Best effort:
+/// without it TCP's own retransmissions give up, after some 15 minutes.
+fn set_user_timeout(socket: &TcpStream, limit: Duration) {
+    let millis = libc::c_int::try_from(limit.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: setsockopt(2) reads the `c_int` it is told the size of, during
+    // the call only, and `socket` keeps the descriptor open.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            std::ptr::from_ref(&millis).cast(),
+            size_of_val(&millis) as libc::socklen_t,
+        );
+    }
+}
+
 /// How long a dial has waited on the server: the time since the clock was
 /// made, less what [`Self::paused`] took.
 pub(crate) struct ServerClock {
@@ -121,18 +197,10 @@ impl Default for ServerClock {
 }
 
 impl ServerClock {
-    /// Run `work`, which may block on the user, with the clock stopped.
-    pub(crate) fn paused<T>(&self, work: impl FnOnce() -> T) -> T {
-        let since = Instant::now();
-        self.pauses().since = Some(since);
-        let done = work();
-        {
-            let mut pauses = self.pauses();
-            pauses.since = None;
-            pauses.total += since.elapsed();
-        }
-        self.resumed.notify_one();
-        done
+    /// Stop the clock until the guard drops, for a wait on the user.
+    pub(crate) fn pause(&self) -> Paused<'_> {
+        self.pauses().since = Some(Instant::now());
+        Paused(self)
     }
 
     /// `None` while the clock is stopped.
@@ -157,6 +225,21 @@ impl ServerClock {
 
     fn pauses(&self) -> MutexGuard<'_, Pauses> {
         self.pauses.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Keeps a [`ServerClock`] stopped while it lives.
+pub(crate) struct Paused<'a>(&'a ServerClock);
+
+impl Drop for Paused<'_> {
+    fn drop(&mut self) {
+        {
+            let mut pauses = self.0.pauses();
+            if let Some(since) = pauses.since.take() {
+                pauses.total += since.elapsed();
+            }
+        }
+        self.0.resumed.notify_one();
     }
 }
 

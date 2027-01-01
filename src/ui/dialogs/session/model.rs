@@ -2,7 +2,6 @@
 //! mapping to and from [`SessionConfig`], plus the jump-host and terminal
 //! override picker rules.
 
-use crate::store::SessionStore;
 use crate::store::model::{
     AuthMethod, DEFAULT_SERIAL_BAUD, Folder, RDP_COLOR_DEPTH_DEFAULT, RDP_COLOR_DEPTHS,
     SERIAL_DATA_BITS, SERIAL_DATA_BITS_DEFAULT, SERIAL_FLOW_CONTROL_DEFAULT, SERIAL_FLOW_CONTROLS,
@@ -171,6 +170,13 @@ pub fn parse_resolution(text: &str) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
+/// Why OK must not save the resolution field: it holds something other than
+/// a resolution, which would store as the default.
+pub fn resolution_error(text: &str) -> Option<String> {
+    (!text.trim().is_empty() && parse_resolution(text).is_none())
+        .then(|| "Resolution must be WIDTHxHEIGHT, such as 1920x1080, or empty.".to_string())
+}
+
 pub fn format_resolution(width: Option<u32>, height: Option<u32>) -> String {
     match (width, height) {
         (Some(width), Some(height)) => format!("{width}x{height}"),
@@ -209,7 +215,9 @@ pub fn jump_candidates(peers: &[SessionConfig], self_id: i64) -> Vec<&SessionCon
 }
 
 /// Why `desired` cannot be the jump host, if it cannot. `None` (direct) is
-/// always fine; a stale id reports the peer as missing.
+/// always fine; a stale id reports the peer as missing. The depth limit
+/// counts from both ends, so a session that another jumps through has no
+/// valid choice.
 pub fn jump_error(peers: &[SessionConfig], self_id: i64, desired: Option<i64>) -> Option<String> {
     let id = desired?;
     if id == self_id {
@@ -233,7 +241,49 @@ pub fn jump_error(peers: &[SessionConfig], self_id: i64, desired: Option<i64>) -
             peer.name
         ));
     }
+    if let Some(via) = jumping_through(peers, self_id) {
+        return Some(format!(
+            "“{}” jumps through this session — depth > 1 is not supported.",
+            via.name
+        ));
+    }
     None
+}
+
+/// An SSH session that jumps through session `id`.
+fn jumping_through(peers: &[SessionConfig], id: i64) -> Option<&SessionConfig> {
+    peers
+        .iter()
+        .find(|s| s.id != id && s.session_type == SessionType::SSH && s.jump_session_id == Some(id))
+}
+
+/// Why OK must not save `base` with the type `session_type`: another session
+/// jumps through it, which only an SSH session can be used for.
+pub fn type_save_error(
+    peers: &[SessionConfig],
+    base: &SessionConfig,
+    session_type: &SessionType,
+) -> Option<String> {
+    if !base.session_type.can_be_jump_host() || session_type.can_be_jump_host() {
+        return None;
+    }
+    let via = jumping_through(peers, base.id)?;
+    Some(format!(
+        "“{}” jumps through this session — only SSH sessions can be jump hosts.",
+        via.name
+    ))
+}
+
+/// Why OK must not save the choice: `desired` is a session that exists but
+/// cannot be the jump host, so saving would drop the jump without a word. A
+/// deleted one is left to [`resolve_jump`], which clears it.
+pub fn jump_save_error(
+    peers: &[SessionConfig],
+    self_id: i64,
+    desired: Option<i64>,
+) -> Option<String> {
+    desired.filter(|id| peers.iter().any(|peer| peer.id == *id))?;
+    jump_error(peers, self_id, desired)
 }
 
 /// The stored `jump_session_id` for `desired`: `None` unless the choice is
@@ -245,8 +295,9 @@ pub fn resolve_jump(peers: &[SessionConfig], self_id: i64, desired: Option<i64>)
 
 /// The picker model: entry labels, the id each entry stores (`None` for
 /// direct), and the selected position for the edited row's `current` id. A
-/// stale `current` appends the missing entry so the dialog shows it rather
-/// than failing.
+/// stale `current` gets an entry of its own, so the dialog shows what it is
+/// rather than failing: the name of a session that is not SSH any more, or
+/// else that the host is missing.
 pub fn jump_picker_model(
     peers: &[SessionConfig],
     self_id: i64,
@@ -262,7 +313,13 @@ pub fn jump_picker_model(
         None => 0,
         Some(id) => ids.iter().position(|entry| *entry == Some(id)).map_or_else(
             || {
-                labels.push(jump_missing_label(id));
+                let other_type = peers
+                    .iter()
+                    .find(|s| s.id == id && !s.session_type.can_be_jump_host());
+                labels.push(other_type.map_or_else(
+                    || jump_missing_label(id),
+                    |peer| format!("{} (not an SSH session)", peer.name),
+                ));
                 ids.push(Some(id));
                 (labels.len() - 1) as u32
             },
@@ -353,26 +410,6 @@ pub fn scheme_picker(current: Option<&str>) -> OverridePicker {
     OverridePicker::new(&choices, current)
 }
 
-/// Every folder in the store, nested ones included, in tree order (each
-/// folder directly followed by its subfolders): the folder picker's source.
-pub fn collect_folders(store: &SessionStore) -> rusqlite::Result<Vec<Folder>> {
-    fn walk(
-        store: &SessionStore,
-        parent: Option<i64>,
-        out: &mut Vec<Folder>,
-    ) -> rusqlite::Result<()> {
-        for folder in store.list_folders(parent)? {
-            let id = folder.id;
-            out.push(folder);
-            walk(store, Some(id), out)?;
-        }
-        Ok(())
-    }
-    let mut out = Vec::new();
-    walk(store, None, &mut out)?;
-    Ok(out)
-}
-
 /// The folder picker's labels for `folders` (in tree order): a root folder
 /// is its bare name, a nested one hangs off its parent with a `└──`
 /// branch indented one step per extra level.
@@ -397,25 +434,6 @@ pub fn folder_labels(folders: &[Folder]) -> Vec<String> {
             d => format!("{}└── {}", "    ".repeat(d - 1), folder.name),
         })
         .collect()
-}
-
-/// Every session in the store, across folders, in tree order: the jump
-/// picker's source. (The store only lists one folder at a time, so this
-/// walks the way the session tree does.)
-pub fn collect_peer_sessions(store: &SessionStore) -> Vec<SessionConfig> {
-    fn walk(store: &SessionStore, parent: Option<i64>, out: &mut Vec<SessionConfig>) {
-        if let Ok(folders) = store.list_folders(parent) {
-            for folder in folders {
-                walk(store, Some(folder.id), out);
-            }
-        }
-        if let Ok(sessions) = store.list_sessions(parent) {
-            out.extend(sessions);
-        }
-    }
-    let mut out = Vec::new();
-    walk(store, None, &mut out);
-    out
 }
 
 /// `options` with compression set; no row is created just to say off.
@@ -480,7 +498,6 @@ pub fn config_from_fields(
         host: trimmed_opt(&fields.host),
         port,
         username: trimmed_opt(&fields.username),
-        auth_method: Some(auth_method_from_index(fields.auth_index)),
         // Doc 09 defaults `rdp_compression` on; there is no widget for it.
         rdp_compression: kept.map_or(session_type == SessionType::RDP, |b| b.rdp_compression),
         tmux_enabled: fields.tmux_enabled,
@@ -557,9 +574,11 @@ pub fn config_from_fields(
                 config.host_key_policy = kept.host_key_policy.clone();
                 config.ssh_options = kept.ssh_options.clone();
             }
-            if config.auth_method == Some(AuthMethod::Key) {
+            let method = auth_method_from_index(fields.auth_index);
+            if method == AuthMethod::Key {
                 config.key_path = trimmed_opt(&fields.key_path);
             }
+            config.auth_method = Some(method);
             config.ssh_options = with_compression(config.ssh_options, fields.ssh_compression);
             config.jump_session_id = resolve_jump(peers, base.id, fields.jump_session_id);
             config.forward_rules = match rules_from_drafts(&fields.forward_drafts) {

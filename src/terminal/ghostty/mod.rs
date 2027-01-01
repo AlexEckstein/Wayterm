@@ -23,13 +23,20 @@ use gtk4::{Widget, pango};
 use tokio::sync::mpsc;
 
 use super::backend::{
-    TerminalBackend, TerminalEvent, TerminalFeatures, clamp_opacity, mark_translucent,
+    EventSender, TerminalBackend, TerminalEvent, TerminalFeatures, clamp_opacity, mark_translucent,
 };
 use super::color_scheme;
-use super::vte::EventSender;
+use super::vte::MAX_WAITING_EVENTS;
 use engine::{ClipboardDestination, Effect, Engine, Scroll};
 use view::GhosttyView;
 pub use view::install_options;
+
+/// The linked libghostty-vt's version, such as `1.0.0`.
+pub fn version() -> String {
+    // SAFETY: a static NUL-terminated string the library owns.
+    let version = unsafe { std::ffi::CStr::from_ptr(ffi::wt_ghostty_version()) };
+    version.to_string_lossy().into_owned()
+}
 
 /// The grid a backend starts with, before its widget is allocated.
 const INITIAL_GRID: (u16, u16) = (80, 24);
@@ -49,6 +56,8 @@ struct Watchers {
     input: WatchList<InputWatch>,
     output: WatchList<dyn Fn()>,
     directory: WatchList<dyn Fn(&str)>,
+    /// A BEL; [`GhosttyView`] rings.
+    bell: WatchList<dyn Fn()>,
     /// A program's clipboard write; [`GhosttyView`] applies it.
     clipboard: WatchList<ClipboardWatch>,
 }
@@ -64,12 +73,23 @@ fn each<F: ?Sized>(list: &WatchList<F>) -> Vec<Rc<F>> {
 
 impl Shared {
     /// Forward an engine effect as a terminal event; a reported directory
-    /// and a clipboard write go to the watchers instead.
+    /// and a clipboard write go to the watchers instead. The remote's
+    /// output raises these, so past [`MAX_WAITING_EVENTS`] they are
+    /// dropped.
     fn emit(&self, effects: Vec<Effect>) {
+        // One ring for all the BELs of one chunk of output.
+        let mut rung = false;
         for effect in effects {
             let event = match effect {
                 Effect::Pty(reply) => TerminalEvent::DataOut(reply),
-                Effect::Bell => TerminalEvent::Bell,
+                Effect::Bell => {
+                    if !std::mem::replace(&mut rung, true) {
+                        for ring in each(&self.watchers.bell) {
+                            ring();
+                        }
+                    }
+                    TerminalEvent::Bell
+                }
                 Effect::Notification { title, body } => TerminalEvent::Notification { title, body },
                 Effect::Pwd(dir) => {
                     for watch in each(&self.watchers.directory) {
@@ -84,7 +104,7 @@ impl Shared {
                     continue;
                 }
             };
-            self.events.send(event);
+            self.events.send_capped(event, MAX_WAITING_EVENTS);
         }
     }
 
@@ -101,6 +121,14 @@ impl Shared {
     fn input(&self, data: Vec<u8>) {
         if !data.is_empty() {
             self.engine.scroll(Scroll::Bottom);
+            self.report(data);
+        }
+    }
+
+    /// Bytes for the remote side that nobody typed, such as mouse and
+    /// focus reports: the viewport stays where it is.
+    fn report(&self, data: Vec<u8>) {
+        if !data.is_empty() {
             for watch in each(&self.watchers.input) {
                 watch(&data);
             }
@@ -205,8 +233,10 @@ impl TerminalBackend for GhosttyBackend {
         self.engine().selection_text()
     }
 
+    /// Blank cells are no text: the clipboard keeps what it holds, as
+    /// PRIMARY does.
     fn copy_selection(&self) {
-        if let Some(text) = self.selected_text() {
+        if let Some(text) = self.selected_text().filter(|text| !text.is_empty()) {
             self.view.clipboard().set_text(&text);
         }
     }
@@ -271,15 +301,34 @@ impl TerminalBackend for GhosttyBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::dialogs::auth::tests::acquire_default_ctx;
+    use gtk4::glib;
 
-    fn shared() -> (Shared, mpsc::Receiver<TerminalEvent>) {
-        let (tx, rx) = mpsc::channel(8);
-        let shared = Shared {
+    fn shared_with(tx: mpsc::Sender<TerminalEvent>) -> Shared {
+        Shared {
             engine: Engine::new(INITIAL_GRID.0, INITIAL_GRID.1).expect("engine"),
             events: EventSender::new(tx),
             watchers: Watchers::default(),
-        };
-        (shared, rx)
+        }
+    }
+
+    fn shared() -> (Shared, mpsc::Receiver<TerminalEvent>) {
+        let (tx, rx) = mpsc::channel(8);
+        (shared_with(tx), rx)
+    }
+
+    /// Everything sent and parked, taken one event at a time: each lets the
+    /// drain on the main context fill the channel again.
+    fn drained(rx: &mut mpsc::Receiver<TerminalEvent>) -> impl Iterator<Item = TerminalEvent> {
+        let ctx = glib::MainContext::default();
+        std::iter::from_fn(move || {
+            for _ in 0..1000 {
+                if !ctx.iteration(false) {
+                    break;
+                }
+            }
+            rx.try_recv().ok()
+        })
     }
 
     /// OSC 9 and OSC 777 leave the backend as `Notification`, on the same
@@ -296,5 +345,45 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(TerminalEvent::Bell));
         assert_eq!(rx.try_recv(), Ok(notification("CI", "green")));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// What program output raises waits for the transport only up to a
+    /// cap, so a remote that asks and does not read costs no more memory.
+    /// What the user types is never dropped.
+    #[test]
+    fn a_flood_of_queries_does_not_pile_up_replies() {
+        let _owned = acquire_default_ctx();
+        let (tx, mut rx) = mpsc::channel(1);
+        let shared = shared_with(tx);
+        shared.output(&b"\x1b[c".repeat(100_000));
+        shared.output(&b"\x07\x1b]9;n\x1b\\".repeat(1_000));
+        shared.input(b"x".to_vec());
+
+        let events: Vec<TerminalEvent> = drained(&mut rx).collect();
+        // One in the channel, the cap behind it, and the key.
+        assert_eq!(events.len(), MAX_WAITING_EVENTS + 2);
+        assert_eq!(events.last(), Some(&TerminalEvent::DataOut(b"x".to_vec())));
+    }
+
+    /// The cap counts events, and one can be large: a query that names as
+    /// many colors as the parser takes is answered with 12 KB.
+    #[test]
+    fn the_largest_replies_waiting_stay_within_megabytes() {
+        let _owned = acquire_default_ctx();
+        let (tx, mut rx) = mpsc::channel(1);
+        let shared = shared_with(tx);
+        let query = format!("\x1b]4{}\x07", ";1;?".repeat(510));
+        for _ in 0..6_000 {
+            shared.output(query.as_bytes());
+        }
+
+        let waited: usize = drained(&mut rx)
+            .map(|event| match event {
+                TerminalEvent::DataOut(reply) => reply.len(),
+                other => panic!("{other:?}"),
+            })
+            .sum();
+        assert!(waited > 4 << 20, "the queries were answered: {waited}");
+        assert!(waited < 64 << 20, "{waited} bytes of replies waited");
     }
 }

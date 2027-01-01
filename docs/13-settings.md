@@ -4,14 +4,20 @@ The Settings window, every settings row the app reads or writes, and how
 the window chrome follows the desktop's light or dark theme.
 
 Code: `src/ui/settings.rs` (the window) and `src/ui/settings/` (one module
-per page), `src/store/db.rs` (`settings` table, seed, boolean rows),
-`src/ui/appearance.rs` (theme following).
+per page, plus `apply.rs`, which pushes the rows to the running app),
+`src/store/db.rs` (`settings` table, seed, boolean rows) and
+`src/store/credential_settings.rs` (the Bitwarden rows),
+`src/ui/appearance.rs` (applying the rows to terminals),
+`src/ui/appearance/theme.rs` (theme following) and
+`src/ui/appearance/user_css.rs` (reloading the user's `gtk.css`).
 
 ## Settings window
 
 The header bar's **Settings** button opens it: a sidebar of pages beside
-the selected one. Every page saves each change at once and applies it
-live; there is no Apply button.
+the selected one. There is only ever one: while it is open, the button
+and its shortcut present that window again as it is, and only a new
+window starts on General. Every page saves each change at once and
+applies it live; there is no Apply button.
 
 ### General
 
@@ -24,7 +30,7 @@ live; there is no Apply button.
 | Open SFTP on connect | `sftp_on_connect` | to SSH tabs connected afterwards (doc 07 §Connection model); local tabs never open it (doc 07 §Local tabs) |
 | Minimize to tray on close | `minimize_to_tray` | at each window close (doc 03 §Tray) |
 | Ghostty terminal | `default_backend` (`ghostty`/`vte`) | to tabs opened afterwards, for sessions without their own; disabled with a "rebuild with the backend-ghostty feature to enable" tooltip in a build without the feature (doc 02 §Backend selection) |
-| Clear all reminders | writes `1` to `duplicate_tmux_notice`, `confirm_close_notice` and `key_setup_offer`, and empties `key_setup_declined` | every "Do not show me again" notice shows again, and key login is offered again; greyed out while nothing is silenced |
+| Clear all reminders | writes `1` to `duplicate_tmux_notice`, `confirm_close_notice` and `key_setup_offer`, and empties `key_setup_declined` | every "Do not show me again" notice shows again, and key login is offered again; greyed out while nothing is silenced, looked up again when the page comes into view or the window gets the focus |
 
 Each switch writes `1`/`0`. The stored values are pushed to the modules
 that act on them at startup and after every change.
@@ -66,6 +72,7 @@ a session can name its own.
 | Blinking cursor | `ghostty.cursor_blinks` |
 | Cursor blink period, Text blink period | `ghostty.cursor_blink_ms`, `ghostty.text_blink_ms` (50–5000) |
 | Mouse wheel speed | `ghostty.wheel_rows` (0.5–30) |
+| Audible bell | `ghostty.audible_bell` |
 | Selection color, Selection text color | `ghostty.selection_bg`, `ghostty.selection_fg` |
 | Search match color, Current match color, Search text color | `ghostty.search_bg`, `ghostty.search_current_bg`, `ghostty.search_fg` |
 | Kitty image storage | `ghostty.image_limit_mb` (0–320) |
@@ -94,7 +101,9 @@ drops lines from open tabs.
 ### Credentials
 
 The Bitwarden switch and CLI path, whether the CLI and the keyring answer
-(doc 05 §Settings), and under the keyring a table of the saved credentials,
+(doc 05 §Settings; turning the switch on or pressing Enter in the path
+checks the CLI again, and only the newest check's answer is shown), and
+under the keyring a table of the saved credentials,
 each with Change and Forget (doc 05 §Saved credentials). No secret is
 shown.
 
@@ -143,7 +152,7 @@ once, inside a transaction, when the table is empty.
 | `scrollback_limit` | `10000` | lines each terminal keeps, 0 for none |
 | `vte.*`, `ghostty.*` | — | one backend's options (§Customize); missing or unusable = that option's default |
 | `confirm_close` | `1` | ask before closing a live tab |
-| `reconnect_on_drop` | `1` | reconnect automatically vs ask each attempt |
+| `reconnect_on_drop` | `1` | reconnect automatically, giving up at the third refused sign-in, vs ask each attempt (doc 03 §Reconnect) |
 | `tmux_default` | `0` | not read |
 | `host_key_policy` | `strict` | global host-key policy (doc 04 §Host key verification) |
 | `minimize_to_tray` | — | missing = on |

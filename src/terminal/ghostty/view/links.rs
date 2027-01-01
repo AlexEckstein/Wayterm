@@ -101,8 +101,7 @@ impl Link {
         let line = row * cells.len();
         for (col, cell) in cells.iter_mut().enumerate() {
             if self.cells.binary_search(&(line + col)).is_ok() {
-                // Single, in the text color; main's renderer draws it per
-                // run of equal style.
+                // Single, in the text color.
                 cell.underline = ffi::UNDERLINE_SINGLE;
                 cell.underline_rgb = None;
             }
@@ -112,7 +111,8 @@ impl Link {
 
 /// The link covering a viewport cell, if any: a program's OSC 8
 /// hyperlink, else a URL [`scan_links`] finds in the logical line, the
-/// rows soft-wrapped together around `row`, scanned whole.
+/// rows soft-wrapped together around `row`, scanned whole. None that may
+/// be the tail of a longer URL from above the viewport.
 pub(super) fn link_at(frame: &Frame, row: usize, col: usize) -> Option<Link> {
     let (cols, rows) = (usize::from(frame.info.cols), usize::from(frame.info.rows));
     if row >= rows || col >= cols {
@@ -154,6 +154,12 @@ pub(super) fn link_at(frame: &Frame, row: usize, col: usize) -> Option<Link> {
     let range = scan_links(&line, wraps(last))
         .into_iter()
         .find(|range| range.contains(&target))?;
+    // The line goes on from above: URL characters all the way from its
+    // start may make this the end of a link whose scheme is up there.
+    let cut_above = first == 0 && frame.info.continued != 0;
+    if cut_above && line[..range.start].iter().all(|&c| url_char(c)) {
+        return None;
+    }
     let start = first * cols;
     Some(Link {
         uri: line[range.clone()].iter().collect(),
@@ -247,6 +253,11 @@ fn scheme_at(line: &[char], at: usize) -> Option<&'static str> {
                 .all(|(c, s)| c.eq_ignore_ascii_case(&s))
         })
     })
+}
+
+/// Whether a link can run through `c`.
+fn url_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || LINK_PUNCTUATION.contains(c) || "()[]".contains(c)
 }
 
 /// Where the URL characters starting at `from` end.
@@ -615,6 +626,20 @@ mod tests {
         assert!(engine.snapshot(&mut frame));
         assert!(frame.row_text(0).starts_with("https://"));
         assert_eq!(uri_at(&frame, 0, 0), None);
+    }
+
+    #[test]
+    fn the_tail_of_a_link_cut_by_the_top_of_the_viewport_is_no_link() {
+        // A link that holds another: only the inner one is left on screen.
+        let frame = written(18, 2, "https://a.test/?u=https://b.test/x\r\n");
+        assert_eq!(frame.row_text(0).trim_end(), "https://b.test/x");
+        assert_eq!(uri_at(&frame, 0, 0), None);
+        // The start of its word is above.
+        let frame = written(16, 2, "see this: git+++https://c.test\r\n");
+        assert_eq!(uri_at(&frame, 0, 0), None);
+        // A space parts it from what is above: a link of its own.
+        let frame = written(16, 2, "0123456789abcdef https://d.test\r\n");
+        assert_eq!(uri_at(&frame, 0, 1).as_deref(), Some("https://d.test"));
     }
 
     #[test]

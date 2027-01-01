@@ -613,6 +613,34 @@ fn list_sessions_filters_by_folder() {
     assert_eq!(folder_sessions[0].id, folder_id);
 }
 
+/// Every session's name, in any folder, whatever else its row holds. A name
+/// that is not text is left out and logged.
+#[test]
+fn session_names_are_listed_from_rows_that_cannot_be_read() {
+    let store = SessionStore::in_memory().unwrap();
+    let folder = store.insert_folder("Lab", None).unwrap();
+    store.insert_session_row("web", None);
+    store.insert_session_row("db", Some(folder));
+    let damaged = store.insert_session_row("nas", None);
+    store
+        .conn
+        .execute_batch(
+            "UPDATE sessions SET type = 'floppy';
+             UPDATE sessions SET name = x'00ff' WHERE name = 'nas';",
+        )
+        .unwrap();
+
+    let (buffer, guard) = crate::logging::tests::capture(None);
+    let mut names = store.list_session_names().unwrap();
+    drop(guard);
+    names.sort();
+    assert_eq!(names, ["db", "web"]);
+    let output = buffer.contents();
+    let failed = log_line(&output, "failed to read a session name");
+    assert!(failed.contains("WARN"), "{failed}");
+    assert!(failed.contains(&format!("id={damaged}")), "{failed}");
+}
+
 #[test]
 fn update_session_persists() {
     let store = SessionStore::in_memory().unwrap();
@@ -638,6 +666,22 @@ fn update_session_persists() {
     store.update_session(&config).unwrap();
     let loaded = store.get_session(id).unwrap();
     assert_session_eq(&loaded, &config);
+}
+
+/// An edit of a session deleted meanwhile is lost, so it must not read as
+/// saved.
+#[test]
+fn update_session_of_a_deleted_row_is_an_error() {
+    let store = SessionStore::in_memory().unwrap();
+    let mut config = sample_ssh_config(None);
+    config.id = store.insert_session(&config).unwrap();
+    store.delete_session(config.id).unwrap();
+
+    let updated = store.update_session(&config);
+    assert!(
+        matches!(updated, Err(rusqlite::Error::QueryReturnedNoRows)),
+        "{updated:?}"
+    );
 }
 
 #[test]

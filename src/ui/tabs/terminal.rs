@@ -14,19 +14,20 @@ use gtk4::prelude::*;
 use tokio::sync::mpsc::{self, Receiver, UnboundedReceiver, UnboundedSender, WeakUnboundedSender};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-use vte4::prelude::*;
 
-use super::views::{set_terminal_area, show_error_view};
+use super::views::{set_terminal_area, show_error_view, show_failure};
 use super::{
-    RedialReply, SessionTab, TabType, bump_gen, close_tab, current_gen, current_page, key_offer,
-    local, publish_page_state, publish_status, settle_redial, ssh, start_connect, state,
+    RedialReply, SessionTab, TabType, bump_gen, close_tab, current_gen, current_page, filled,
+    key_offer, local, page_sidebar, publish_page_state, saved_session, set_endpoint, settle_redial,
+    ssh, start_connect, state,
 };
 use crate::macros::InputTap;
 use crate::store::model::SessionConfig;
-#[cfg(feature = "backend-ghostty")]
-use crate::terminal::ghostty::view::GhosttyView;
-use crate::terminal::{BackendKind, TerminalBackend, backend_preference, create_terminal_for};
+use crate::terminal::{
+    BackendKind, TerminalBackend, backend_preference, create_terminal_for, widget,
+};
 use crate::transport::connection::SshConnection;
+use crate::transport::factory::create_transport;
 use crate::transport::reconnect::{ConnectFn, ConnectFuture};
 use crate::transport::types::{TransportError, TransportEvent, TransportState};
 use crate::ui::appearance;
@@ -36,7 +37,7 @@ use crate::ui::tabs::resilience;
 use crate::ui::tabs::terminal_tab::{Notification, TerminalTab};
 use crate::ui::translucency;
 use crate::ui::tray;
-use crate::ui::widgets::{centered_label, data, data_or_default, window_of};
+use crate::ui::widgets::{centered_label, data, data_or_default, focus_unclaimed, window_of};
 
 /// Page data key: the page's [`TerminalPageState`].
 const TERMINAL_PAGE_KEY: &str = "wayterm-terminal-page";
@@ -57,12 +58,28 @@ pub(super) struct TerminalPageState {
     events: RefCell<Option<UnboundedSender<TransportEvent>>>,
     /// The live transport wiring.
     pub(super) terminal_tab: RefCell<Option<TerminalTab>>,
-    /// The connected terminal and the tap on its input (doc 12).
+    /// The connected terminal.
     pub(super) terminal: RefCell<Option<Arc<dyn TerminalBackend>>>,
-    pub(super) input_tap: RefCell<Option<InputTap>>,
+    /// The tap on the input of each terminal the page has, one after another
+    /// (doc 12): a recording goes on into the next.
+    pub(super) input_tap: RefCell<InputTap>,
+    /// The terminal taken off the page ([`Self::retire_terminal`]), until the
+    /// next one is stored.
+    retired: RefCell<Option<Arc<dyn TerminalBackend>>>,
     /// What the connected terminal's shell reports; replaced with the
     /// terminal ([`keep_shell_directory`]).
     shell_directory: RefCell<Rc<ShellDirectory>>,
+}
+
+impl TerminalPageState {
+    /// The terminal is leaving the page: take it out of reach, and the tap on
+    /// its input with it. The backend itself outlives this, because dropping
+    /// it while its widget is being removed raises a Gtk-CRITICAL.
+    pub(super) fn retire_terminal(&self) {
+        if let Some(terminal) = self.terminal.take() {
+            self.retired.replace(Some(terminal));
+        }
+    }
 }
 
 /// The directory one terminal's shell last reported over OSC 7 (doc 02
@@ -133,13 +150,7 @@ pub(super) async fn finish_connect(
         }
         glib::timeout_future(Duration::from_millis(16)).await;
     }
-    let (rows, cols) = match widget.downcast_ref::<vte4::Terminal>() {
-        Some(vte) => (
-            vte.row_count().max(1) as u32,
-            vte.column_count().max(1) as u32,
-        ),
-        None => (24, 80),
-    };
+    let (rows, cols) = widget::measured_grid(&widget).unwrap_or((24, 80));
     // The wait yields: a cancel, a retry or a close may have overtaken us.
     if current_gen(page) != generation || notebook.page_num(page).is_none() {
         return;
@@ -147,7 +158,8 @@ pub(super) async fn finish_connect(
 
     let main_ctx = glib::MainContext::default();
     // Macro recording listens between the terminal and the pump (doc 12).
-    let (handle, input_tap) = InputTap::wrap(handle, &main_ctx);
+    let input_tap = terminal_state(page).input_tap.borrow().clone();
+    let handle = input_tap.attach(handle, &main_ctx);
     let (notify_tx, notify_rx) = mpsc::channel(NOTIFICATION_QUEUE);
     let wired = TerminalTab::new(
         session,
@@ -160,16 +172,24 @@ pub(super) async fn finish_connect(
     );
     let (terminal_tab, state_rx) = match wired {
         Ok(wired) => wired,
-        Err(err) => return show_error_view(notebook, page, session, &err.to_string()),
+        Err(err) => {
+            let (host, port) = status_endpoint(session, "");
+            return show_failure(notebook, page, session, &err.to_string(), &host, port);
+        }
     };
     let (host, port) = status_endpoint(session, terminal_tab.description());
     terminal_state(page)
         .terminal_tab
         .replace(Some(terminal_tab));
     SessionTab::set_terminal_for_page(page, backend, input_tap);
+    terminal_state(page).retired.replace(None);
     let tab_id = state(page).tab_id.get();
     let cancel = resilience::register_connected_tab(tab_id, redial_fn(notebook, page, tab_id));
+    let asks_about = reconnect_target(page, host.clone());
+    let prompt = resilience::reconnect_prompt(asks_about, window_of(page).as_ref());
+    resilience::set_reconnect_prompt(tab_id, prompt);
     let events = page_events(notebook, page, session, host, port);
+    resilience::set_state_channel(tab_id, &events);
     spawn_state_forward(notebook, page, generation, cancel, state_rx, events);
     let app = window_of(page).and_then(|window| window.application());
     spawn_notification_drain(notebook, page, session, notify_rx, move |alert| {
@@ -199,15 +219,6 @@ pub(super) fn focus_after_connect(notebook: &gtk4::Notebook, page: &gtk4::Widget
     }
 }
 
-/// No widget has focus, or only a container of `page` (GTK may hand focus
-/// to an ancestor when the focused terminal is removed).
-fn focus_unclaimed(page: &gtk4::Widget) -> bool {
-    match page.root().and_then(|root| root.focus()) {
-        None => true,
-        Some(focus) => focus == *page || page.is_ancestor(&focus),
-    }
-}
-
 /// After a page closes, the current page's terminal takes focus if the
 /// closed page took it along: GTK leaves it on the notebook itself, where
 /// typing goes nowhere. Focus elsewhere (the tree, a sidebar entry) stays.
@@ -223,8 +234,9 @@ pub(super) fn focus_after_close(notebook: &gtk4::Notebook) {
 
 /// Give the page's terminal keyboard focus, so typing reaches the shell
 /// instead of whatever opened the tab (the session tree, whose type-ahead
-/// search would take the keys). Only on the current page: a background
-/// tab's connect or redial must not take focus from the tab in use.
+/// search would take the keys); on a VNC page, its desktop. Only on the
+/// current page: a background tab's connect or redial must not take focus
+/// from the tab in use.
 pub(super) fn focus_terminal(notebook: &gtk4::Notebook, page: &gtk4::Widget) {
     if current_page(notebook).as_ref() != Some(page) {
         return;
@@ -232,6 +244,9 @@ pub(super) fn focus_terminal(notebook: &gtk4::Notebook, page: &gtk4::Widget) {
     let terminal = existing_terminal_state(page).and_then(|t| t.terminal.borrow().clone());
     if let Some(backend) = terminal {
         backend.widget().grab_focus();
+    } else if let Some(desktop) = page.first_child().and_downcast::<gtk4::DrawingArea>() {
+        // A VNC page holds its framebuffer directly (doc 08 §VNC).
+        desktop.grab_focus();
     }
 }
 
@@ -241,15 +256,42 @@ fn status_endpoint(session: &SessionConfig, description: &str) -> (String, u16) 
     match TabType::of(&session.session_type) {
         TabType::Local => (description.to_string(), 0),
         _ => (
-            session.host.clone().unwrap_or_default(),
+            filled(&session.host).unwrap_or_default().to_string(),
             session.port.unwrap_or(22),
         ),
     }
 }
 
+/// The host the reconnect question names, read when it is asked: the
+/// session's as saved then, else `connected`, the one last connected to.
+fn reconnect_target(
+    page: &gtk4::Widget,
+    connected: String,
+) -> impl Fn() -> String + Send + Sync + 'static {
+    let page = glib::SendWeakRef::from(page.downgrade());
+    move || {
+        let saved = page.upgrade().and_then(|page| saved_host(&page));
+        saved.unwrap_or_else(|| connected.clone())
+    }
+}
+
+/// [`status_endpoint`]'s host for a connect of `page` made now.
+fn saved_host(page: &gtk4::Widget) -> Option<String> {
+    let session = saved_session(page, &*state(page).session()?)?;
+    let description = match TabType::of(&session.session_type) {
+        // A local shell's and a serial line's names are their transports'.
+        TabType::Local => create_transport(&session, None, mpsc::channel(1).0, 24, 80)
+            .ok()?
+            .description(),
+        _ => String::new(),
+    };
+    Some(status_endpoint(&session, &description).0)
+}
+
 /// The page's state channel, created with its drain on first use: every
 /// attempt's forwarder feeds it, and so does the reconnect driver
-/// (`Reconnecting { attempt }`), so it outlives any one attempt.
+/// (`Reconnecting { attempt }`), so it outlives any one attempt. `host` and
+/// `port` are the endpoint of the attempt asking, which the status bar names.
 pub(super) fn page_events(
     notebook: &gtk4::Notebook,
     page: &gtk4::Widget,
@@ -257,6 +299,7 @@ pub(super) fn page_events(
     host: String,
     port: u16,
 ) -> UnboundedSender<TransportEvent> {
+    set_endpoint(page, host, port);
     let state = terminal_state(page);
     if let Some(events) = state.events.borrow().clone() {
         return events;
@@ -265,7 +308,7 @@ pub(super) fn page_events(
     // The page holds the only lasting sender: the drain ends with the page.
     state.events.replace(Some(events.clone()));
     let downgraded = events.downgrade();
-    spawn_state_drain(notebook, page, session, host, port, downgraded, rx);
+    spawn_state_drain(notebook, page, session, downgraded, rx);
     events
 }
 
@@ -315,17 +358,19 @@ fn spawn_state_drain(
     notebook: &gtk4::Notebook,
     page: &gtk4::Widget,
     session: &Rc<SessionConfig>,
-    host: String,
-    port: u16,
     events: WeakUnboundedSender<TransportEvent>,
     mut rx: UnboundedReceiver<TransportEvent>,
 ) {
     let app = window_of(page).and_then(|window| window.application());
     let tab_id = state(page).tab_id.get();
-    let (notebook, session, page) = (notebook.clone(), session.clone(), page.downgrade());
+    let (notebook, first, page) = (notebook.clone(), session.clone(), page.downgrade());
     glib::MainContext::default().spawn_local(async move {
         while let Some(event) = rx.recv().await {
             let Some(page) = page.upgrade() else { break };
+            // A later connect may have read the session anew.
+            let session = super::state(&page)
+                .session()
+                .unwrap_or_else(|| first.clone());
             match event {
                 TransportEvent::StateChanged(state) => {
                     if state == TransportState::Connected {
@@ -333,7 +378,7 @@ fn spawn_state_drain(
                         super::state(&page).newly_opened.set(false);
                     }
                     resilience::set_tab_state(tab_id, state.clone());
-                    publish_status(&page, state, &host, port);
+                    publish_page_state(&page, state);
                 }
                 TransportEvent::Error(message) => {
                     let state = TransportState::Error(message.clone());
@@ -341,10 +386,10 @@ fn spawn_state_drain(
                     // The page was wired before its transport failed.
                     release_connection(&notebook, &page);
                     show_error_view(&notebook, &page, &session, &message);
-                    publish_status(&page, state, &host, port);
+                    publish_page_state(&page, state);
                 }
                 TransportEvent::ConnectionLost => {
-                    publish_status(&page, TransportState::Disconnected, &host, port);
+                    publish_page_state(&page, TransportState::Disconnected);
                     if let Some(app) = &app {
                         tray::send_disconnect_notification(app, &session.name);
                     }
@@ -357,7 +402,7 @@ fn spawn_state_drain(
                 }
                 TransportEvent::SessionEnded => {
                     resilience::set_tab_state(tab_id, TransportState::Disconnected);
-                    publish_status(&page, TransportState::Disconnected, &host, port);
+                    publish_page_state(&page, TransportState::Disconnected);
                     show_session_ended(&notebook, &page);
                 }
                 TransportEvent::DataReceived(_) => {}
@@ -444,7 +489,7 @@ fn redial_fn(notebook: &gtk4::Notebook, page: &gtk4::Widget, tab_id: i64) -> Con
 /// Main thread: rewire `page` for a driver attempt; `reply` gets the verdict.
 fn redial(notebook: &gtk4::Notebook, page: &gtk4::Widget, reply: RedialReply) {
     let state = state(page);
-    let Some(session) = state.session.get().cloned() else {
+    let Some(session) = state.session() else {
         return;
     };
     if notebook.page_num(page).is_none() {
@@ -468,7 +513,7 @@ fn release_connection(notebook: &gtk4::Notebook, page: &gtk4::Widget) {
     key_offer::hide(page);
     ssh::stop_forward_engine(page);
     close_terminal(page);
-    ssh::release_sidebar(notebook, page);
+    page_sidebar::release_sidebar(notebook, page);
 }
 
 /// Disconnect landed while a redial was in flight: drop the attempt.
@@ -487,22 +532,11 @@ pub(super) fn keep_shell_directory(page: &gtk4::Widget, terminal: &gtk4::Widget)
     let shell = Rc::new(ShellDirectory::default());
     let watch = Rc::downgrade(&shell);
     terminal_state(page).shell_directory.replace(shell);
-    if let Some(vte) = terminal.downcast_ref::<vte4::Terminal>() {
-        let watch = watch.clone();
-        vte.connect_current_directory_uri_changed(move |term| {
-            if let (Some(shell), Some(uri)) = (watch.upgrade(), term.current_directory_uri()) {
-                shell.reported(&uri);
-            }
-        });
-    }
-    #[cfg(feature = "backend-ghostty")]
-    if let Some(view) = terminal.downcast_ref::<GhosttyView>() {
-        view.connect_directory(move |uri| {
-            if let Some(shell) = watch.upgrade() {
-                shell.reported(uri);
-            }
-        });
-    }
+    widget::connect_directory(terminal, move |uri| {
+        if let Some(shell) = watch.upgrade() {
+            shell.reported(uri);
+        }
+    });
 }
 
 /// The shell exited on its own: stop the forwards and the sidebar's SFTP
@@ -523,7 +557,7 @@ pub(super) fn show_session_ended(notebook: &gtk4::Notebook, page: &gtk4::Widget)
         };
         match choice {
             EndedChoice::Reconnect => {
-                if let Some(session) = state(&page).session.get().cloned() {
+                if let Some(session) = state(&page).session() {
                     start_connect(&notebook, &page, &session);
                 }
             }
@@ -563,6 +597,15 @@ mod tests {
         shell.reported("kitty-shell-cwd://box/tmp");
         shell.reported("/tmp");
         assert_eq!(shell.path().as_deref(), Some("/srv"));
+    }
+
+    #[test]
+    fn status_endpoint_shows_the_host_as_it_is_dialed() {
+        let ssh = SessionConfig {
+            host: Some("  db.example ".into()),
+            ..Default::default()
+        };
+        assert_eq!(status_endpoint(&ssh, "ignored"), ("db.example".into(), 22));
     }
 
     #[test]

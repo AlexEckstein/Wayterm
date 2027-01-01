@@ -1,9 +1,12 @@
-//! The display-free half of the session tree: row collection and icons.
+//! The display-free half of the session tree: row collection, icons and moves.
 
 use crate::store::SessionStore;
-use crate::store::model::{SessionConfig, SessionType};
+use crate::store::model::{AuthMethod, SessionConfig, SessionHostKey, SessionType};
 
-use super::{SessionRow, cloned_session, collect_rows};
+use super::{
+    Dragged, SessionRow, can_move, cloned_session, collect_peer_sessions, collect_rows,
+    delete_with_secrets, folder_name, keep_jump_host, move_item,
+};
 
 #[test]
 fn collect_rows_empty_store() {
@@ -153,6 +156,156 @@ fn session_persists_across_fresh_connection() {
     );
 }
 
+/// Make session `id` in the database at `path` one the store cannot read.
+fn make_unreadable(path: &std::path::Path, id: i64) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("UPDATE sessions SET type = 'floppy' WHERE id = ?1", [id])
+        .unwrap();
+}
+
+#[test]
+fn an_unreadable_row_does_not_empty_the_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wayterm.db");
+    let store = SessionStore::open(&path).unwrap();
+    let work = store.insert_folder("Work", None).unwrap();
+    let session = |name: &str, folder_id| SessionConfig {
+        name: name.to_string(),
+        folder_id,
+        ..Default::default()
+    };
+    let bad = store.insert_session(&session("bad", Some(work))).unwrap();
+    store.insert_session(&session("home", None)).unwrap();
+    make_unreadable(&path, bad);
+
+    let names: Vec<String> = collect_rows(&store)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    assert_eq!(names, ["Work", "home"]);
+}
+
+#[test]
+fn an_unreadable_folder_does_not_empty_the_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wayterm.db");
+    let store = SessionStore::open(&path).unwrap();
+    let work = store.insert_folder("Work", None).unwrap();
+    let bad = store.insert_folder("bad", Some(work)).unwrap();
+    let home = SessionConfig {
+        name: "home".to_string(),
+        ..Default::default()
+    };
+    let home = store.insert_session(&home).unwrap();
+    make_folder_unreadable(&path, bad);
+
+    let names: Vec<String> = collect_rows(&store)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    assert_eq!(names, ["Work", "home"]);
+
+    // With nothing left to show, the caller still hears why.
+    store.delete_session(home).unwrap();
+    make_folder_unreadable(&path, work);
+    assert!(collect_rows(&store).is_err());
+}
+
+#[test]
+fn an_unreadable_row_hides_nothing_beside_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wayterm.db");
+    let store = SessionStore::open(&path).unwrap();
+    let work = store.insert_folder("Work", None).unwrap();
+    let broken = store.insert_folder("broken", None).unwrap();
+    let session = |name: &str, folder_id| {
+        let config = SessionConfig {
+            name: name.to_string(),
+            folder_id,
+            ..Default::default()
+        };
+        store.insert_session(&config).unwrap()
+    };
+    session("web", Some(work));
+    let in_work = session("damaged", Some(work));
+    session("inside", Some(broken));
+    session("home", None);
+    let at_root = session("damaged too", None);
+    make_unreadable(&path, in_work);
+    make_unreadable(&path, at_root);
+    make_folder_unreadable(&path, broken);
+
+    // The tree cannot show a folder it cannot read, or what is in it.
+    let names: Vec<String> = collect_rows(&store)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    assert_eq!(names, ["Work", "web", "home"]);
+
+    // A jump host needs only its own row.
+    let peers: Vec<String> = collect_peer_sessions(&store)
+        .into_iter()
+        .map(|peer| peer.name)
+        .collect();
+    assert_eq!(peers, ["web", "inside", "home"]);
+}
+
+/// Put text where the store expects a number in folder `id`.
+pub(super) fn make_folder_unreadable(path: &std::path::Path, id: i64) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("UPDATE folders SET sort_order = 'last' WHERE id = ?1", [id])
+        .unwrap();
+}
+
+#[test]
+fn a_jump_host_beside_an_unreadable_row_is_still_offered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wayterm.db");
+    let store = SessionStore::open(&path).unwrap();
+    let hosts = store.insert_folder("Hosts", None).unwrap();
+    let session = |name: &str, folder_id, jump_session_id| SessionConfig {
+        name: name.to_string(),
+        folder_id,
+        jump_session_id,
+        ..Default::default()
+    };
+    let bastion = store
+        .insert_session(&session("bastion", Some(hosts), None))
+        .unwrap();
+    let bad = store
+        .insert_session(&session("bad", Some(hosts), None))
+        .unwrap();
+    let web = session("web", None, Some(bastion));
+    make_unreadable(&path, bad);
+
+    let ids = |peers: &[SessionConfig]| peers.iter().map(|peer| peer.id).collect::<Vec<_>>();
+    let mut peers = collect_peer_sessions(&store);
+    assert_eq!(ids(&peers), [bastion]);
+    keep_jump_host(&store, &web, &mut peers).unwrap();
+    assert_eq!(ids(&peers), [bastion]);
+
+    // A listing that failed as a whole leaves the jump host to be fetched.
+    let mut peers = Vec::new();
+    keep_jump_host(&store, &web, &mut peers).unwrap();
+    assert_eq!(ids(&peers), [bastion]);
+
+    make_unreadable(&path, bastion);
+    assert!(keep_jump_host(&store, &web, &mut Vec::new()).is_err());
+}
+
+#[test]
+fn a_blank_name_makes_no_folder() {
+    for typed in ["", "   ", "\t"] {
+        assert_eq!(folder_name(typed), None, "{typed:?}");
+    }
+    assert_eq!(folder_name("  Work "), Some("Work"));
+}
+
 #[test]
 fn cloned_session_is_a_new_copy_in_the_same_folder() {
     let store = SessionStore::in_memory().unwrap();
@@ -180,4 +333,106 @@ fn cloned_session_is_a_new_copy_in_the_same_folder() {
     assert_eq!(clone.username.as_deref(), Some("admin"));
     // The original is untouched.
     assert_eq!(store.get_session(original_id).unwrap().name, "web");
+}
+
+#[test]
+fn a_slow_keyring_does_not_hold_up_a_delete() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let store = SessionStore::in_memory().unwrap();
+    let id = store.insert_session(&SessionConfig::default()).unwrap();
+    let (unlock, locked) = mpsc::channel::<()>();
+    let (answer, answered) = mpsc::channel();
+    delete_with_secrets(&store, id, move |id| {
+        // A keyring that waits to be unlocked, which the test only gets
+        // to do once the delete has returned.
+        let unlocked = locked.recv_timeout(Duration::from_secs(5)).is_ok();
+        answer.send((id, unlocked)).unwrap();
+        0
+    })
+    .unwrap();
+    assert!(store.get_session(id).is_err());
+    // Nobody is left to receive this if the keyring already gave up.
+    let _ = unlock.send(());
+    assert_eq!(
+        answered.recv_timeout(Duration::from_secs(10)),
+        Ok((id, true))
+    );
+}
+
+#[test]
+fn a_folder_is_not_moved_into_itself_or_below() {
+    let store = SessionStore::in_memory().unwrap();
+    let a = store.insert_folder("A", None).unwrap();
+    let b = store.insert_folder("B", Some(a)).unwrap();
+    let c = store.insert_folder("C", Some(b)).unwrap();
+
+    for target in [a, b, c] {
+        assert!(!can_move(&store, Dragged::Folder(a), Some(target)));
+        assert!(!move_item(&store, Dragged::Folder(a), Some(target)).unwrap());
+    }
+    assert_eq!(store.get_folder(a).unwrap().parent_id, None);
+    // A sub-folder may move up, or out to the root.
+    assert!(can_move(&store, Dragged::Folder(c), Some(a)));
+    assert!(can_move(&store, Dragged::Folder(c), None));
+}
+
+#[test]
+fn a_move_to_where_it_already_is_would_change_nothing() {
+    let store = SessionStore::in_memory().unwrap();
+    let outer = store.insert_folder("Outer", None).unwrap();
+    let inner = store.insert_folder("Inner", Some(outer)).unwrap();
+    let session = |folder_id| {
+        let config = SessionConfig {
+            folder_id,
+            ..Default::default()
+        };
+        store.insert_session(&config).unwrap()
+    };
+    let (at_root, filed) = (session(None), session(Some(outer)));
+
+    assert!(!can_move(&store, Dragged::Session(at_root), None));
+    assert!(!can_move(&store, Dragged::Session(filed), Some(outer)));
+    assert!(!can_move(&store, Dragged::Folder(outer), None));
+    assert!(!can_move(&store, Dragged::Folder(inner), Some(outer)));
+    // Nor can what is gone be moved.
+    assert!(!can_move(&store, Dragged::Session(999), Some(outer)));
+    assert!(!can_move(&store, Dragged::Folder(999), Some(outer)));
+}
+
+#[test]
+fn moving_a_session_changes_its_folder_and_nothing_else() {
+    let store = SessionStore::in_memory().unwrap();
+    let folder = store.insert_folder("A", None).unwrap();
+    let id = store
+        .insert_session(&SessionConfig {
+            name: "web".to_string(),
+            host: Some("web.example".to_string()),
+            port: Some(2222),
+            username: Some("admin".to_string()),
+            auth_method: Some(AuthMethod::Key),
+            key_path: Some("/keys/web".to_string()),
+            tmux_enabled: true,
+            tmux_session_name: Some("work".to_string()),
+            icon: Some("wayterm-homelab".to_string()),
+            host_keys: Some(vec![SessionHostKey {
+                key_type: "ssh-ed25519".to_string(),
+                key: "AAAA".to_string(),
+            }]),
+            ..Default::default()
+        })
+        .unwrap();
+    let before = store.get_session(id).unwrap();
+    assert!(before.host_keys.is_some());
+
+    assert!(can_move(&store, Dragged::Session(id), Some(folder)));
+    assert!(move_item(&store, Dragged::Session(id), Some(folder)).unwrap());
+
+    let mut expected = serde_json::to_value(&before).unwrap();
+    expected["folder_id"] = folder.into();
+    let after = store.get_session(id).unwrap();
+    assert_eq!(serde_json::to_value(&after).unwrap(), expected);
 }

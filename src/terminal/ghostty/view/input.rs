@@ -11,10 +11,11 @@
 //! keys for the wheel under alternate scroll, else local, where a
 //! primary-button drag selects (by word after a double click, by line after
 //! a triple), a finished selection goes to PRIMARY, a middle click pastes
-//! PRIMARY, and the wheel scrolls the viewport three rows per notch (smooth
-//! steps accumulate). Shift keeps them local. Focus
-//! changes are reported when the program asks. A press or a typed key ends
-//! the search, as it clears the selection.
+//! PRIMARY, and the wheel scrolls the viewport, a notch being
+//! `ghostty.wheel_rows` rows, three by default (smooth steps accumulate).
+//! Shift keeps them local. Focus changes are reported when the program
+//! asks. A press or a typed key ends the search, as it clears the
+//! selection.
 
 use std::cell::Cell;
 
@@ -36,10 +37,10 @@ impl GhosttyView {
     pub(super) fn install_input(&self) {
         let keys = gtk4::EventControllerKey::new();
         let view = self.downgrade();
-        keys.connect_key_pressed(move |keys, keyval, _, state| {
-            let handled = view
-                .upgrade()
-                .is_some_and(|view| view.key_event(keyval, state, || view.im_filter(keys)));
+        keys.connect_key_pressed(move |keys, keyval, keycode, state| {
+            let handled = view.upgrade().is_some_and(|view| {
+                view.key_event(keyval, keycode, state, || view.im_filter(keys))
+            });
             if handled {
                 glib::Propagation::Stop
             } else {
@@ -306,10 +307,13 @@ impl GhosttyView {
     }
 
     /// Middle button down: paste PRIMARY, bracketed when the program
-    /// enabled mode 2004, unless the program tracks the mouse.
+    /// enabled mode 2004, unless the program tracks the mouse or the
+    /// desktop turned middle-click paste off.
     pub(super) fn paste_primary(&self, state: gdk::ModifierType) {
         let Some(shared) = self.shared() else { return };
-        if route(shared.engine.mouse_modes(), state, false) != Route::Local {
+        if !self.settings().is_gtk_enable_primary_paste()
+            || route(shared.engine.mouse_modes(), state, false) != Route::Local
+        {
             return;
         }
         let clipboard = self.primary_clipboard();
@@ -359,7 +363,7 @@ impl GhosttyView {
     pub(super) fn focus_changed(&self, gained: bool) {
         self.im_focus(gained);
         if let Some(shared) = self.shared() {
-            shared.input(shared.engine.encode_focus(gained));
+            shared.report(shared.engine.encode_focus(gained));
         }
         self.imp().focused.set(gained);
         self.stop_blink();
@@ -391,7 +395,12 @@ impl GhosttyView {
             }
             Route::Arrows => {
                 let keysym = if rows < 0 { ARROW_UP } else { ARROW_DOWN };
-                shared.input(shared.engine.encode_key(keysym, 0, 0, "").repeat(count));
+                shared.input(
+                    shared
+                        .engine
+                        .encode_key(keysym, 0, 0, 0, 0, "")
+                        .repeat(count),
+                );
             }
         }
         self.queue_draw();
@@ -434,7 +443,7 @@ impl GhosttyView {
         // One report per chunk, as VTE sends them: the macro recorder
         // skips reports chunk by chunk (doc 12).
         for _ in 0..count {
-            shared.input(report.clone());
+            shared.report(report.clone());
         }
     }
 
@@ -472,11 +481,12 @@ impl GhosttyView {
     ) {
         self.imp().motion_cell.set(Some(self.cell_at(at.0, at.1)));
         let event = self.mouse_event(action, button, state, at);
-        shared.input(shared.engine.encode_mouse(&event));
+        shared.report(shared.engine.encode_mouse(&event));
         self.queue_draw();
     }
 
-    /// Send motion to the program once per cell entered.
+    /// Send motion to the program: once per cell entered, or every move
+    /// where it is told pixels.
     fn report_motion(
         &self,
         shared: &Shared,
@@ -485,27 +495,28 @@ impl GhosttyView {
         at: (f64, f64),
     ) {
         let cell = Some(self.cell_at(at.0, at.1));
-        if self.imp().motion_cell.replace(cell) != cell {
+        if self.imp().motion_cell.replace(cell) != cell || shared.engine.reports_pixels() {
             let event = self.mouse_event(ffi::MOUSE_MOTION, button, state, at);
-            shared.input(shared.engine.encode_mouse(&event));
+            shared.report(shared.engine.encode_mouse(&event));
         }
     }
 
     /// Encode a key press with the text its keyval stands for.
-    pub(super) fn key(&self, keyval: gdk::Key, state: gdk::ModifierType) -> bool {
+    pub(super) fn key(&self, keyval: gdk::Key, keycode: u32, state: gdk::ModifierType) -> bool {
         let text: String = keyval
             .to_unicode()
             .filter(|c| !c.is_control())
             .map(String::from)
             .unwrap_or_default();
-        self.key_with_text(keyval, state, &text)
+        self.key_with_text(keyval, keycode, state, &text)
     }
 
     /// Encode a key press producing `text`; `false` lets it propagate
-    /// (modifier-only keys).
+    /// (modifier-only keys). `keycode` is the physical key.
     pub(super) fn key_with_text(
         &self,
         keyval: gdk::Key,
+        keycode: u32,
         state: gdk::ModifierType,
         text: &str,
     ) -> bool {
@@ -517,7 +528,9 @@ impl GhosttyView {
             self.queue_draw();
             return true;
         }
-        if select_output_key(keyval, state) {
+        let unshifted = self.unshifted(keyval, keycode);
+        let latin = self.latin(keycode);
+        if select_output_key(keyval, keycode, unshifted, latin, state) {
             if shared.engine.select_output() {
                 self.copy_primary();
                 self.queue_draw();
@@ -525,10 +538,10 @@ impl GhosttyView {
             return true;
         }
         let mods = mods(state);
-        let unshifted = keyval.to_lower().to_unicode().map_or(0, u32::from);
-        let bytes = shared
-            .engine
-            .encode_key(keyval.into_glib(), unshifted, mods, text);
+        let bytes =
+            shared
+                .engine
+                .encode_key(keyval.into_glib(), keycode, unshifted, latin, mods, text);
         if bytes.is_empty() {
             return false;
         }
@@ -538,6 +551,38 @@ impl GhosttyView {
         self.queue_draw();
         true
     }
+
+    /// The codepoint the key `keycode` types with no modifier, in the layout
+    /// that gave `keyval`: how the Kitty protocol names a key. Where the
+    /// keymap says nothing, the keyval's own, lowercased.
+    fn unshifted(&self, keyval: gdk::Key, keycode: u32) -> u32 {
+        let keys = self.display().map_keycode(keycode).unwrap_or_default();
+        let layout = keys.iter().find(|(_, key)| *key == keyval);
+        let layout = layout.map(|(at, _)| at.group());
+        keys.iter()
+            .find(|(at, _)| Some(at.group()) == layout && at.level() == 0)
+            .and_then(|(_, key)| key.to_unicode())
+            .or_else(|| keyval.to_lower().to_unicode())
+            .map_or(0, u32::from)
+    }
+
+    /// What a Latin layout types on the key `keycode` (see [`latin_keyval`]).
+    fn latin(&self, keycode: u32) -> u32 {
+        let keys = self.display().map_keycode(keycode).unwrap_or_default();
+        latin_keyval(keys.iter().map(|(at, key)| (at.group(), at.level(), *key)))
+    }
+}
+
+/// What the first layout that types ASCII on a key types there without Shift,
+/// as a keyval, else 0: how the encoder is told a key of another script.
+/// `keys` is what `map_keycode` says of the key, as `(group, level, keyval)`.
+fn latin_keyval(keys: impl IntoIterator<Item = (i32, i32, gdk::Key)>) -> u32 {
+    keys.into_iter()
+        .filter(|&(_, level, key)| {
+            level == 0 && key.to_unicode().is_some_and(|c| c.is_ascii_graphic())
+        })
+        .min_by_key(|&(group, ..)| group)
+        .map_or(0, |(.., key)| key.into_glib())
 }
 
 /// Where a mouse event goes.
@@ -601,8 +646,6 @@ fn wheel_rows(
     (whole as isize, total - whole)
 }
 
-/// Shift+PageUp/PageDown scroll a page of `rows`, Shift+Home/End to the
-/// top/bottom, as VTE does; other modifiers let the key reach the remote.
 /// The modifiers a local key is told apart by; Caps Lock does not count.
 fn key_mods(state: gdk::ModifierType) -> gdk::ModifierType {
     state
@@ -616,6 +659,9 @@ fn ctrl_shift(state: gdk::ModifierType) -> bool {
     key_mods(state) == gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK
 }
 
+/// The scroll a key asks for: Shift+PageUp/PageDown a page of `rows` and
+/// Shift+Home/End the top or bottom, as VTE does, on the keypad too, and
+/// Ctrl+Shift+Up/Down the shell prompt before or after.
 fn scroll_key(keyval: gdk::Key, state: gdk::ModifierType, rows: u16) -> Option<Scroll> {
     if ctrl_shift(state) {
         return match keyval {
@@ -629,17 +675,38 @@ fn scroll_key(keyval: gdk::Key, state: gdk::ModifierType, rows: u16) -> Option<S
     }
     let page = isize::try_from(rows.max(1)).unwrap_or(isize::MAX);
     match keyval {
-        gdk::Key::Page_Up => Some(Scroll::By(-page)),
-        gdk::Key::Page_Down => Some(Scroll::By(page)),
-        gdk::Key::Home => Some(Scroll::Top),
-        gdk::Key::End => Some(Scroll::Bottom),
+        gdk::Key::Page_Up | gdk::Key::KP_Page_Up => Some(Scroll::By(-page)),
+        gdk::Key::Page_Down | gdk::Key::KP_Page_Down => Some(Scroll::By(page)),
+        gdk::Key::Home | gdk::Key::KP_Home => Some(Scroll::Top),
+        gdk::Key::End | gdk::Key::KP_End => Some(Scroll::Bottom),
         _ => None,
     }
 }
 
-/// Ctrl+Shift+O selects a command's output.
-fn select_output_key(keyval: gdk::Key, state: gdk::ModifierType) -> bool {
-    ctrl_shift(state) && matches!(keyval, gdk::Key::O | gdk::Key::o)
+/// The X11 keycode of the US `o` key, the position `physical_key` in `shim.c`
+/// falls back to (Wayland GDK keycodes number it the same).
+const US_O_KEYCODE: u32 = 32;
+
+/// Ctrl+Shift+O selects a command's output. A key that types a Latin letter
+/// stays that letter. On a key of another script (`unshifted`, what it types
+/// with no modifier), O is where a Latin layout types it (`latin`, see
+/// [`latin_keyval`]), or, with no Latin layout, the key at the US O's place
+/// (`keycode`), as for the encoder's Ctrl chords.
+fn select_output_key(
+    keyval: gdk::Key,
+    keycode: u32,
+    unshifted: u32,
+    latin: u32,
+    state: gdk::ModifierType,
+) -> bool {
+    let is_o = match keyval.to_unicode() {
+        Some(letter) if letter.is_ascii_alphabetic() => letter.eq_ignore_ascii_case(&'o'),
+        _ => {
+            unshifted >= ffi::PAST_LATIN
+                && (latin == gdk::Key::o.into_glib() || (latin == 0 && keycode == US_O_KEYCODE))
+        }
+    };
+    ctrl_shift(state) && is_o
 }
 
 #[cfg(test)]
@@ -689,6 +756,34 @@ mod tests {
         assert_eq!(scrolled(&[-0.3, 0.3], WHEEL, 16), 0);
         let (_, rest) = wheel_rows(-0.9, 0.125, WHEEL, 16, 3.0);
         assert!(rest > 0.0, "{rest}");
+    }
+
+    #[test]
+    fn a_latin_layout_is_the_first_to_type_ascii_on_a_key() {
+        use gdk::Key;
+        // Where a US keyboard has I, with Russian and Dvorak configured.
+        let both = [
+            (0, 0, Key::Cyrillic_sha),
+            (0, 1, Key::Cyrillic_SHA),
+            (1, 0, Key::c),
+            (1, 1, Key::C),
+        ];
+        assert_eq!(
+            latin_keyval(both),
+            Key::c.into_glib(),
+            "Dvorak beside Russian"
+        );
+        assert_eq!(latin_keyval(both[..2].iter().copied()), 0, "Russian alone");
+        let dvorak = both[2..].iter().copied();
+        assert_eq!(latin_keyval(dvorak), Key::c.into_glib(), "Dvorak alone");
+        // The first of two, and not by a letter that is not ASCII: German's
+        // o-umlaut, US semicolon, Dvorak s.
+        let three = [
+            (0, 0, Key::odiaeresis),
+            (1, 0, Key::semicolon),
+            (2, 0, Key::s),
+        ];
+        assert_eq!(latin_keyval(three), Key::semicolon.into_glib());
     }
 
     #[test]
@@ -764,6 +859,11 @@ mod tests {
         assert_eq!(page(gdk::Key::Home), Some(Scroll::Top));
         assert_eq!(page(gdk::Key::End), Some(Scroll::Bottom));
         assert_eq!(page(gdk::Key::A), None);
+        // The keypad's, too.
+        assert_eq!(page(gdk::Key::KP_Page_Up), Some(Scroll::By(-24)));
+        assert_eq!(page(gdk::Key::KP_Page_Down), Some(Scroll::By(24)));
+        assert_eq!(page(gdk::Key::KP_Home), Some(Scroll::Top));
+        assert_eq!(page(gdk::Key::KP_End), Some(Scroll::Bottom));
         // Caps Lock does not count; no Shift or more modifiers go remote.
         let caps = shift | gdk::ModifierType::LOCK_MASK;
         assert!(scroll_key(gdk::Key::Page_Up, caps, 24).is_some());
@@ -792,12 +892,53 @@ mod tests {
             assert_eq!(up(state), None, "{state:?}");
         }
 
-        assert!(select_output_key(gdk::Key::O, ctrl | shift));
+        let (own, latin) = (u32::from('o'), gdk::Key::o.into_glib());
+        let chord = |keyval, state| select_output_key(keyval, 32, own, latin, state);
+        assert!(chord(gdk::Key::O, ctrl | shift));
         // Caps Lock turns the letter back to lower case.
-        assert!(select_output_key(gdk::Key::o, ctrl | shift | lock));
-        assert!(!select_output_key(gdk::Key::O, shift));
-        assert!(!select_output_key(gdk::Key::o, ctrl));
-        assert!(!select_output_key(gdk::Key::O, ctrl | shift | alt));
-        assert!(!select_output_key(gdk::Key::P, ctrl | shift));
+        assert!(chord(gdk::Key::o, ctrl | shift | lock));
+        assert!(!chord(gdk::Key::O, shift));
+        assert!(!chord(gdk::Key::o, ctrl));
+        assert!(!chord(gdk::Key::O, ctrl | shift | alt));
+        let (own, latin) = (u32::from('p'), gdk::Key::p.into_glib());
+        assert!(!select_output_key(
+            gdk::Key::P,
+            33,
+            own,
+            latin,
+            ctrl | shift
+        ));
+    }
+
+    #[test]
+    fn ctrl_shift_o_goes_by_the_latin_key_on_a_key_of_another_script() {
+        use gdk::Key;
+        let keys = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK;
+        // What the key types with Shift and without, and what a Latin layout
+        // types on it (keycode 0: not at the US O's place).
+        let chord = |keyval, unshifted: char, latin: Key| {
+            select_output_key(keyval, 0, unshifted.into(), latin.into_glib(), keys)
+        };
+        // Russian, and Arabic, whose Shift there types a sign of Latin-1.
+        assert!(chord(Key::Cyrillic_SHCHA, 'щ', Key::o), "Russian");
+        assert!(chord(Key::multiply, 'خ', Key::o), "Arabic");
+        // Another key of those layouts.
+        assert!(!chord(Key::Cyrillic_ZE, 'з', Key::p));
+        // A Latin letter stays itself: Dvorak beside QWERTY, and Hebrew's
+        // capitals with Shift beside Dvorak.
+        assert!(!chord(Key::R, 'r', Key::o), "Dvorak");
+        assert!(!chord(Key::S, 'ד', Key::o), "Hebrew");
+        // A letter outside ASCII on a Latin layout is not another script:
+        // German beside Colemak.
+        assert!(!chord(Key::Odiaeresis, 'ö', Key::o), "German");
+        // With no Latin layout, the key at the US O's place (X11 keycode 32)
+        // counts as O, and another key's place does not.
+        let alone =
+            |keycode| select_output_key(Key::Cyrillic_SHCHA, keycode, u32::from('щ'), 0, keys);
+        assert!(
+            alone(32),
+            "the US O position counts as O with no Latin layout"
+        );
+        assert!(!alone(33), "the next key's place is not O");
     }
 }

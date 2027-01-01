@@ -239,11 +239,8 @@ impl DockInner {
                 }
                 inner.hide_panel();
                 // The collapsed panel took focus with it.
-                let terminal = notebook
-                    .upgrade()
-                    .and_then(|n| SessionTab::active_terminal(&n));
-                if let Some(terminal) = terminal {
-                    terminal.widget().grab_focus();
+                if let Some(notebook) = notebook.upgrade() {
+                    SessionTab::focus_current(&notebook);
                 }
             });
         }
@@ -414,9 +411,13 @@ mod tests;
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
 #[cfg(test)]
 pub(in crate::ui) mod gtk_tests {
-    use gtk4::glib;
+    use gtk4::{gio, glib};
 
     use super::*;
+    use crate::hotkeys::HotkeyEngine;
+    use crate::store::SessionStore;
+    use crate::ui::MainWindow;
+    use crate::ui::settings::backup::IMPORT_OFFERED_KEY;
 
     fn spin() {
         for _ in 0..10 {
@@ -595,5 +596,61 @@ pub(in crate::ui) mod gtk_tests {
         assert!(second.widget().parent().is_none());
         assert_eq!(face().as_deref(), Some(SFTP_PLACEHOLDER));
         window.destroy();
+    }
+
+    /// Hiding the panel, from its tab or with `toggle_session_tree`, gives the
+    /// current tab the keyboard: a VNC tab's desktop too.
+    pub(in crate::ui) fn hiding_the_panel_focuses_the_current_tab() {
+        let app = gtk4::Application::new(
+            Some("com.alex-eckstein.wayterm.dock-test"),
+            gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gio::Cancellable>).expect("register");
+        let store = Rc::new(SessionStore::in_memory().expect("in-memory store"));
+        store.set_setting(IMPORT_OFFERED_KEY, "1").expect("setting");
+        let hotkeys = Rc::new(RefCell::new(HotkeyEngine::new()));
+        let main = MainWindow::new(&app, store, hotkeys);
+        let window = main.window().clone();
+        let notebook = find::<gtk4::Notebook>(window.upcast_ref()).expect("the notebook");
+        // A VNC tab holds its desktop straight on its page (doc 08 §VNC).
+        let desktop = gtk4::DrawingArea::new();
+        desktop.set_focusable(true);
+        desktop.set_hexpand(true);
+        let page = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        page.append(&desktop);
+        notebook.append_page(&page, None::<&gtk4::Widget>);
+        notebook.set_current_page(Some(1));
+        spin();
+
+        let dock = data::<SideDock>(&notebook, DOCK_KEY).expect("the dock");
+        let nothing_focused =
+            || gtk4::prelude::GtkWindowExt::set_focus(&window, gtk4::Widget::NONE);
+        let on_desktop =
+            || gtk4::prelude::GtkWindowExt::focus(&window).as_ref() == Some(desktop.upcast_ref());
+        let toggle_tree = || {
+            gio::prelude::ActionGroupExt::activate_action(&window, "toggle_session_tree", None);
+        };
+
+        nothing_focused();
+        // The Sessions tab is the active one.
+        dock.inner.tabs[0].1.emit_clicked();
+        assert!(!dock.panel().is_visible());
+        assert!(on_desktop(), "after a click on the active tab");
+
+        toggle_tree();
+        assert!(dock.panel().is_visible());
+        nothing_focused();
+        toggle_tree();
+        assert!(!dock.panel().is_visible());
+        assert!(on_desktop(), "after toggle_session_tree");
+        window.destroy();
+    }
+
+    /// The first `T` at or below `widget`, depth first.
+    fn find<T: IsA<gtk4::Widget>>(widget: &gtk4::Widget) -> Option<T> {
+        widget.downcast_ref::<T>().cloned().or_else(|| {
+            std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                .find_map(|child| find(&child))
+        })
     }
 }

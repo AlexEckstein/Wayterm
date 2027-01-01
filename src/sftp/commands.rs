@@ -23,9 +23,10 @@ pub struct DirEntry {
 }
 
 /// Commands to the SFTP task (doc 07). Every variant but `Cancel` is
-/// answered exactly once, with `Err` when the session is dead. Transfers
-/// carry an id from [`SftpClient::next_transfer_id`] so `Cancel` can name
-/// them.
+/// answered exactly once, with `Err` when the session is dead, unless the
+/// task shuts down first: then its reply channel closes unanswered.
+/// Transfers carry an id from [`SftpClient::next_transfer_id`] so `Cancel`
+/// can name them.
 ///
 /// [`SftpClient::next_transfer_id`]: crate::sftp::SftpClient::next_transfer_id
 pub enum SftpCommand {

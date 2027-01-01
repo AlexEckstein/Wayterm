@@ -1,3 +1,5 @@
+use std::os::unix::fs::PermissionsExt;
+
 use super::*;
 
 fn transport(config: &SessionConfig) -> (LocalTransport, mpsc::Receiver<TransportEvent>) {
@@ -169,4 +171,57 @@ async fn disconnect_is_idempotent_and_ends_io() {
         t.resize(30, 100).await,
         Err(TransportError::Disconnected)
     ));
+}
+
+#[tokio::test]
+async fn a_shell_that_cannot_be_run_fails_the_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("shell");
+    // Executable by every check before the fork, and `execve` still fails.
+    std::fs::write(&script, "#!/nonexistent/wayterm-interpreter\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = SessionConfig {
+        local_shell: Some(script.to_string_lossy().into_owned()),
+        ..SessionConfig::default()
+    };
+    let (mut t, _rx) = transport(&config);
+    let error = t.connect().await.expect_err("nothing to run").to_string();
+    assert_eq!(
+        error,
+        format!(
+            "connection failed: cannot run shell {}: No such file or directory (os error 2)",
+            script.display()
+        )
+    );
+    assert_eq!(t.state(), TransportState::Disconnected);
+}
+
+#[tokio::test]
+async fn a_working_dir_that_cannot_be_entered_fails_the_connect() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        println!("running as root, which enters any directory; skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let config = SessionConfig {
+        local_working_dir: Some(locked.to_string_lossy().into_owned()),
+        ..sh_config()
+    };
+    let (mut t, _rx) = transport(&config);
+    let result = t.connect().await;
+    // Readable again, so that it can be removed.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let error = result.expect_err("nowhere to start").to_string();
+    assert_eq!(
+        error,
+        format!(
+            "connection failed: cannot enter working directory {}: Permission denied (os error 13)",
+            locked.display()
+        )
+    );
+    assert_eq!(t.state(), TransportState::Disconnected);
 }

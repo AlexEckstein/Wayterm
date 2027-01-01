@@ -98,6 +98,31 @@ fn changed_detail_says_the_key_is_kept_for_this_session_only() {
     );
 }
 
+/// A shell reads the name in the suggested command back as one word,
+/// whatever it holds.
+#[test]
+fn the_suggested_command_quotes_the_host_name() {
+    for (port, named) in [(22, "lab's;box"), (2222, "[lab's;box]:2222")] {
+        let odd = HostKeyFacts {
+            host: "lab's;box".to_string(),
+            port,
+            ..facts()
+        };
+        let detail = notice_detail(&odd, HostKeyQuestion::Changed);
+        let (_, argument) = detail.split_once("ssh-keygen -R ").expect("the remedy");
+        let words = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf '<%s>' {argument}"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&words.stdout),
+            format!("<{named}>"),
+            "{detail}"
+        );
+    }
+}
+
 #[test]
 fn the_changed_dialog_offers_deny_first_then_accept_for_the_session() {
     assert_eq!(CHANGED_BUTTONS, ["Deny", "Accept and add to this session"]);
@@ -159,8 +184,10 @@ fn host_key_prompt_forwards_the_question_and_facts_and_maps_decision() {
 #[test]
 fn host_key_prompt_never_returns_bare_accept() {
     let _ctx = acquire_default_ctx();
-    // Bare Accept would skip learn_known_hosts_path and re-prompt on every
-    // connect, so the accept path must always be AcceptAndSave.
+    // The verifier refuses a bare Accept to either question: an unknown
+    // host's key is written (`known_hosts::append`) only on AcceptAndSave, and
+    // a changed key is trusted only on AcceptAndSaveSession. A dialog that
+    // answered Accept would refuse the connect the user had just allowed.
     let closure = host_key_prompt_with(|question, _| decision_for(question, Some(true)));
     assert_ne!(
         closure(HostKeyQuestion::Unknown, &facts()),

@@ -1,5 +1,10 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
+use super::keyring::{
+    Attributes, KeyedBy, KeyringBackend, item_label, search_attributes, serves, store_attributes,
+};
 use super::*;
 
 pub(crate) struct MockSource {
@@ -50,12 +55,18 @@ fn lookup_returns_the_first_hit_in_priority_order() {
     let mgr = CredentialManager::new(vec![
         MockSource::boxed("empty", None),
         MockSource::boxed("keyring", Some(b"keyring-pw")),
-        MockSource::boxed("prompt", Some(b"prompt-pw")),
+        MockSource::boxed("bitwarden", Some(b"vault-pw")),
+        Box::new(PromptSource::new(Arc::new(|_, _| Some(secret(b"typed"))))),
     ]);
-    assert_eq!(&*mgr.lookup("s", "password").unwrap(), b"keyring-pw");
+    assert_eq!(
+        &*mgr.lookup_saved("password").unwrap().secret,
+        b"keyring-pw"
+    );
+    assert_eq!(&*mgr.ask("password").unwrap(), b"typed");
 
     let empty = CredentialManager::new(vec![MockSource::boxed("a", None)]);
-    assert!(empty.lookup("s", "password").is_none());
+    assert!(empty.lookup_saved("password").is_none());
+    assert!(empty.ask("password").is_none());
 }
 
 #[test]
@@ -113,6 +124,12 @@ pub(crate) struct FakeKeyring {
     writes_refused: Mutex<Option<&'static str>>,
     /// Runs once, after the next `find` has its answer.
     after_find: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The collection is locked: a search of it finds nothing.
+    collection_locked: AtomicBool,
+    /// How often the user was asked to unlock.
+    unlock_requests: AtomicUsize,
+    /// How many calls reached the keyring.
+    calls: AtomicUsize,
 }
 
 impl FakeKeyring {
@@ -135,6 +152,31 @@ impl FakeKeyring {
             forgetful: true,
             ..Self::default()
         }
+    }
+
+    /// A locked keyring whose unlock prompt fails with `reason`.
+    pub(crate) fn stays_locked(reason: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            locked: Some(reason),
+            collection_locked: AtomicBool::new(true),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn lock_collection(&self) {
+        self.collection_locked.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn unlock_requests(&self) -> usize {
+        self.unlock_requests.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn shut(&self) -> bool {
+        self.collection_locked.load(Ordering::SeqCst)
     }
 
     pub(crate) fn after_next_find(&self, run: impl FnOnce() + Send + 'static) {
@@ -160,6 +202,7 @@ impl FakeKeyring {
     }
 
     fn check(&self) -> Result<(), String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.broken.map_or(Ok(()), |reason| Err(reason.to_string()))
     }
 
@@ -191,6 +234,7 @@ impl KeyringBackend for FakeKeyring {
             .lock()
             .unwrap()
             .iter()
+            .filter(|_| !self.shut())
             .find(|(_, item, _)| matches(item, attributes) && serves(item, session_id))
             .map(|(_, _, secret)| Zeroizing::new(secret.clone()));
         let hook = self.after_find.lock().unwrap().take();
@@ -203,9 +247,10 @@ impl KeyringBackend for FakeKeyring {
     fn exists(&self, attributes: &Attributes, session_id: &str) -> Result<bool, String> {
         self.check()?;
         let items = self.items.lock().unwrap();
-        Ok(items
-            .iter()
-            .any(|(_, item, _)| matches(item, attributes) && serves(item, session_id)))
+        Ok(!self.shut()
+            && items
+                .iter()
+                .any(|(_, item, _)| matches(item, attributes) && serves(item, session_id)))
     }
 
     fn list(&self, attributes: &Attributes) -> Result<Vec<Attributes>, String> {
@@ -213,14 +258,24 @@ impl KeyringBackend for FakeKeyring {
         let items = self.items.lock().unwrap();
         Ok(items
             .iter()
-            .filter(|(_, item, _)| matches(item, attributes))
+            .filter(|(_, item, _)| !self.shut() && matches(item, attributes))
             .map(|(_, item, _)| item.clone())
             .collect())
     }
 
+    fn is_locked(&self) -> Result<bool, String> {
+        self.check()?;
+        Ok(self.shut())
+    }
+
     fn unlock(&self) -> Result<(), String> {
         self.check()?;
-        self.locked.map_or(Ok(()), |reason| Err(reason.to_string()))
+        self.unlock_requests.fetch_add(1, Ordering::SeqCst);
+        if let Some(reason) = self.locked {
+            return Err(reason.to_string());
+        }
+        self.collection_locked.store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     fn set_secret(&self, attributes: &Attributes, secret: &[u8]) -> Result<usize, String> {
@@ -272,6 +327,10 @@ impl KeyringBackend for FakeKeyring {
         doomed: &dyn Fn(&Attributes) -> bool,
     ) -> Result<usize, String> {
         self.check_write()?;
+        // A search of a locked collection finds nothing to delete.
+        if self.shut() {
+            return Ok(0);
+        }
         if let Some(reason) = self.undeletable {
             return Err(reason.to_string());
         }
@@ -452,11 +511,19 @@ fn an_unreachable_keyring_is_a_miss_not_a_secret() {
     let source = keyring(&fake);
     assert!(source.lookup("42", "password").is_none());
 
-    let mgr = CredentialManager::new(vec![
-        Box::new(keyring(&fake)),
-        MockSource::boxed("prompt", Some(b"prompted")),
-    ]);
-    assert_eq!(&*mgr.lookup("42", "password").unwrap(), b"prompted");
+    // A saved session's manager: under the placeholder the keyring would
+    // not be asked at all.
+    let mgr = CredentialManager::for_session(
+        "42",
+        vec![
+            Box::new(keyring(&fake)),
+            Box::new(PromptSource::new(Arc::new(|_, _| {
+                Some(secret(b"prompted"))
+            }))),
+        ],
+    );
+    assert!(mgr.lookup_saved("password").is_none());
+    assert_eq!(&*mgr.ask("password").unwrap(), b"prompted");
 }
 
 /// The captured line holding `message`, or a panic showing all of them.
@@ -478,7 +545,7 @@ fn an_unreachable_keyring_is_logged_with_its_reason() {
     let output = buffer.contents();
     let line = logged_line(&output, "credential lookup failed");
     assert!(line.contains("WARN"), "{line}");
-    assert!(line.contains("keyring"), "{line}");
+    assert!(line.contains(r#"provider="keyring""#), "{line}");
     assert!(line.contains("session=42"), "{line}");
     assert!(line.contains("no Secret Service on the bus"), "{line}");
     assert!(!output.contains("prod-db"), "{output}");
@@ -899,6 +966,42 @@ fn an_entry_that_is_gone_is_reported_and_not_brought_back() {
     assert_eq!(fake.len(), 0);
 }
 
+/// A search of a locked collection finds nothing and reports nothing.
+#[test]
+fn a_connect_unlocks_a_locked_keyring_before_searching_it() {
+    let fake = Arc::new(FakeKeyring::default());
+    fake.seed(&NAME_ONLY_PASSWORD, b"stored");
+    fake.lock_collection();
+
+    // Only a connect may put a dialog in front of the user.
+    assert!(keyring(&fake).lookup("42", "password").is_none());
+    assert_eq!(fake.unlock_requests(), 0);
+
+    for _ in 0..2 {
+        let source = keyring(&fake).unlocking(UnlockOnce::default());
+        let found = source.lookup("42", "password").expect("unlocked");
+        assert_eq!(&*found, b"stored");
+        assert_eq!(source.trouble(), None);
+        assert_eq!(fake.unlock_requests(), 1);
+    }
+}
+
+#[test]
+fn a_refused_unlock_is_a_miss_and_is_asked_once_per_connect() {
+    let fake = FakeKeyring::stays_locked("prompt dismissed");
+    fake.seed(&NAME_ONLY_PASSWORD, b"stored");
+    let once = UnlockOnce::default();
+    let jump = keyring_for(&fake, "7", "bastion").unlocking(once.clone());
+    let target = keyring(&fake).unlocking(once);
+
+    assert!(jump.lookup("7", "password").is_none());
+    assert!(target.lookup("42", "password").is_none());
+    assert!(target.lookup("42", "key_passphrase").is_none());
+
+    assert_eq!(fake.unlock_requests(), 1);
+    assert_eq!(target.trouble(), Some(KeyringTrouble::Locked));
+}
+
 #[test]
 fn refusing_to_unlock_the_keyring_changes_nothing() {
     let fake = Arc::new(FakeKeyring {
@@ -973,210 +1076,4 @@ fn keyring_debug_never_shows_stored_secrets() {
     let debug = format!("{mgr:?}");
     assert!(debug.contains("keyring") && debug.contains("42"));
     assert!(!debug.contains("test-secret"));
-}
-
-// ---------------------------------------------------------------------------
-// BitwardenSource, against the fake bw under tests/fixtures/ (no real CLI)
-// ---------------------------------------------------------------------------
-
-fn fake_bw() -> String {
-    format!("{}/tests/fixtures/fake-bw", env!("CARGO_MANIFEST_DIR"))
-}
-
-fn bitwarden(session_name: &str, key: Option<&str>) -> BitwardenSource {
-    BitwardenSource::with_session_key(
-        &fake_bw(),
-        session_name,
-        key.map(|k| Zeroizing::new(k.to_string())),
-    )
-}
-
-#[test]
-fn bitwarden_item_is_prefixed_session_name() {
-    assert_eq!(bitwarden_item_name("prod db"), "wayterm/prod db");
-}
-
-#[test]
-fn bitwarden_lookup_takes_the_item_with_the_exact_name() {
-    // "both" also gets a near-match and a note back, "prod db" an item with
-    // the same words in another order, "large" more than a pipe holds.
-    for name in ["ok", "both", "prod db", "large"] {
-        let secret = bitwarden(name, None).lookup("1", "password");
-        assert_eq!(
-            secret.as_deref().map(Vec::as_slice),
-            Some(&b"test-secret-XYZ"[..]),
-            "{name}"
-        );
-    }
-}
-
-#[test]
-fn bitwarden_lookup_without_one_exact_item_is_a_logged_miss() {
-    for (name, reason) in [
-        ("near", "no item has the session's exact name"),
-        ("decoy", "no item has the session's exact name"),
-        ("case", "no item has the session's exact name"),
-        ("none", "no item has the session's exact name"),
-        ("twice", "several items have the session's exact name"),
-        ("note", "the item has no password"),
-        ("null-login", "the item has no password"),
-        ("null-password", "the item has no password"),
-        ("empty-password", "the item has no password"),
-        ("empty", "unreadable bw output"),
-        ("malformed", "unreadable bw output"),
-        ("wrong-type", "unreadable bw output"),
-        ("unexpected", "bw failed: exit status: 1"),
-    ] {
-        let (buffer, guard) = crate::logging::tests::capture(None);
-        let secret = bitwarden(name, None).lookup("7", "password");
-        drop(guard);
-        assert!(secret.is_none(), "{name}");
-
-        let output = buffer.contents();
-        let line = logged_line(&output, "credential lookup failed");
-        assert!(line.contains(reason), "{name}: {line}");
-        assert!(!output.contains("wayterm/"), "{name}: {output}");
-        assert!(!output.contains("-secret"), "{name}: {output}");
-    }
-}
-
-#[test]
-fn bitwarden_passwords_are_unescaped_and_otherwise_verbatim() {
-    let password = |json: &str| {
-        let items = format!(r#"[{{"name":"wayterm/a\"b","login":{{"password":{json}}}}}]"#);
-        item_password(items.as_bytes(), "wayterm/a\"b").map(|p| p.to_vec())
-    };
-    for text in [
-        " spaces kept ",
-        "quote \" backslash \\ slash / \\u0041",
-        "\u{8}\u{c}\n\r\t\u{1}\u{7f}",
-        "é € 😀",
-    ] {
-        let json = serde_json::to_string(text).unwrap();
-        assert_eq!(password(&json), Ok(text.as_bytes().to_vec()), "{json}");
-    }
-    assert_eq!(
-        password(r#""\/\u00e9\u20AC\ud83d\ude00""#),
-        Ok("/é€😀".as_bytes().to_vec())
-    );
-    for not_text in ["12", "{}", r#""\ud83d""#, r#""\ud83dx""#, r#""\ude00""#] {
-        assert!(password(not_text).is_err(), "{not_text}");
-    }
-}
-
-#[test]
-fn bitwarden_output_is_read_whole_up_to_the_limit() {
-    let output: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
-    let read = read_wiping(output.as_slice(), 1 << 20).unwrap();
-    assert_eq!(*read, output);
-    assert!(read_wiping(output.as_slice(), 50_000).is_err());
-    assert!(read_wiping(std::io::repeat(b'x'), 50_000).is_err());
-}
-
-#[test]
-fn bitwarden_timeout_covers_a_pipe_the_child_left_open() {
-    let source = bitwarden("inherited-pipe", None).with_timeout(Duration::from_millis(500));
-    let started = Instant::now();
-    assert!(source.lookup("1", "password").is_none());
-    assert!(started.elapsed() < Duration::from_secs(4));
-}
-
-#[test]
-fn bitwarden_passes_the_session_key_through_the_environment() {
-    // The fixture exits non-zero if the key shows up in argv.
-    let with_key = bitwarden("needs-session", Some("fake-session-key"));
-    assert_eq!(
-        &*with_key.lookup("1", "password").unwrap(),
-        b"test-secret-XYZ"
-    );
-    assert!(
-        bitwarden("needs-session", None)
-            .lookup("1", "password")
-            .is_none()
-    );
-}
-
-#[test]
-fn bitwarden_missing_binary_is_a_miss() {
-    let source = BitwardenSource::with_session_key(
-        "/nonexistent/wayterm-test/bw",
-        "ok",
-        Some(Zeroizing::new("fake-session-key".into())),
-    );
-    assert!(source.lookup("1", "password").is_none());
-}
-
-#[test]
-fn a_failed_bitwarden_lookup_is_logged_without_the_item_name() {
-    let source = BitwardenSource::with_session_key(
-        "/nonexistent/wayterm-test/bw",
-        "prod-db",
-        Some(Zeroizing::new("fake-session-key".into())),
-    );
-    let (buffer, guard) = crate::logging::tests::capture(None);
-    assert!(source.lookup("7", "password").is_none());
-    drop(guard);
-
-    let output = buffer.contents();
-    let line = logged_line(&output, "credential lookup failed");
-    assert!(line.contains("WARN"), "{line}");
-    assert!(line.contains("bitwarden"), "{line}");
-    assert!(line.contains("session=7"), "{line}");
-    assert!(!output.contains("wayterm/"), "{output}");
-    assert!(!output.contains("prod-db"), "{output}");
-    assert!(!output.contains("fake-session-key"), "{output}");
-}
-
-#[test]
-fn bitwarden_timeout_kills_the_child_and_misses() {
-    let source = bitwarden("slow", None).with_timeout(Duration::from_millis(300));
-    let started = Instant::now();
-    assert!(source.lookup("1", "password").is_none());
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "child was killed"
-    );
-}
-
-#[test]
-fn bitwarden_is_read_only() {
-    let secret = Zeroizing::new(b"x".to_vec());
-    assert!(matches!(
-        bitwarden("ok", None).store("1", "ok", "password", &secret),
-        Err(CredentialError::Unavailable(_))
-    ));
-}
-
-#[test]
-fn bitwarden_status_probe_never_gets_the_session_key() {
-    // `bitwarden_status` strips BW_SESSION, so the fixture's guard
-    // (exit 91 when it is set) never trips even if the parent has it.
-    assert_eq!(
-        bitwarden_status(&fake_bw()),
-        BitwardenStatus::Detected {
-            state: Some("locked".into())
-        }
-    );
-    assert!(matches!(
-        bitwarden_status("/nonexistent/wayterm-test/bw"),
-        BitwardenStatus::NotDetected(_)
-    ));
-}
-
-#[test]
-fn bitwarden_status_classification() {
-    assert_eq!(
-        classify_bitwarden_status(true, br#"{"status":"unauthenticated"}"#),
-        BitwardenStatus::Detected {
-            state: Some("unauthenticated".into())
-        }
-    );
-    assert_eq!(
-        classify_bitwarden_status(true, b"not json"),
-        BitwardenStatus::Detected { state: None }
-    );
-    assert!(matches!(
-        classify_bitwarden_status(false, b""),
-        BitwardenStatus::NotDetected(_)
-    ));
 }

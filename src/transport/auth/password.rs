@@ -6,15 +6,18 @@ use std::sync::Arc;
 
 use russh::client::{AuthResult, Handle, Prompt};
 use russh::keys::ssh_key::public::KeyData;
-use russh::keys::{Algorithm, PrivateKey, PublicKey, load_secret_key};
+use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::{MethodKind, MethodSet};
 use zeroize::Zeroizing;
 
 use super::{
-    AuthConfig, AuthMethodKind, Challenge, ChallengeResponder, Step, offer_key, plan_offers,
+    AuthConfig, AuthMethodKind, Challenge, ChallengeResponder, Step, load_key, offer_key,
+    plan_offers,
 };
 use crate::transport::connection::AppClientHandler;
-use crate::transport::credentials::{CredentialError, CredentialManager, SavedSecret};
+use crate::transport::credentials::{
+    CredentialError, CredentialManager, SavedSecret, secret_types,
+};
 
 /// Key offers made before the password, a second hash for an RSA key
 /// included: sshd counts each against `MaxAuthTries` (6), which the
@@ -122,7 +125,7 @@ impl<'a> SessionPassword<'a> {
         if self.note(probe).is_accepted() {
             return Ok(Step::Accepted);
         }
-        self.saved = self.credentials.lookup_saved("password");
+        self.saved = self.credentials.lookup_saved(secret_types::PASSWORD);
         if self.saved.is_none() && self.try_keys(handle, username, unused).await {
             return Ok(Step::Accepted);
         }
@@ -183,7 +186,7 @@ impl<'a> SessionPassword<'a> {
         }
         for path in identities.key_files() {
             // Missing, unreadable or encrypted: not a key to try unasked.
-            if let Ok(key) = load_secret_key(path, None)
+            if let Ok(key) = load_key(path, None)
                 && is_new(key.public_key())
             {
                 keys.push(Candidate::File(Arc::new(key)));
@@ -217,12 +220,12 @@ impl<'a> SessionPassword<'a> {
             };
             match self.note(result) {
                 Sent::Accepted => return true,
-                Sent::Partial => {
-                    self.key_note = "";
-                    return false;
-                }
-                Sent::Rejected if !self.offers(MethodKind::PublicKey) => return false,
+                Sent::Partial => self.key_note = "",
                 Sent::Rejected => {}
+            }
+            // A server that wants a second key lists publickey again.
+            if !self.offers(MethodKind::PublicKey) {
+                return false;
             }
         }
         false
@@ -337,7 +340,7 @@ impl<'a> SessionPassword<'a> {
         self.spent = true;
         match &self.saved {
             Some(saved) => Some(saved.secret.clone()),
-            None => self.credentials.ask("password"),
+            None => self.credentials.ask(secret_types::PASSWORD),
         }
     }
 
@@ -401,7 +404,10 @@ impl<'a> SessionPassword<'a> {
         if saved.secret == *correction {
             return;
         }
-        match self.credentials.replace(saved, "password", correction) {
+        match self
+            .credentials
+            .replace(saved, secret_types::PASSWORD, correction)
+        {
             Ok(true) => tracing::info!(
                 session = %self.credentials.session_id(),
                 "the saved password was replaced with the corrected one"

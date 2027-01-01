@@ -7,7 +7,7 @@ mod frame;
 mod png;
 
 use std::cell::RefCell;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int};
 use std::ptr::NonNull;
 use std::sync::Once;
 
@@ -17,7 +17,6 @@ pub use super::ffi::{
     WtSpan as Span,
 };
 use crate::terminal::color_scheme::{ColorScheme, Rgb};
-use effects::on_effect;
 pub use effects::{ClipboardDestination, Effect};
 pub(super) use frame::push_cluster;
 pub use frame::{Frame, Pixels};
@@ -67,40 +66,30 @@ pub struct Engine {
     raw: NonNull<ffi::WtGhostty>,
     /// The effect callback's userdata; boxed so its address is stable.
     effects: Box<RefCell<Vec<Effect>>>,
+    /// A `CSI 0 q` of ours waits for the program's stream to be between
+    /// sequences ([`Engine::set_cursor_default`]).
+    cursor_reset: std::cell::Cell<bool>,
 }
 
-/// A byte slice the shim lends for the length of a callback.
-///
-/// # Safety
-/// `data`/`len` is null or empty, or valid for reads for `'a`.
-unsafe fn borrowed<'a>(data: *const u8, len: usize) -> &'a [u8] {
-    if data.is_null() || len == 0 {
-        &[]
-    } else {
-        // SAFETY: as the caller promises.
-        unsafe { std::slice::from_raw_parts(data, len) }
-    }
-}
-
-/// Notification callback: records like [`on_effect`]. The terminal's
-/// parser drops control bytes, so the strings hold no NUL.
-unsafe extern "C" fn on_notification(
-    userdata: *mut c_void,
-    title: *const u8,
-    title_len: usize,
-    body: *const u8,
-    body_len: usize,
+/// Run a shim call that writes into `out` and says how many slots it needs,
+/// growing `out` once. Leaves exactly what was written, or nothing on
+/// failure.
+fn fill<T: Clone + Default>(
+    out: &mut Vec<T>,
+    mut call: impl FnMut(*mut T, usize, &mut usize) -> c_int,
 ) {
-    // SAFETY: as in `on_effect`; both strings are borrowed for the call.
-    let effects = unsafe { &*(userdata as *const RefCell<Vec<Effect>>) };
-    let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
-    let effect = Effect::Notification {
-        title: text(unsafe { borrowed(title, title_len) }),
-        body: text(unsafe { borrowed(body, body_len) }),
-    };
-    if let Ok(mut effects) = effects.try_borrow_mut() {
-        effects.push(effect);
+    let mut needed = 0;
+    for _ in 0..2 {
+        match call(out.as_mut_ptr(), out.len(), &mut needed) {
+            ffi::SUCCESS => {
+                out.truncate(needed);
+                return;
+            }
+            ffi::OUT_OF_SPACE => out.resize(needed, T::default()),
+            _ => break,
+        }
     }
+    out.clear();
 }
 
 /// Take ownership of a buffer libghostty-vt allocated.
@@ -126,15 +115,12 @@ impl Engine {
         let effects: Box<RefCell<Vec<Effect>>> = Box::default();
         // SAFETY: the box outlives the terminal (see Drop: the terminal is
         // freed first, while `effects` is still alive).
-        unsafe {
-            ffi::wt_ghostty_set_effect(
-                raw.as_ptr(),
-                Some(on_effect),
-                &*effects as *const RefCell<Vec<Effect>> as *mut c_void,
-            );
-            ffi::wt_ghostty_set_notification(raw.as_ptr(), Some(on_notification));
-        }
-        Some(Self { raw, effects })
+        unsafe { effects::listen(raw.as_ptr(), &effects) };
+        Some(Self {
+            raw,
+            effects,
+            cursor_reset: Default::default(),
+        })
     }
 
     pub(super) fn ptr(&self) -> *mut ffi::WtGhostty {
@@ -146,18 +132,45 @@ impl Engine {
     }
 
     /// Feed remote bytes through the VT parser.
-    pub fn write(&self, data: &[u8]) -> Vec<Effect> {
-        // SAFETY: valid terminal; the slice is borrowed for the call.
-        unsafe { ffi::wt_ghostty_write(self.ptr(), data.as_ptr(), data.len()) };
+    pub fn write(&self, mut data: &[u8]) -> Vec<Effect> {
+        if self.cursor_reset.get() {
+            data = self.reset_cursor(data);
+        }
+        self.feed(data);
         self.take_effects()
     }
 
-    /// Resize the grid (reflowing it); cell pixels feed size reports.
-    pub fn resize(&self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) -> bool {
+    fn feed(&self, data: &[u8]) {
+        // SAFETY: valid terminal; the slice is borrowed for the call.
+        unsafe { ffi::wt_ghostty_write(self.ptr(), data.as_ptr(), data.len()) };
+    }
+
+    /// Put `CSI 0 q` in at the first point of `data` that is between
+    /// sequences, so that it cuts none of the program's in two. Returns
+    /// what is still to be written.
+    fn reset_cursor<'a>(&self, data: &'a [u8]) -> &'a [u8] {
+        let mut consumed = 0;
+        // SAFETY: valid terminal and out-pointer; the slice is borrowed
+        // for the call.
+        let ground = unsafe {
+            ffi::wt_ghostty_write_to_ground(self.ptr(), data.as_ptr(), data.len(), &mut consumed)
+        };
+        if !ground {
+            return &[];
+        }
+        self.feed(b"\x1b[0 q");
+        self.cursor_reset.set(false);
+        &data[consumed..]
+    }
+
+    /// Resize the grid (reflowing it); cell pixels feed size reports. A
+    /// report the program asked for (mode 2048) comes back as an effect;
+    /// `None` if the resize failed.
+    pub fn resize(&self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) -> Option<Vec<Effect>> {
         // SAFETY: valid terminal.
         let result =
             unsafe { ffi::wt_ghostty_resize(self.ptr(), cols.max(1), rows.max(1), cell_w, cell_h) };
-        result == ffi::SUCCESS
+        (result == ffi::SUCCESS).then(|| self.take_effects())
     }
 
     /// `(cols, rows)`.
@@ -179,11 +192,13 @@ impl Engine {
     }
 
     /// Make `style`, a `ffi::CURSOR_*`, the default cursor, and put the
-    /// cursor there now: a shape a program set gives way to it.
+    /// cursor there: a shape a program set gives way to it. That happens
+    /// at once, or with the rest of a sequence that is only half here.
     pub fn set_cursor_default(&self, style: u8, blink: bool) -> bool {
         // SAFETY: valid terminal.
         let result = unsafe { ffi::wt_ghostty_set_cursor_default(self.ptr(), style, blink) };
-        self.write(b"\x1b[0 q");
+        self.cursor_reset.set(true);
+        self.reset_cursor(&[]);
         result == ffi::SUCCESS
     }
 
@@ -201,13 +216,12 @@ impl Engine {
     /// grayscale ramp. The next snapshot resolves through them, cells
     /// already on screen included; colors a program set stay in force.
     pub fn set_color_scheme(&self, scheme: &ColorScheme) -> bool {
-        let bytes = |Rgb(r, g, b): Rgb| [r, g, b];
         let (fg, bg, cursor) = (
-            bytes(scheme.foreground),
-            bytes(scheme.background),
-            bytes(scheme.cursor),
+            scheme.foreground.bytes(),
+            scheme.background.bytes(),
+            scheme.cursor.bytes(),
         );
-        let ansi = scheme.palette.map(bytes);
+        let ansi = scheme.palette.map(Rgb::bytes);
         // SAFETY: valid terminal; the shim reads 3 bytes from each color
         // and 16 × 3 from `ansi`, all live for the call.
         let result = unsafe {
@@ -224,10 +238,10 @@ impl Engine {
 
     pub fn scroll(&self, scroll: Scroll) {
         let (place, delta) = match scroll {
-            Scroll::Top => (0, 0),
-            Scroll::Bottom => (1, 0),
-            Scroll::By(rows) => (2, rows),
-            Scroll::Prompts(prompts) => (3, prompts),
+            Scroll::Top => (ffi::SCROLL_TOP, 0),
+            Scroll::Bottom => (ffi::SCROLL_BOTTOM, 0),
+            Scroll::By(rows) => (ffi::SCROLL_ROWS, rows),
+            Scroll::Prompts(prompts) => (ffi::SCROLL_PROMPTS, prompts),
         };
         // SAFETY: valid terminal.
         unsafe { ffi::wt_ghostty_scroll(self.ptr(), place, delta) };
@@ -351,43 +365,18 @@ impl Engine {
     /// search. Catches the search up with the terminal first.
     pub fn search_spans(&self) -> Vec<Span> {
         let mut spans = Vec::new();
-        let mut needed = 0;
-        for _ in 0..2 {
-            // SAFETY: valid terminal; `spans` has `len` initialized slots.
-            let result = unsafe {
-                ffi::wt_ghostty_search_spans(
-                    self.ptr(),
-                    spans.as_mut_ptr(),
-                    spans.len(),
-                    &mut needed,
-                )
-            };
-            match result {
-                ffi::SUCCESS => {
-                    spans.truncate(needed);
-                    return spans;
-                }
-                ffi::OUT_OF_SPACE => spans.resize(needed, Span::default()),
-                _ => break,
-            }
-        }
-        Vec::new()
+        fill(&mut spans, |out, cap, len| {
+            // SAFETY: valid terminal; `out` has `cap` initialized slots.
+            unsafe { ffi::wt_ghostty_search_spans(self.ptr(), out, cap, len) }
+        });
+        spans
     }
 
     /// Call `encode(out, cap, written)` with a buffer that grows once if the
     /// first attempt reports how much it needs.
     fn encoded(mut encode: impl FnMut(*mut c_char, usize, &mut usize) -> c_int) -> Vec<u8> {
         let mut out = vec![0u8; 128];
-        let mut written = 0;
-        let mut result = encode(out.as_mut_ptr().cast(), out.len(), &mut written);
-        if result == ffi::OUT_OF_SPACE {
-            out.resize(written, 0);
-            result = encode(out.as_mut_ptr().cast(), out.len(), &mut written);
-        }
-        if result != ffi::SUCCESS {
-            return Vec::new();
-        }
-        out.truncate(written);
+        fill(&mut out, |p, cap, written| encode(p.cast(), cap, written));
         out
     }
 
@@ -415,10 +404,20 @@ impl Engine {
 
     /// One key press, encoded for the terminal's current modes; empty when
     /// the key produces nothing.
-    pub fn encode_key(&self, keysym: u32, unshifted: u32, mods: u32, text: &str) -> Vec<u8> {
+    pub fn encode_key(
+        &self,
+        keysym: u32,
+        keycode: u32,
+        unshifted: u32,
+        latin: u32,
+        mods: u32,
+        text: &str,
+    ) -> Vec<u8> {
         let key = ffi::WtKey {
             keysym,
+            keycode,
             unshifted,
+            latin,
             mods,
             utf8: text.as_ptr().cast(),
             utf8_len: text.len(),
@@ -434,20 +433,63 @@ impl Engine {
         unsafe { ffi::wt_ghostty_dec_mode(self.ptr(), value) }
     }
 
-    /// The program's mouse modes; with several tracking modes set, the
-    /// one reporting the most wins.
+    /// What the mouse encoder will report, found by asking it. The mode
+    /// bits can disagree: resetting any tracking mode ends tracking, as in
+    /// xterm, while the others' bits stay set.
+    fn tracking(&self) -> Option<Tracking> {
+        let reports = |action, button| {
+            let event = MouseEvent {
+                action,
+                button,
+                mods: 0,
+                x: 0.0,
+                y: 0.0,
+                width: 1,
+                height: 1,
+                cell_w: 1,
+                cell_h: 1,
+                any_pressed: u32::from(button != ffi::BUTTON_NONE),
+            };
+            !self.encode_mouse(&event).is_empty()
+        };
+        if !reports(ffi::MOUSE_PRESS, ffi::BUTTON_LEFT) {
+            None
+        } else if reports(ffi::MOUSE_MOTION, ffi::BUTTON_NONE) {
+            Some(Tracking::Any)
+        } else if reports(ffi::MOUSE_MOTION, ffi::BUTTON_LEFT) {
+            Some(Tracking::Button)
+        } else if reports(ffi::MOUSE_RELEASE, ffi::BUTTON_LEFT) {
+            Some(Tracking::Normal)
+        } else {
+            Some(Tracking::X10)
+        }
+    }
+
+    /// Whether reports give the position in pixels (SGR-Pixels), so that
+    /// motion within a cell is news: two pixels of one cell then encode
+    /// differently. Meaningful while the mouse is tracked.
+    pub fn reports_pixels(&self) -> bool {
+        let press = |x| {
+            self.encode_mouse(&MouseEvent {
+                action: ffi::MOUSE_PRESS,
+                button: ffi::BUTTON_LEFT,
+                mods: 0,
+                x,
+                y: 0.0,
+                width: 2,
+                height: 1,
+                cell_w: 2,
+                cell_h: 1,
+                any_pressed: 1,
+            })
+        };
+        press(0.0) != press(1.0)
+    }
+
+    /// The program's mouse modes.
     pub fn mouse_modes(&self) -> MouseModes {
-        let tracking = [
-            (1003, Tracking::Any),
-            (1002, Tracking::Button),
-            (1000, Tracking::Normal),
-            (9, Tracking::X10),
-        ]
-        .into_iter()
-        .find(|&(mode, _)| self.dec_mode(mode))
-        .map(|(_, tracking)| tracking);
         MouseModes {
-            tracking,
+            tracking: self.tracking(),
             alt_scroll: self.dec_mode(1007),
             alt_screen: self.dec_mode(1047) || self.dec_mode(1049),
         }

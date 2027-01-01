@@ -5,14 +5,20 @@ use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
-use super::{BitwardenSource, CredentialSource, PromptSource};
+use super::{BitwardenSource, CredentialSource, KeyringTrouble, PromptSource, secret_types};
 
 /// What the prompt says when the keyring cannot be reached.
 pub const KEYRING_UNAVAILABLE_HINT: &str = "Keyring unavailable — prompting for credentials.";
 
+/// What the prompt says when the keyring is still locked.
+pub const KEYRING_LOCKED_HINT: &str = "Keyring locked — prompting for credentials.";
+
 /// The prompt's instructions line: the keyring hint, or nothing.
-pub fn prompt_instructions(keyring_unreachable: bool) -> Option<&'static str> {
-    keyring_unreachable.then_some(KEYRING_UNAVAILABLE_HINT)
+pub fn prompt_instructions(trouble: Option<KeyringTrouble>) -> Option<&'static str> {
+    trouble.map(|trouble| match trouble {
+        KeyringTrouble::Unreachable => KEYRING_UNAVAILABLE_HINT,
+        KeyringTrouble::Locked => KEYRING_LOCKED_HINT,
+    })
 }
 
 /// The chain in priority order: the [`saved_sources`], and the prompt always
@@ -45,7 +51,7 @@ pub fn saved_sources(
 /// The masked field's label for `secret_type`.
 pub fn prompt_label(secret_type: &str) -> &'static str {
     match secret_type {
-        "key_passphrase" => "Passphrase: ",
+        secret_types::KEY_PASSPHRASE => "Passphrase: ",
         _ => "Password: ",
     }
 }
@@ -87,9 +93,16 @@ mod tests {
     }
 
     #[test]
-    fn the_hint_shows_only_when_the_keyring_is_unreachable() {
-        assert_eq!(prompt_instructions(false), None);
-        assert_eq!(prompt_instructions(true), Some(KEYRING_UNAVAILABLE_HINT));
+    fn the_hint_says_why_the_keyring_did_not_answer() {
+        assert_eq!(prompt_instructions(None), None);
+        assert_eq!(
+            prompt_instructions(Some(KeyringTrouble::Unreachable)),
+            Some(KEYRING_UNAVAILABLE_HINT)
+        );
+        assert_eq!(
+            prompt_instructions(Some(KeyringTrouble::Locked)),
+            Some(KEYRING_LOCKED_HINT)
+        );
     }
 
     #[test]

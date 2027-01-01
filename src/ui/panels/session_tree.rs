@@ -1,76 +1,30 @@
 //! The session tree sidebar: folders and saved sessions with a right-click
 //! CRUD menu (sessions can also be cloned); sessions and folders drag onto
 //! folders to move (doc 09 §Session tree). Rows draw their icon by name
-//! from the icon theme (`ui::icons`). [`collect_rows`] is the display-free
-//! part.
+//! from the icon theme (`ui::icons`). The rows, the move rules and cloning
+//! are display-free, in `model`.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, pango};
+use rusqlite::OptionalExtension;
 
 use crate::store::SessionStore;
 use crate::store::model::{AuthMethod, SessionConfig, SessionType};
-use crate::transport::credentials::{CredentialError, CredentialSource, KeyringSource};
+use crate::store::tree::{collect_folders, collect_peer_sessions};
+use crate::transport::credentials::forget_session_secrets;
 use crate::ui::dialogs::folder::FolderDialog;
 use crate::ui::dialogs::key_setup;
-use crate::ui::dialogs::session::{
-    SecretActions, SessionDialog, collect_folders, collect_peer_sessions,
-};
-use crate::ui::icons::{FOLDER_ICON, resolve_icon, session_type_icon};
+use crate::ui::dialogs::session::{SecretActions, SessionDialog};
+use crate::ui::icons::resolve_icon;
 use crate::ui::tabs::key_offer::KEY_SETUP_ACTION;
 use crate::ui::widgets::{confirm, data, prompt_text, set_data, window_of};
 
-/// One row of the tree, in display order.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SessionRow {
-    pub id: i64,
-    pub is_folder: bool,
-    pub name: String,
-    /// The stored icon name; `None` = `default_icon`.
-    pub icon: Option<String>,
-    pub default_icon: &'static str,
-    pub parent_id: Option<i64>,
-}
-
-/// The whole tree depth-first: at each level folders first, then sessions,
-/// each by `sort_order` then name.
-pub fn collect_rows(store: &SessionStore) -> rusqlite::Result<Vec<SessionRow>> {
-    fn walk(
-        store: &SessionStore,
-        parent: Option<i64>,
-        rows: &mut Vec<SessionRow>,
-    ) -> rusqlite::Result<()> {
-        for folder in store.list_folders(parent)? {
-            let id = folder.id;
-            rows.push(SessionRow {
-                id,
-                is_folder: true,
-                name: folder.name,
-                icon: folder.icon,
-                default_icon: FOLDER_ICON,
-                parent_id: parent,
-            });
-            walk(store, Some(id), rows)?;
-        }
-        for session in store.list_sessions(parent)? {
-            rows.push(SessionRow {
-                id: session.id,
-                is_folder: false,
-                default_icon: session_type_icon(&session.session_type),
-                name: session.name,
-                icon: session.icon,
-                parent_id: parent,
-            });
-        }
-        Ok(())
-    }
-    let mut rows = Vec::new();
-    walk(store, None, &mut rows)?;
-    Ok(rows)
-}
+mod model;
+use model::{Dragged, can_move, move_item};
+pub use model::{SessionRow, cloned_session, collect_rows};
 
 /// One item of the list model, boxed in a `glib::BoxedAnyObject`.
 struct Node {
@@ -91,15 +45,6 @@ fn node_of(item: &glib::Object) -> Option<glib::BoxedAnyObject> {
         Some(row) => row.item()?.downcast().ok(),
         None => item.clone().downcast().ok(),
     }
-}
-
-/// What a tree drag carries. Its own GType, so only drags out of this
-/// tree reach its drop targets.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, glib::Boxed)]
-#[boxed_type(name = "WaytermTreeDrag")]
-enum Dragged {
-    Session(i64),
-    Folder(i64),
 }
 
 /// The selected row: `(id, is_folder, name)`.
@@ -169,9 +114,12 @@ impl SessionTree {
 
         tree.list_view.set_factory(Some(&row_factory(&tree)));
 
-        // A row dropped below the rows moves to the root.
-        tree.list_view
-            .add_controller(drop_target(&tree, || Some(None)));
+        // A row dropped below the rows moves to the root. Only there: the
+        // padding around a row's content is not part of the row's own target.
+        let for_root = tree.clone();
+        tree.list_view.add_controller(drop_target(&tree, move |y| {
+            for_root.is_below_rows(y).then_some(None)
+        }));
 
         // Activating a session opens it; activating a folder toggles it.
         let for_activate = tree.clone();
@@ -277,60 +225,19 @@ impl SessionTree {
         }
     }
 
-    /// Whether moving `dragged` into `folder` (`None` = root) would change
-    /// anything: it is elsewhere, and a folder is not going into itself or
-    /// one of its sub-folders.
-    fn can_move(&self, dragged: Dragged, folder: Option<i64>) -> bool {
-        match dragged {
-            Dragged::Session(id) => self
-                .store
-                .get_session(id)
-                .is_ok_and(|config| config.folder_id != folder),
-            Dragged::Folder(id) => {
-                if !self
-                    .store
-                    .get_folder(id)
-                    .is_ok_and(|moved| moved.parent_id != folder)
-                {
-                    return false;
-                }
-                // Walk up from the target; meeting `id` means a cycle.
-                let mut seen = HashSet::new();
-                let mut current = folder;
-                while let Some(ancestor) = current {
-                    if ancestor == id || !seen.insert(ancestor) {
-                        return false;
-                    }
-                    current = self
-                        .store
-                        .get_folder(ancestor)
-                        .ok()
-                        .and_then(|f| f.parent_id);
-                }
-                true
-            }
-        }
-    }
-
     /// Move `dragged` into `folder` (`None` = root), keep that folder
     /// open, and refresh once idle — callers are drop handlers on the very
     /// rows the refresh replaces. False if nothing moved.
     fn move_to(&self, dragged: Dragged, folder: Option<i64>) -> bool {
-        if !self.can_move(dragged, folder) {
+        if !can_move(&self.store, dragged, folder) {
             return false;
         }
-        let result = match dragged {
-            Dragged::Session(id) => self.store.get_session(id).and_then(|mut config| {
-                config.folder_id = folder;
-                self.store.update_session(&config).map(|()| true)
-            }),
-            Dragged::Folder(id) => self.store.move_folder(id, folder),
-        };
-        match result {
+        match move_item(&self.store, dragged, folder) {
             Ok(true) => {}
             Ok(false) => return false,
             Err(err) => {
                 tracing::warn!(item = ?dragged, error = %err, "failed to move a tree item");
+                self.alert("Could not move the item", &err);
                 return false;
             }
         }
@@ -370,12 +277,33 @@ impl SessionTree {
         None
     }
 
-    /// Log a failed mutation, or refresh after a successful one.
+    /// Whether `y`, in list view coordinates, is below every row.
+    fn is_below_rows(&self, y: f64) -> bool {
+        std::iter::successors(self.list_view.first_child(), |row| row.next_sibling())
+            .filter(|row| row.is_mapped())
+            .filter_map(|row| row.compute_bounds(&self.list_view))
+            .all(|bounds| y >= f64::from(bounds.y() + bounds.height()))
+    }
+
+    /// Log and show a failed mutation, or refresh after a successful one.
     fn finish<T>(&self, what: &str, result: rusqlite::Result<T>) {
         match result {
             Ok(_) => self.refresh(),
-            Err(err) => tracing::warn!(error = %err, "failed to {what}"),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to {what}");
+                self.alert(&format!("Could not {what}"), &err);
+            }
         }
+    }
+
+    /// Tell the user, over the tree's window, that something failed.
+    fn alert(&self, message: &str, err: &rusqlite::Error) {
+        gtk4::AlertDialog::builder()
+            .message(message)
+            .detail(err.to_string())
+            .modal(true)
+            .build()
+            .show(self.parent().as_ref());
     }
 
     /// The menu at the pointer: items depend on what is selected.
@@ -399,9 +327,9 @@ impl SessionTree {
             "New Folder",
             "new-folder",
             Box::new(move |tree| {
-                if let Some(name) = prompt_text(tree.parent().as_ref(), "New Folder", "New Folder")
-                {
-                    tree.finish("create a folder", tree.store.insert_folder(&name, parent));
+                let typed = prompt_text(tree.parent().as_ref(), "New Folder", "New Folder");
+                if let Some(name) = typed.as_deref().and_then(folder_name) {
+                    tree.finish("create a folder", tree.store.insert_folder(name, parent));
                 }
             }),
         );
@@ -598,10 +526,7 @@ impl SessionTree {
             "This cannot be undone.",
             "Delete",
             move || {
-                let deleted = tree.store.delete_session(id);
-                if deleted.is_ok() {
-                    forget_secrets(id);
-                }
+                let deleted = delete_with_secrets(&tree.store, id, forget_session_secrets);
                 tree.finish("delete the session", deleted);
             },
         );
@@ -623,7 +548,10 @@ impl SessionTree {
     fn edit_folder(&self, id: i64) {
         let folder = match self.store.get_folder(id) {
             Ok(folder) => folder,
-            Err(err) => return tracing::warn!(folder = id, error = %err, "failed to load folder"),
+            Err(err) => {
+                tracing::warn!(folder = id, error = %err, "failed to load folder");
+                return self.alert("Could not load the folder", &err);
+            }
         };
         if let Some(edit) = FolderDialog::new(self.parent().as_ref(), &folder).run() {
             self.finish(
@@ -641,15 +569,25 @@ impl SessionTree {
         };
         let folders = match collect_folders(&self.store) {
             Ok(folders) => folders,
-            Err(err) => return tracing::warn!(error = %err, "failed to list folders"),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to list folders");
+                return self.alert("Could not load the folders", &err);
+            }
         };
-        let peers = collect_peer_sessions(&self.store);
+        let mut peers = collect_peer_sessions(&self.store);
         let dialog = match id {
             None => SessionDialog::new_session(&parent, &folders, &peers),
             Some(id) => match self.store.get_session(id) {
-                Ok(config) => SessionDialog::edit(&parent, &config, &folders, &peers),
+                Ok(config) => {
+                    if let Err(err) = keep_jump_host(&self.store, &config, &mut peers) {
+                        tracing::warn!(session = id, error = %err, "failed to load the jump host");
+                        return self.alert("Could not load the session's jump host", &err);
+                    }
+                    SessionDialog::edit(&parent, &config, &folders, &peers)
+                }
                 Err(err) => {
-                    return tracing::warn!(session = id, error = %err, "failed to load session");
+                    tracing::warn!(session = id, error = %err, "failed to load session");
+                    return self.alert("Could not load the session", &err);
                 }
             },
         };
@@ -659,35 +597,14 @@ impl SessionTree {
                 None => tree.store.insert_session(config),
                 Some(id) => tree.store.update_session(config).map(|()| id),
             };
-            let id = saved.as_ref().ok().copied();
-            tree.finish("save the session", saved);
-            id
+            // The dialog shows why a save failed.
+            match &saved {
+                Ok(_) => tree.refresh(),
+                Err(err) => tracing::warn!(error = %err, "failed to save the session"),
+            }
+            saved.map_err(|err| err.to_string())
         });
-        let secrets = SecretActions {
-            is_saved: Arc::new(|id, name, secret_type| {
-                let id = id.to_string();
-                KeyringSource::new(&id, name)
-                    .contains(&id, secret_type)
-                    .unwrap_or_else(|err| {
-                        tracing::debug!(
-                            session = %id,
-                            secret_type,
-                            error = %err,
-                            "cannot tell whether a secret is saved"
-                        );
-                        false
-                    })
-            }),
-            store: Arc::new(|id, name, secret_type, secret| {
-                let id = id.to_string();
-                KeyringSource::new(&id, name).store(&id, name, secret_type, secret)
-            }),
-            forget: Arc::new(|id, name, secret_type| {
-                let id = id.to_string();
-                KeyringSource::new(&id, name).delete_entry(&id, secret_type)
-            }),
-        };
-        dialog.run(save, secrets);
+        dialog.run(save, SecretActions::keyring());
     }
 
     fn parent(&self) -> Option<gtk4::Window> {
@@ -695,57 +612,39 @@ impl SessionTree {
     }
 }
 
-/// A copy of `config` to insert as a new session: same folder and
-/// settings, named "`<name> (copy)`", without the id.
-/// Keyring secrets are keyed on the session id and stay with the original.
-pub fn cloned_session(config: &SessionConfig) -> SessionConfig {
-    SessionConfig {
-        id: 0,
-        name: format!("{} (copy)", config.name),
-        ..config.clone()
-    }
+/// The name New Folder creates from what was typed: trimmed, and `None`,
+/// which creates nothing, if that leaves it blank.
+fn folder_name(typed: &str) -> Option<&str> {
+    Some(typed.trim()).filter(|name| !name.is_empty())
 }
 
-/// Every secret type a session can have in the keyring (doc 05
-/// §Keyring).
-const SECRET_TYPES: [&str; 4] = ["password", "key_passphrase", "vnc_password", "rdp_password"];
-
-/// Remove a deleted session's keyring entries, one per secret type. A
-/// failure is logged and the rest still run: keyring trouble never blocks
-/// a delete. Returns how many deletions failed.
-fn delete_keyring_entries(
-    session_id: i64,
-    delete: &dyn Fn(&str, &str) -> Result<(), CredentialError>,
-) -> usize {
-    let session_id = session_id.to_string();
-    SECRET_TYPES
-        .iter()
-        .filter(|secret_type| match delete(&session_id, secret_type) {
-            Ok(()) => false,
-            Err(err) => {
-                tracing::warn!(
-                    session = %session_id,
-                    secret_type = %secret_type,
-                    error = %err,
-                    "failed to delete a keyring entry"
-                );
-                true
-            }
-        })
-        .count()
+/// Add the jump host of `config` to `peers` if the listing left it out: the
+/// session dialog takes a jump host it is not given for a deleted one, which
+/// saving clears. Fails if the host cannot be read.
+fn keep_jump_host(
+    store: &SessionStore,
+    config: &SessionConfig,
+    peers: &mut Vec<SessionConfig>,
+) -> rusqlite::Result<()> {
+    if let Some(jump) = config.jump_session_id
+        && !peers.iter().any(|peer| peer.id == jump)
+    {
+        peers.extend(store.get_session(jump).optional()?);
+    }
+    Ok(())
 }
 
-/// [`delete_keyring_entries`] against the OS keyring, probed once rather
-/// than per secret type. An unreachable keyring has nothing to delete
-/// (same semantics as a lookup miss, doc 05).
-fn forget_secrets(session_id: i64) -> usize {
-    let source = KeyringSource::new(&session_id.to_string(), "");
-    if !source.available() {
-        return 0;
-    }
-    delete_keyring_entries(session_id, &|id, secret_type| {
-        source.delete_entry(id, secret_type)
-    })
+/// Delete session `id`, then have `forget` remove its keyring secrets on
+/// tokio's blocking pool: the keyring may wait for the user to unlock it.
+fn delete_with_secrets(
+    store: &SessionStore,
+    id: i64,
+    forget: impl FnOnce(i64) -> usize + Send + 'static,
+) -> rusqlite::Result<()> {
+    store.delete_session(id)?;
+    // `forget` logs what fails, and nothing waits for it.
+    tokio::task::spawn_blocking(move || forget(id));
+    Ok(())
 }
 
 /// The node shown by a row widget's list item.
@@ -753,22 +652,22 @@ fn node_at(item: &glib::WeakRef<gtk4::ListItem>) -> Option<glib::BoxedAnyObject>
     node_of(&item.upgrade()?.item()?)
 }
 
-/// A drop target that moves the dragged row into `folder_of()` (`None`
-/// inside = root; `None` outside = no target). It only highlights where
-/// the move would do something.
+/// A drop target that moves the dragged row into `folder_of(y)`, asked for
+/// the height the pointer is at (`None` inside = root; `None` outside = no
+/// target there). It only highlights where the move would do something.
 fn drop_target(
     tree: &SessionTree,
-    folder_of: impl Fn() -> Option<Option<i64>> + 'static,
+    folder_of: impl Fn(f64) -> Option<Option<i64>> + 'static,
 ) -> gtk4::DropTarget {
     let drop = gtk4::DropTarget::new(Dragged::static_type(), gdk::DragAction::MOVE);
     drop.set_preload(true);
     let folder_of = Rc::new(folder_of);
     let hover = {
         let (tree, folder_of) = (tree.clone(), folder_of.clone());
-        move |target: &gtk4::DropTarget, _: f64, _: f64| {
+        move |target: &gtk4::DropTarget, _: f64, y: f64| {
             let dragged = target.value().and_then(|value| value.get::<Dragged>().ok());
-            match (dragged, folder_of()) {
-                (Some(dragged), Some(folder)) if tree.can_move(dragged, folder) => {
+            match (dragged, folder_of(y)) {
+                (Some(dragged), Some(folder)) if can_move(&tree.store, dragged, folder) => {
                     gdk::DragAction::MOVE
                 }
                 _ => gdk::DragAction::empty(),
@@ -779,7 +678,7 @@ fn drop_target(
     drop.connect_motion(hover);
     let tree = tree.clone();
     drop.connect_drop(
-        move |_, value, _, _| match (value.get::<Dragged>(), folder_of()) {
+        move |_, value, _, y| match (value.get::<Dragged>(), folder_of(y)) {
             (Ok(dragged), Some(folder)) => tree.move_to(dragged, folder),
             _ => false,
         },
@@ -833,7 +732,7 @@ fn row_factory(tree: &SessionTree) -> gtk4::SignalListItemFactory {
         expander.add_controller(drag);
 
         let weak = item.downgrade();
-        expander.add_controller(drop_target(&tree, move || {
+        expander.add_controller(drop_target(&tree, move |_| {
             let node = node_at(&weak)?;
             let node = node.borrow::<Node>();
             Some(if node.is_folder {
@@ -883,72 +782,6 @@ fn row_factory(tree: &SessionTree) -> gtk4::SignalListItemFactory {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod keyring_cleanup_tests {
-    use std::cell::RefCell;
-
-    use super::*;
-
-    #[test]
-    fn every_secret_type_is_deleted_for_the_session() {
-        let calls = RefCell::new(Vec::new());
-        let failed = delete_keyring_entries(42, &|id, secret_type| {
-            calls.borrow_mut().push(format!("{id}:{secret_type}"));
-            Ok(())
-        });
-        assert_eq!(failed, 0);
-        assert_eq!(
-            calls.into_inner(),
-            [
-                "42:password",
-                "42:key_passphrase",
-                "42:vnc_password",
-                "42:rdp_password"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_failure_is_counted_and_the_rest_still_run() {
-        let calls = RefCell::new(0);
-        let failed = delete_keyring_entries(7, &|_, secret_type| {
-            *calls.borrow_mut() += 1;
-            match secret_type {
-                "password" => Err(CredentialError::StoreError("locked".into())),
-                "vnc_password" => Err(CredentialError::Unavailable("no keyring".into())),
-                _ => Ok(()),
-            }
-        });
-        assert_eq!(failed, 2);
-        assert_eq!(calls.into_inner(), SECRET_TYPES.len());
-    }
-
-    #[test]
-    fn a_failed_keyring_delete_is_logged() {
-        let (buffer, guard) = crate::logging::tests::capture(None);
-        let failed = delete_keyring_entries(31, &|_, secret_type| match secret_type {
-            "key_passphrase" => Err(CredentialError::StoreError("locked".into())),
-            _ => Ok(()),
-        });
-        drop(guard);
-        assert_eq!(failed, 1);
-        let output = buffer.contents();
-        let line = output
-            .lines()
-            .find(|line| line.contains("failed to delete a keyring entry"))
-            .unwrap_or_else(|| panic!("no keyring delete line in: {output}"));
-        assert!(line.contains("WARN"), "{line}");
-        assert!(line.contains("session=31"), "{line}");
-        assert!(line.contains("secret_type=key_passphrase"), "{line}");
-        assert!(line.contains("credential store error: locked"), "{line}");
-    }
-
-    #[test]
-    fn the_main_fallback_deleter_never_fails() {
-        assert_eq!(forget_secrets(1), 0);
-    }
-}
 
 /// Widget checks; they need a display and run from `ui::gtk_tests`.
 #[cfg(test)]
@@ -1146,9 +979,9 @@ pub(in crate::ui) mod gtk_tests {
         assert!(1_i64.to_value().get::<Dragged>().is_err());
 
         // A into itself or its child B: refused; B already in A: no-op.
-        assert!(!tree.can_move(Dragged::Folder(a), Some(a)));
-        assert!(!tree.can_move(Dragged::Folder(a), Some(b)));
-        assert!(!tree.can_move(Dragged::Folder(b), Some(a)));
+        assert!(!can_move(&tree.store, Dragged::Folder(a), Some(a)));
+        assert!(!can_move(&tree.store, Dragged::Folder(a), Some(b)));
+        assert!(!can_move(&tree.store, Dragged::Folder(b), Some(a)));
         assert!(!tree.move_to(Dragged::Folder(a), Some(b)));
         assert_eq!(store.get_folder(a).unwrap().parent_id, None);
 
@@ -1164,6 +997,123 @@ pub(in crate::ui) mod gtk_tests {
         assert!(tree.move_to(Dragged::Folder(b), None));
         settle();
         assert_eq!(store.get_folder(b).unwrap().parent_id, None);
+    }
+
+    /// The list's own drop target stands for the root, so it takes a drop
+    /// only below the rows: not on one, nor in the padding around what a row
+    /// shows, which the row's own target does not cover.
+    pub(in crate::ui) fn only_a_drop_below_the_rows_moves_to_the_root() {
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        let folder = store.insert_folder("A", None).unwrap();
+        let inner = store
+            .insert_session(&crate::store::model::SessionConfig {
+                folder_id: Some(folder),
+                ..Default::default()
+            })
+            .unwrap();
+        let tree = SessionTree::new(store.clone(), |_| {});
+        tree.refresh();
+        tree.tree_model.row(0).unwrap().set_expanded(true);
+        let window = gtk4::Window::new();
+        window.set_default_size(300, 300);
+        window.set_child(Some(&tree.widget()));
+        window.present();
+        // Where each row that has been laid out ends.
+        let ends = || {
+            std::iter::successors(tree.list_view.first_child(), |row| row.next_sibling())
+                .filter(|row| row.height() > 0)
+                .filter_map(|row| row.compute_bounds(&tree.list_view))
+                .map(|bounds| f64::from(bounds.y() + bounds.height()))
+                .collect::<Vec<_>>()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ends().len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "timed out: laid out");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let root = tree
+            .list_view
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .filter_map(Result::ok)
+            .find_map(|controller| controller.downcast::<gtk4::DropTarget>().ok())
+            .expect("the list takes drops");
+        // What releasing the session at height `y` asks of the list's target.
+        let drop_at = |y: f64| {
+            let value = glib::BoxedValue(Dragged::Session(inner).to_value());
+            root.emit_by_name::<bool>("drop", &[&value, &20.0_f64, &y])
+        };
+
+        let end = ends().into_iter().fold(0.0, f64::max);
+        for y in (0..end as u32).map(|y| f64::from(y) + 0.5) {
+            assert!(!drop_at(y), "moved to the root from height {y}");
+        }
+        assert_eq!(store.get_session(inner).unwrap().folder_id, Some(folder));
+        assert!(drop_at(end + 5.0));
+        assert_eq!(store.get_session(inner).unwrap().folder_id, None);
+        window.destroy();
+    }
+
+    /// Close every window showing a label that reads `message`, and count
+    /// them: how an alert is told apart in here.
+    fn dismiss_alerts(message: &str) -> usize {
+        fn reads(widget: &gtk4::Widget, message: &str) -> bool {
+            widget
+                .downcast_ref::<gtk4::Label>()
+                .is_some_and(|label| label.text() == message)
+                || std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                    .any(|child| reads(&child, message))
+        }
+        gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk4::Window>().ok())
+            .filter(|window| reads(window.upcast_ref(), message))
+            .map(|window| window.destroy())
+            .count()
+    }
+
+    /// A folder or session change the store refuses is shown, not only
+    /// logged.
+    pub(in crate::ui) fn a_failed_change_is_shown() {
+        let store = Rc::new(SessionStore::in_memory().unwrap());
+        let id = store.insert_session(&Default::default()).unwrap();
+        let tree = SessionTree::new(store, |_| {});
+        tree.refresh();
+        let settle = || while glib::MainContext::default().iteration(false) {};
+
+        // There is no folder 999, so the store's foreign key refuses.
+        assert!(!tree.move_to(Dragged::Session(id), Some(999)));
+        settle();
+        assert_eq!(dismiss_alerts("Could not move the item"), 1);
+        tree.finish("create a folder", tree.store.insert_folder("x", Some(999)));
+        settle();
+        assert_eq!(dismiss_alerts("Could not create a folder"), 1);
+    }
+
+    /// Edit and New that cannot load what they need say so instead of doing
+    /// nothing.
+    pub(in crate::ui) fn a_failed_load_is_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("wayterm.db");
+        let store = Rc::new(SessionStore::open(&path).unwrap());
+        let tree = SessionTree::new(store.clone(), |_| {});
+        let window = gtk4::Window::new();
+        window.set_child(Some(&tree.widget()));
+        let settle = || while glib::MainContext::default().iteration(false) {};
+
+        tree.edit_folder(999);
+        settle();
+        assert_eq!(dismiss_alerts("Could not load the folder"), 1);
+        tree.edit_session(Some(999));
+        settle();
+        assert_eq!(dismiss_alerts("Could not load the session"), 1);
+        let folder = store.insert_folder("A", None).unwrap();
+        super::tests::make_folder_unreadable(&path, folder);
+        tree.edit_session(None);
+        settle();
+        assert_eq!(dismiss_alerts("Could not load the folders"), 1);
+        window.destroy();
     }
 
     /// A long name ellipsizes: the rows fit the tree, and the tree stays

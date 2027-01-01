@@ -667,6 +667,24 @@ fn an_unknown_host_is_still_asked_about_and_recorded_globally() {
     assert!(v.session_keys().keys().is_empty());
 }
 
+/// A bare `Accept` is no answer to the unknown-host question either: it
+/// would connect without recording the key, and so ask again every time.
+#[test]
+fn an_unknown_host_is_refused_by_an_answer_that_would_not_record_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("known_hosts");
+    let before = format!("other.test ssh-ed25519 {ED25519_KEY_B}\n");
+    std::fs::write(&path, &before).unwrap();
+
+    let (v, asked) = asking(HostKeyPolicy::Strict, &path, HostKeyDecision::Accept);
+    assert_eq!(
+        v.verify(&make_facts(), &make_key(ED25519_KEY_A)),
+        HostKeyDecision::Reject
+    );
+    assert_eq!(*asked.lock().unwrap(), [HostKeyQuestion::Unknown]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
 /// Whatever keeps known_hosts from answering still rejects when the
 /// session trusts the key: the file could revoke it. Only `off` connects.
 #[test]
