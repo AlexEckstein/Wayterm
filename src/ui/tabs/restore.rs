@@ -157,7 +157,7 @@ impl TabPersistence {
         };
         if let Some(label) = label::name_label(&tab_label) {
             let weak = Rc::downgrade(self);
-            label.connect_notify_local(Some("text"), move |_, _| {
+            label.connect_label_notify(move |_| {
                 if let Some(this) = weak.upgrade() {
                     this.schedule_save();
                 }
@@ -425,9 +425,14 @@ pub(in crate::ui) mod gtk_tests {
         tabs.install();
         let page = SessionTab::open(&notebook, &session, &store);
         tabs.flush();
+        assert!(
+            tabs.timer.borrow().is_none(),
+            "flush leaves no save pending"
+        );
 
         let tab_label = notebook.tab_label(&page).expect("a tab label");
         rename(&tab_label, Some("logs"));
+        assert!(tabs.timer.borrow().is_some(), "a rename schedules a save");
 
         let states = tabs.current_states();
         assert_eq!(states.len(), 1);
