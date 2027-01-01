@@ -219,7 +219,7 @@ impl TabPersistence {
         let tab_label = self.notebook.tab_label(&content);
         let shown = tab_label
             .as_ref()
-            .and_then(|tab_label| label::name_label(tab_label))
+            .and_then(label::name_label)
             .map(|label| label.text().to_string())
             .filter(|text| !text.trim().is_empty());
         let renamed = shown.is_some() && tab_label.as_ref().is_some_and(label::has_given_name);
