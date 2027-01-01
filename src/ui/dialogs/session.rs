@@ -42,6 +42,8 @@ use jump::JumpField;
 pub(in crate::ui) use key_file::KeyFileField;
 pub use model::*;
 pub use secret::{ForgetSecretFn, SecretActions, SecretSavedFn, StoreSecretFn};
+// Re-exported for key_setup's unedited paths; the walks live in store::tree.
+pub use crate::store::tree::{collect_folders, collect_peer_sessions};
 use secret::{KEY_PASSPHRASE, PASSWORD, SecretChange, SecretRows, SshSecret};
 
 // ---------------------------------------------------------------------------

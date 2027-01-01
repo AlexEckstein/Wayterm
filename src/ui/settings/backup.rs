@@ -8,8 +8,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gtk4::gio;
 use gtk4::prelude::*;
+use gtk4::{gio, glib};
 
 use super::{boxed_list, described, heading, row, scrolling_page};
 use crate::store::SessionStore;
@@ -18,7 +18,7 @@ use crate::transfer::{
     FolderSpec, ImportError, ImportReport, ImportSource, Parsed, WarningKind, apply_import,
     export_json, parse_source, read_import,
 };
-use crate::ui::widgets::{confirm, confirm_with, picked_path};
+use crate::ui::widgets::{chooser_answer, confirm, confirm_with, window_of};
 
 /// Settings row: set once the first-run import offer has been shown.
 pub const IMPORT_OFFERED_KEY: &str = "import_offered";
@@ -275,7 +275,7 @@ struct Ctx {
 impl Ctx {
     /// The settings window the page is in, the dialogs' parent.
     fn window(&self) -> Option<gtk4::Window> {
-        self.anchor.upgrade()?.root().and_downcast()
+        self.anchor.upgrade().and_then(|anchor| window_of(&anchor))
     }
 
     fn choose_and_import(&self, source: ImportSource, label: &str) {
@@ -292,12 +292,22 @@ impl Ctx {
         dialog.open(
             self.window().as_ref(),
             gio::Cancellable::NONE,
-            move |file| {
-                if let Some(path) = picked_path(file) {
-                    ctx.import(source, &path);
-                }
-            },
+            move |answer| ctx.import_chosen(source, answer),
         );
+    }
+
+    /// A Choose File… answer: a pick is imported, a dismissal says nothing,
+    /// and a failure says why on the status line.
+    fn import_chosen(&self, source: ImportSource, answer: Result<gio::File, glib::Error>) {
+        match chooser_answer(answer) {
+            Ok(Some(file)) => {
+                if let Some(path) = file.path() {
+                    self.import(source, &path);
+                }
+            }
+            Ok(None) => {}
+            Err(message) => self.status.set_text(&message),
+        }
     }
 
     /// Parse, confirm, then write and report.
@@ -357,22 +367,36 @@ impl Ctx {
             .initial_name("wayterm-sessions.json")
             .modal(true)
             .build();
-        let status = self.status.clone();
+        let ctx = self.clone();
         dialog.save(
             self.window().as_ref(),
             gio::Cancellable::NONE,
-            move |file| {
-                let Some(path) = picked_path(file) else {
-                    return;
-                };
-                match write_private(&path, json.as_bytes()) {
-                    Ok(()) => status.set_text(&format!("Exported to {}.", path.display())),
-                    Err(err) => {
-                        status.set_text(&format!("Export to {} failed: {err}", path.display()))
-                    }
-                }
-            },
+            move |answer| ctx.export_chosen(&json, answer),
         );
+    }
+
+    /// An Export… answer: a pick is written, a dismissal says nothing, and
+    /// a failure says why on the status line.
+    fn export_chosen(&self, json: &str, answer: Result<gio::File, glib::Error>) {
+        let path = match chooser_answer(answer) {
+            Ok(Some(file)) => file.path(),
+            Ok(None) => return,
+            Err(message) => {
+                self.status.set_text(&message);
+                return;
+            }
+        };
+        let Some(path) = path else {
+            return;
+        };
+        match write_private(&path, json.as_bytes()) {
+            Ok(()) => self
+                .status
+                .set_text(&format!("Exported to {}.", path.display())),
+            Err(err) => self
+                .status
+                .set_text(&format!("Export to {} failed: {err}", path.display())),
+        }
     }
 }
 
@@ -584,6 +608,40 @@ pub(in crate::ui) mod gtk_tests {
         let (_, natural, _, _) = dialog.measure(gtk4::Orientation::Vertical, 560);
         assert!(natural < 500, "dialog wants {natural}px");
         dialog.close();
+
+        failed_choosers_say_why_and_dismissals_say_nothing();
+    }
+
+    fn failed_choosers_say_why_and_dismissals_say_nothing() {
+        use crate::ui::gtk_tests::FatalWarnings;
+
+        let _fatal = FatalWarnings::new();
+        let status = gtk4::Label::new(None);
+        let ctx = Ctx {
+            store: Rc::new(SessionStore::in_memory().unwrap()),
+            on_import: Rc::new(|| {}),
+            anchor: gtk4::glib::WeakRef::new(),
+            status: status.clone(),
+        };
+        let failed = || glib::Error::new(gtk4::gio::IOErrorEnum::Failed, "No such portal");
+        let dismissed = || glib::Error::new(gtk4::DialogError::Dismissed, "Dismissed by user");
+        let reason = "The file chooser failed: No such portal";
+
+        ctx.import_chosen(ImportSource::SshConfig, Err(failed()));
+        assert_eq!(status.text(), reason, "Import says why the chooser failed");
+        status.set_text("");
+        ctx.import_chosen(ImportSource::SshConfig, Err(dismissed()));
+        assert_eq!(status.text(), "", "a dismissed Import says nothing");
+
+        ctx.export_chosen("{}", Err(failed()));
+        assert_eq!(status.text(), reason, "Export says why the chooser failed");
+        status.set_text("before");
+        ctx.export_chosen("{}", Err(dismissed()));
+        assert_eq!(
+            status.text(),
+            "before",
+            "a dismissed Export leaves the status alone"
+        );
     }
 
     pub(in crate::ui) fn closing_the_window_frees_the_page() {

@@ -21,71 +21,20 @@ use crate::transport::credentials::{
     BitwardenStatus, KeyringSource, SavedCredentials, bitwarden_status,
 };
 
+pub use crate::store::credential_settings::{
+    BITWARDEN_BIN_KEY, BITWARDEN_ENABLED_KEY, CredentialSettings, DEFAULT_BITWARDEN_BIN,
+    bitwarden_bin, bitwarden_enabled, save_bin, save_enabled,
+};
+// Kept as this page's path for saved.rs and key_setup's unedited imports.
+pub(crate) use crate::ui::widgets::on_runtime_pool;
+
 // ---------------------------------------------------------------------------
 // Display-free data layer
 // ---------------------------------------------------------------------------
 
-/// `1` turns the Bitwarden source on; anything else (or no row) is off.
-pub const BITWARDEN_ENABLED_KEY: &str = "bitwarden.enabled";
-/// The `bw` binary to run; blank or missing means [`DEFAULT_BITWARDEN_BIN`].
-pub const BITWARDEN_BIN_KEY: &str = "bitwarden.bin";
-pub const DEFAULT_BITWARDEN_BIN: &str = "bw";
-
-/// The credential settings the chain is built from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CredentialSettings {
-    pub bitwarden_enabled: bool,
-    pub bitwarden_bin: String,
-}
-
-impl Default for CredentialSettings {
-    fn default() -> Self {
-        Self {
-            bitwarden_enabled: false,
-            bitwarden_bin: DEFAULT_BITWARDEN_BIN.to_string(),
-        }
-    }
-}
-
-impl CredentialSettings {
-    /// The stored rows; an unreadable row counts as missing.
-    pub fn load(store: &SessionStore) -> Self {
-        Self {
-            bitwarden_enabled: bitwarden_enabled(store.setting(BITWARDEN_ENABLED_KEY).as_deref()),
-            bitwarden_bin: bitwarden_bin(store.setting(BITWARDEN_BIN_KEY).as_deref()),
-        }
-    }
-}
-
-/// Opt-in: only an explicit `1` (or `true`/`yes`/`on`) enables.
-pub fn bitwarden_enabled(raw: Option<&str>) -> bool {
-    raw.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
-/// The trimmed path, or the default when blank or missing.
-pub fn bitwarden_bin(raw: Option<&str>) -> String {
-    match raw.map(str::trim) {
-        Some(bin) if !bin.is_empty() => bin.to_string(),
-        _ => DEFAULT_BITWARDEN_BIN.to_string(),
-    }
-}
-
-pub fn save_enabled(store: &SessionStore, on: bool) -> rusqlite::Result<()> {
-    store.set_setting(BITWARDEN_ENABLED_KEY, if on { "1" } else { "0" })
-}
-
-pub fn save_bin(store: &SessionStore, bin: &str) -> rusqlite::Result<()> {
-    store.set_setting(BITWARDEN_BIN_KEY, bin.trim())
-}
-
 /// Whether the OS keyring answers.
 pub fn probe_keyring() -> bool {
-    KeyringSource::new("_live_connect", "").available()
+    KeyringSource::default().available()
 }
 
 /// The keyring status row.
@@ -221,16 +170,6 @@ fn probe_keyring_into(label: &gtk4::Label) {
     });
 }
 
-/// Run `call` on tokio's blocking pool: the keyring needs a runtime on its
-/// thread, which GLib's pool threads lack. `None` without a runtime, or when
-/// `call` panicked.
-pub(crate) async fn on_runtime_pool<T: Send + 'static>(
-    call: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    let runtime = tokio::runtime::Handle::try_current().ok()?;
-    runtime.spawn_blocking(call).await.ok()
-}
-
 /// The Bitwarden row's check still under way, if any.
 type PendingProbe = Rc<RefCell<Option<glib::JoinHandle<()>>>>;
 
@@ -325,66 +264,6 @@ pub(in crate::ui) mod gtk_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn defaults_are_off_and_bw() {
-        let store = SessionStore::in_memory().unwrap();
-        assert_eq!(
-            CredentialSettings::load(&store),
-            CredentialSettings::default()
-        );
-        assert!(!CredentialSettings::default().bitwarden_enabled);
-        assert_eq!(CredentialSettings::default().bitwarden_bin, "bw");
-    }
-
-    #[test]
-    fn saved_rows_load_back() {
-        let store = SessionStore::in_memory().unwrap();
-        save_enabled(&store, true).unwrap();
-        save_bin(&store, "  /opt/bw/bin/bw ").unwrap();
-        assert_eq!(
-            store.get_setting(BITWARDEN_ENABLED_KEY).unwrap().as_deref(),
-            Some("1")
-        );
-        assert_eq!(
-            CredentialSettings::load(&store),
-            CredentialSettings {
-                bitwarden_enabled: true,
-                bitwarden_bin: "/opt/bw/bin/bw".into(),
-            }
-        );
-        save_enabled(&store, false).unwrap();
-        save_bin(&store, "").unwrap();
-        assert_eq!(
-            CredentialSettings::load(&store),
-            CredentialSettings::default()
-        );
-    }
-
-    #[test]
-    fn enabled_is_opt_in() {
-        assert!(!bitwarden_enabled(None));
-        assert!(!bitwarden_enabled(Some("")));
-        assert!(!bitwarden_enabled(Some("0")));
-        assert!(!bitwarden_enabled(Some("maybe")));
-        assert!(bitwarden_enabled(Some("1")));
-        assert!(bitwarden_enabled(Some(" On ")));
-    }
-
-    #[test]
-    fn blank_bin_falls_back_to_bw() {
-        assert_eq!(bitwarden_bin(None), "bw");
-        assert_eq!(bitwarden_bin(Some("   ")), "bw");
-        assert_eq!(bitwarden_bin(Some(" /usr/bin/bw ")), "/usr/bin/bw");
-    }
-
-    #[tokio::test]
-    async fn the_keyring_probe_runs_inside_the_runtime() {
-        let in_runtime = || tokio::runtime::Handle::try_current().is_ok();
-        assert_eq!(on_runtime_pool(in_runtime).await, Some(true));
-        let panicked: Option<bool> = on_runtime_pool(|| panic!("probe failed")).await;
-        assert_eq!(panicked, None);
-    }
 
     #[test]
     fn status_texts() {

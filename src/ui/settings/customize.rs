@@ -28,6 +28,7 @@ use crate::terminal::defaults::{
 use crate::terminal::{
     DEFAULT_COLOR_SCHEME_SETTING, GHOSTTY_COMPILED, SchemeChoice, TerminalDefaults,
 };
+use crate::ui::settings::apply::save_and_apply;
 use crate::ui::status_bar::{Items, STATUS_BAR_ITEMS_SETTING};
 
 // ---------------------------------------------------------------------------
@@ -178,7 +179,7 @@ fn font_row(store: &Rc<SessionStore>) -> gtk4::ListBoxRow {
         let Some(family) = button.font_desc().and_then(|font| font.family()) else {
             return;
         };
-        rows::save_and_apply(&store, DEFAULT_FONT_FAMILY_SETTING, |store| {
+        save_and_apply(&store, DEFAULT_FONT_FAMILY_SETTING, |store| {
             save_font_family(store, &family)
         });
     });

@@ -4,7 +4,9 @@ The Settings window, every settings row the app reads or writes, and how
 the window chrome follows the desktop's light or dark theme.
 
 Code: `src/ui/settings.rs` (the window) and `src/ui/settings/` (one module
-per page), `src/store/db.rs` (`settings` table, seed, boolean rows),
+per page, plus `apply.rs`, which pushes the rows to the running app),
+`src/store/db.rs` (`settings` table, seed, boolean rows) and
+`src/store/credential_settings.rs` (the Bitwarden rows),
 `src/ui/appearance.rs` (applying the rows to terminals),
 `src/ui/appearance/theme.rs` (theme following) and
 `src/ui/appearance/user_css.rs` (reloading the user's `gtk.css`).
@@ -13,8 +15,9 @@ per page), `src/store/db.rs` (`settings` table, seed, boolean rows),
 
 The header bar's **Settings** button opens it: a sidebar of pages beside
 the selected one. There is only ever one: while it is open, the button
-and its shortcut present that window again, on General. Every page saves
-each change at once and applies it live; there is no Apply button.
+and its shortcut present that window again as it is, and only a new
+window starts on General. Every page saves each change at once and
+applies it live; there is no Apply button.
 
 ### General
 
@@ -69,6 +72,7 @@ a session can name its own.
 | Blinking cursor | `ghostty.cursor_blinks` |
 | Cursor blink period, Text blink period | `ghostty.cursor_blink_ms`, `ghostty.text_blink_ms` (50–5000) |
 | Mouse wheel speed | `ghostty.wheel_rows` (0.5–30) |
+| Audible bell | `ghostty.audible_bell` |
 | Selection color, Selection text color | `ghostty.selection_bg`, `ghostty.selection_fg` |
 | Search match color, Current match color, Search text color | `ghostty.search_bg`, `ghostty.search_current_bg`, `ghostty.search_fg` |
 | Kitty image storage | `ghostty.image_limit_mb` (0–320) |

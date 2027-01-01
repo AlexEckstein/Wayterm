@@ -12,6 +12,7 @@ the chain), `src/transport/credentials/keyring.rs` (the keyring),
 `src/transport/credentials/saved.rs` (list, change and forget entries),
 `src/ui/tabs/credentials.rs` (the chain per tab), `src/ui/settings/credentials.rs`
 (the Settings page) and `credentials/saved.rs` under it (the table),
+`src/store/credential_settings.rs` (the Bitwarden rows),
 `src/ui/dialogs/session/secret.rs` (save and forget on OK),
 `src/ui/dialogs/key_setup/passphrase.rs` (the key setup's passphrases),
 `src/transport/credentials/forget.rs` (delete with the session).
