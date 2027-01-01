@@ -677,12 +677,11 @@ fn build_tab_label(
     let notebook = notebook.clone();
     // Weak: the label belongs to the notebook, which owns the page.
     let page = page.downgrade();
-    let (label, _) = label::build_tab_label(&session.name, move || {
+    label::build_tab_label(&session.name, move || {
         if let Some(page) = page.upgrade() {
             request_close_page(&notebook, &page);
         }
-    });
-    label
+    })
 }
 
 /// Close `page` as its close button does: a session tab asks first while
