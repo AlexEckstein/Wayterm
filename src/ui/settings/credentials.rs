@@ -34,7 +34,7 @@ pub(crate) use crate::ui::widgets::on_runtime_pool;
 
 /// Whether the OS keyring answers.
 pub fn probe_keyring() -> bool {
-    KeyringSource::new("_live_connect", "").available()
+    KeyringSource::default().available()
 }
 
 /// The keyring status row.
