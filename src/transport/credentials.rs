@@ -208,12 +208,6 @@ impl CredentialManager {
         self.sources[saved.source].replace(&self.session_id, secret_type, &saved.secret, secret)
     }
 
-    pub fn lookup(&self, session_id: &str, secret_type: &str) -> Option<Zeroizing<Vec<u8>>> {
-        self.sources
-            .iter()
-            .find_map(|source| source.lookup(session_id, secret_type))
-    }
-
     /// Store in the first source able to; an error other than
     /// `Unavailable` stops the walk.
     pub fn store(
